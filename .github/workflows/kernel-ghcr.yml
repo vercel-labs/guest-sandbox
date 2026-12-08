@@ -230,7 +230,6 @@ jobs:
             --packages local-sandbox-guest-agent \
             --target aarch64-unknown-linux-musl \
             --title "LOCAL-SANDBOX GUEST AGENT - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
-            --offline \
             --output dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt
           test -s dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt
           sha256sum dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt \
