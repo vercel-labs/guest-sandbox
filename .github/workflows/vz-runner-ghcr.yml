@@ -1,0 +1,418 @@
+name: Virtualization runner GHCR publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      oci_repository:
+        description: OCI repository without tag or digest
+        required: true
+        default: ghcr.io/vercel-labs/local-sandbox/vz-runner
+        type: string
+      signing_mode:
+        description: Code signing mode (developer-id requires Apple signing and notarization secrets)
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - developer-id
+          - ad-hoc
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Compute build identity
+    runs-on: ubuntu-latest
+    outputs:
+      build_key: ${{ steps.identity.outputs.build_key }}
+      source_revision: ${{ steps.identity.outputs.source_revision }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute identity
+        id: identity
+        working-directory: tools/local-sandbox-vz
+        run: |
+          build_key=$(./build.sh --print-build-key)
+          source_revision=$(git log -1 --format=%H -- .)
+          {
+            echo "build_key=$build_key"
+            echo "source_revision=$source_revision"
+            echo "version=0.1.0"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build darwin-arm64
+    needs: plan
+    runs-on: macos-15
+    environment: Apple code signing (main-only)
+    outputs:
+      protocol_version: ${{ steps.verify_version.outputs.protocol_version }}
+      signing: ${{ steps.sign.outputs.signing }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build runner binary
+        working-directory: tools/local-sandbox-vz
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          ./build.sh \
+            --no-sign \
+            --version "$VERSION" \
+            --build-key "$BUILD_KEY" \
+            --source-revision "$SOURCE_REVISION" \
+            --output "$PWD/dist/local-sandbox-vz-darwin-arm64"
+      - name: Sign and optionally notarize binary
+        id: sign
+        working-directory: tools/local-sandbox-vz
+        env:
+          SIGNING_MODE: ${{ inputs.signing_mode }}
+          APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          binary="$PWD/dist/local-sandbox-vz-darwin-arm64"
+
+          has_any_secret=0
+          missing_secrets=()
+          for var in \
+            APPLE_CERT_DATA \
+            APPLE_CERT_PASSWORD \
+            APPLE_API_KEY; do
+            if [[ -n "${!var:-}" ]]; then
+              has_any_secret=1
+            else
+              missing_secrets+=("$var")
+            fi
+          done
+
+          use_dev_id=0
+          if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+            if [[ ${#missing_secrets[@]} -gt 0 ]]; then
+              echo "::error::developer-id signing requested, but required secrets are missing: ${missing_secrets[*]}"
+              exit 1
+            fi
+            use_dev_id=1
+          elif [[ "$SIGNING_MODE" == "auto" ]]; then
+            if [[ "$has_any_secret" -eq 1 ]]; then
+              if [[ ${#missing_secrets[@]} -gt 0 ]]; then
+                echo "::error::Apple signing secrets are partially configured; missing: ${missing_secrets[*]}"
+                exit 1
+              fi
+              use_dev_id=1
+            fi
+          fi
+
+          if [[ "$use_dev_id" -eq 1 ]]; then
+            test "$(uname -m)" = arm64
+            rcodesign_dir="$RUNNER_TEMP/rcodesign"
+            signing_dir="$RUNNER_TEMP/apple-signing"
+            notary_zip="$RUNNER_TEMP/local-sandbox-vz-darwin-arm64.zip"
+            mkdir -p "$rcodesign_dir" "$signing_dir"
+
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+              -o "$rcodesign_dir/rcodesign.tar.gz" \
+              "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-aarch64-apple-darwin.tar.gz"
+            echo "d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  $rcodesign_dir/rcodesign.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$rcodesign_dir/rcodesign.tar.gz" -C "$rcodesign_dir" --strip-components=1 apple-codesign-0.29.0-aarch64-apple-darwin/rcodesign
+            rcodesign_bin="$rcodesign_dir/rcodesign"
+            "$rcodesign_bin" --version
+
+            SIGNING_DIR="$signing_dir" python3 - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          signing_dir = Path(os.environ["SIGNING_DIR"])
+
+          def write_private(path: Path, data: bytes) -> None:
+              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              try:
+                  os.write(fd, data)
+              finally:
+                  os.close(fd)
+
+          p12 = base64.b64decode(os.environ["APPLE_CERT_DATA"].strip(), validate=True)
+          if not p12:
+              raise SystemExit("APPLE_CERT_DATA decoded to empty bytes")
+          write_private(signing_dir / "developer-id.p12", p12)
+          write_private(
+              signing_dir / "p12-password",
+              os.environ["APPLE_CERT_PASSWORD"].encode("utf-8"),
+          )
+
+          raw_api_key = os.environ["APPLE_API_KEY"].strip()
+          candidates = []
+          if raw_api_key:
+              candidates.append(raw_api_key)
+              try:
+                  candidates.append(base64.b64decode(raw_api_key).decode("utf-8"))
+              except Exception:
+                  pass
+          parsed_api_key = None
+          for candidate in candidates:
+              try:
+                  obj = json.loads(candidate)
+              except Exception:
+                  continue
+              if (
+                  isinstance(obj, dict)
+                  and all(
+                      isinstance(obj.get(field), str) and obj.get(field)
+                      for field in ("key_id", "issuer_id", "private_key")
+                  )
+              ):
+                  parsed_api_key = candidate
+                  break
+          if parsed_api_key is None:
+              raise SystemExit(
+                  "APPLE_API_KEY is not rcodesign JSON with key_id, issuer_id, and private_key"
+              )
+          write_private(signing_dir / "api-key.json", parsed_api_key.encode("utf-8"))
+          PY
+
+            cert_info="$("$rcodesign_bin" analyze-certificate \
+              --p12-file "$signing_dir/developer-id.p12" \
+              --p12-password-file "$signing_dir/p12-password")"
+            grep -q "Guessed Certificate Profile:.*DeveloperIdApplication" <<< "$cert_info" || {
+              echo "::error::certificate is not a Developer ID Application certificate"
+              exit 1
+            }
+            grep -q "Team ID:.*JW6Y669B67" <<< "$cert_info" || {
+              echo "::error::certificate does not belong to Vercel team JW6Y669B67"
+              exit 1
+            }
+
+            "$rcodesign_bin" sign \
+              --for-notarization \
+              --binary-identifier com.vercel.local-sandbox-vz \
+              --entitlements-xml-file "$PWD/entitlements.plist" \
+              --p12-file "$signing_dir/developer-id.p12" \
+              --p12-password-file "$signing_dir/p12-password" \
+              "$binary"
+
+            /usr/bin/codesign --verify --strict \
+              -R '=identifier "com.vercel.local-sandbox-vz" and anchor apple generic and certificate leaf[subject.OU] = "JW6Y669B67"' \
+              "$binary"
+            /usr/bin/codesign -d --entitlements - --xml "$binary" | grep -q "com.apple.security.virtualization" || {
+              echo "::error::signed binary is missing com.apple.security.virtualization entitlement"
+              exit 1
+            }
+
+            /usr/bin/ditto -c -k --keepParent "$binary" "$notary_zip"
+            "$rcodesign_bin" notary-submit \
+              --api-key-file "$signing_dir/api-key.json" \
+              --wait \
+              --max-wait-seconds 1200 \
+              "$notary_zip"
+
+            notarized=0
+            for attempt in $(seq 1 10); do
+              if /usr/bin/codesign --verify --strict --check-notarization -R '=notarized' --verbose "$binary"; then
+                notarized=1
+                break
+              fi
+              echo "Notarization ticket not yet visible (attempt $attempt/10); retrying in 15s..."
+              sleep 15
+            done
+            if [[ "$notarized" -ne 1 ]]; then
+              echo "::error::Apple notarization ticket was not published in time"
+              exit 1
+            fi
+
+            echo "signing=developer-id-notarized" >> "$GITHUB_OUTPUT"
+          else
+            /usr/bin/codesign \
+              --force \
+              --sign - \
+              --entitlements "$PWD/entitlements.plist" \
+              "$binary"
+            /usr/bin/codesign --verify --strict --verbose=2 "$binary"
+            echo "signing=ad-hoc" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Clean up temporary signing artifacts
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/apple-signing" "$RUNNER_TEMP/rcodesign" "$RUNNER_TEMP/local-sandbox-vz-darwin-arm64.zip"
+      - name: Verify --version-json and protocol tests
+        id: verify_version
+        working-directory: tools/local-sandbox-vz
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          binary="$PWD/dist/local-sandbox-vz-darwin-arm64"
+          chmod +x "$binary"
+          version_json="$("$binary" --version-json)"
+          echo "$version_json"
+          protocol_version="$(python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["protocol_version"] == 1, data
+          b = data["build"]
+          assert b["version"] == os.environ["VERSION"], b
+          assert b["build_key"] == os.environ["BUILD_KEY"], b
+          assert b["source_revision"] == os.environ["SOURCE_REVISION"], b
+          print(data["protocol_version"])
+          ' <<< "$version_json")"
+          echo "protocol_version=$protocol_version" >> "$GITHUB_OUTPUT"
+          ./test.sh --binary "$binary"
+          shasum -a 256 "$binary" | awk '{print $1 "  local-sandbox-vz-darwin-arm64"}' \
+            > "$PWD/dist/local-sandbox-vz-darwin-arm64.sha256"
+      - name: Upload runner for publication job
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-sandbox-vz-darwin-arm64
+          path: tools/local-sandbox-vz/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish OCI artifact
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify main matches the planned runner build
+        working-directory: tools/local-sandbox-vz
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          main_build_key=$(env -u BUILD_KEY ./build.sh --print-build-key)
+          main_source_revision=$(git log -1 --format=%H -- .)
+          if [ "$BUILD_KEY" != "$main_build_key" ] || \
+            [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
+            echo "::error::planned runner build does not match current main; rerun the workflow from main"
+            exit 1
+          fi
+      - name: Install ORAS
+        uses: oras-project/setup-oras@v1
+      - name: Download runner artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: local-sandbox-vz-darwin-arm64
+          path: dist
+      - name: Validate artifact authority
+        env:
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+        run: |
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/vz-runner"
+          if [ "$OCI_REPOSITORY" != "$expected" ]; then
+            echo "::error::OCI repository must be $expected"
+            exit 1
+          fi
+      - name: Stage license and verify no unattributed Swift packages
+        run: |
+          set -euo pipefail
+          if [ -f tools/local-sandbox-vz/Package.swift ] || [ -f tools/local-sandbox-vz/Package.resolved ]; then
+            echo "::error::tools/local-sandbox-vz has SwiftPM dependencies; bundle third-party notices before publishing"
+            exit 1
+          fi
+          cp LICENSE dist/LICENSE
+          test -s dist/LICENSE
+          sha256sum dist/LICENSE | awk '{print $1 "  LICENSE"}' > dist/LICENSE.sha256
+      - name: Build manifest
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          PROTOCOL_VERSION: ${{ needs.build.outputs.protocol_version }}
+          SIGNING: ${{ needs.build.outputs.signing }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          arm64_sha=$(cut -d' ' -f1 dist/local-sandbox-vz-darwin-arm64.sha256)
+          license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
+          jq -n \
+            --arg repository "$OCI_REPOSITORY" \
+            --arg build_key "$BUILD_KEY" \
+            --arg version "$VERSION" \
+            --arg source_revision "$SOURCE_REVISION" \
+            --arg signing "$SIGNING" \
+            --arg arm64_sha "$arm64_sha" \
+            --arg license_sha "$license_sha" \
+            --argjson protocol_version "$PROTOCOL_VERSION" \
+            '{
+              schema_version: 1,
+              protocol_version: $protocol_version,
+              repository: $repository,
+              build_key: $build_key,
+              version: $version,
+              source_revision: $source_revision,
+              signing: $signing,
+              binaries: {
+                "darwin-arm64": {
+                  file: "local-sandbox-vz-darwin-arm64",
+                  sha256: $arm64_sha
+                }
+              },
+              licenses: {
+                spdx: "MIT",
+                third_party_dependencies: [],
+                license: {
+                  file: "LICENSE",
+                  sha256: $license_sha
+                }
+              }
+            }' > dist/vz-runner-manifest.json
+      - name: Publish OCI artifact
+        working-directory: dist
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          GHCR_TOKEN: ${{ github.token }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          reference="$OCI_REPOSITORY:$BUILD_KEY"
+          oras push "$reference" \
+            --artifact-type application/vnd.vercel.local-sandbox.vz-runner.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --annotation "org.opencontainers.image.version=$VERSION" \
+            --annotation "org.opencontainers.image.licenses=MIT" \
+            local-sandbox-vz-darwin-arm64:application/vnd.vercel.local-sandbox.vz-runner.binary.v1 \
+            vz-runner-manifest.json:application/vnd.vercel.local-sandbox.vz-runner.manifest.v1 \
+            LICENSE:text/plain
+          digest=$(oras manifest fetch --descriptor "$reference" | \
+            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
+      - name: Pull with workflow credentials and verify artifact
+        run: |
+          set -euo pipefail
+          mkdir verify
+          oras pull "$DIGEST_REFERENCE" -o verify
+          expected=$(jq -er '.binaries["darwin-arm64"].sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
+          actual=$(sha256sum verify/local-sandbox-vz-darwin-arm64 | cut -d' ' -f1)
+          test "$actual" = "$expected"
+          expected_license=$(jq -er '.licenses.license.sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
+          actual_license=$(sha256sum verify/LICENSE | cut -d' ' -f1)
+          test "$actual_license" = "$expected_license"
+          test -s verify/LICENSE
+          echo "Published verified runner artifact: $DIGEST_REFERENCE"

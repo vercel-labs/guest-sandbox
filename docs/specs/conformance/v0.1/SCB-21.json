@@ -1,0 +1,46 @@
+{
+  "id": "SCB-21",
+  "name": "aws_sigv4 fails closed with scb_unsupported when unimplemented",
+  "required_capabilities": ["scb.core", "scb.aws_sigv4"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-sigv4",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "aws-s3-ro",
+        "credentials": [
+          {
+            "id": "access_key_id",
+            "placements": [
+              { "kind": "aws_sigv4", "service": "s3", "region": "us-east-1" }
+            ]
+          },
+          {
+            "id": "secret_access_key",
+            "placements": [
+              { "kind": "aws_sigv4", "service": "s3", "region": "us-east-1" }
+            ]
+          }
+        ],
+        "endpoints": [{ "host": "s3.us-east-1.amazonaws.com", "port": 443 }]
+      },
+      "bindings": {
+        "access_key_id": {
+          "placeholder": "scb_ph_v1_ssssssssssssssssssssss",
+          "secret": { "kind": "inline", "value": "AKIAEXAMPLE123" }
+        },
+        "secret_access_key": {
+          "placeholder": "scb_ph_v1_tttttttttttttttttttttt",
+          "secret": { "kind": "inline", "value": "secret-access-key-21" }
+        }
+      }
+    }
+  ],
+  "expect_admission_error": {
+    "code": "scb_unsupported",
+    "missing_capabilities": ["scb.aws_sigv4"]
+  }
+}

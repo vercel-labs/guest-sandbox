@@ -1,0 +1,58 @@
+{
+  "id": "SCB-19",
+  "name": "query parameter substitution encodes reserved bytes and rejects duplicates",
+  "required_capabilities": ["scb.core", "scb.query"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-query",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "query-api",
+        "credentials": [
+          {
+            "id": "api_key",
+            "placements": [{ "kind": "query", "param": "key" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "api_key": {
+          "placeholder": "scb_ph_v1_qqqqqqqqqqqqqqqqqqqqqq",
+          "secret": { "kind": "inline", "value": "sec&a=1+2" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/search?keep=hello+world&key=scb_ph_v1_qqqqqqqqqqqqqqqqqqqqqq&z=1",
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_target": "/v1/search?keep=hello+world&key=sec%26a%3D1%2B2&z=1"
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/search?key=scb_ph_v1_qqqqqqqqqqqqqqqqqqqqqq&key=other",
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_duplicate_slot",
+        "upstream_received": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "id": "SCB-02",
+  "name": "git Basic auth password substitution preserves username",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-git",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "git-basic",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization_basic_password" }]
+          }
+        ],
+        "endpoints": [{ "host": "git.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          "secret": { "kind": "inline", "value": "ghp_real:with:colon" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "git.example.test",
+      "host": "git.example.test",
+      "method": "POST",
+      "target": "/org/repo.git/git-upload-pack",
+      "headers": {
+        "Authorization": "Basic eC1hY2Nlc3MtdG9rZW46c2NiX3BoX3YxX2FhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3JlYWw6d2l0aDpjb2xvbg=="
+        }
+      }
+    }
+  ]
+}

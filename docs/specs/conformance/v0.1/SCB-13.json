@@ -1,0 +1,69 @@
+{
+  "id": "SCB-13",
+  "name": "honest unsupported capability and unresolved ref rejection at admission",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-ref",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "ref-rejected",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_mmmmmmmmmmmmmmmmmmmmmm",
+          "secret": { "kind": "ref", "uri": "op://Work/GitHub/token" }
+        }
+      }
+    }
+  ],
+  "expect_admission_error": {
+    "code": "scb_invalid_grant"
+  },
+  "steps": [
+    {
+      "action": "set_grants",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-unsup",
+          "expires_at_offset_sec": 300,
+          "mode": "placeholder",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "unsup-check",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [
+                  { "kind": "path_template", "pattern": "/bot{credential}/**" }
+                ]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_mmmmmmmmmmmmmmmmmmmmmm",
+              "secret": { "kind": "inline", "value": "bot-secret" }
+            }
+          }
+        }
+      ],
+      "expect_admission_error": {
+        "code": "scb_unsupported",
+        "missing_capabilities": ["scb.path_template"]
+      }
+    }
+  ]
+}

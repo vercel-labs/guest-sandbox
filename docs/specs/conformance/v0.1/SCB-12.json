@@ -1,0 +1,52 @@
+{
+  "id": "SCB-12",
+  "name": "duplicate inspected auth header smuggling rejected",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-dup",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "dup-check",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_llllllllllllllllllllll",
+          "secret": { "kind": "inline", "value": "secret-dup-12" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/me",
+      "multi_headers": [
+        {
+          "name": "Authorization",
+          "value": "Bearer scb_ph_v1_llllllllllllllllllllll"
+        },
+        { "name": "Authorization", "value": "Bearer benign" }
+      ],
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_duplicate_slot",
+        "upstream_received": false
+      }
+    }
+  ]
+}

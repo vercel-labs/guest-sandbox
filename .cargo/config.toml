@@ -1,0 +1,2 @@
+[alias]
+local-sandbox = "run -p local-sandbox-cli --"

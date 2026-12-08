@@ -1,0 +1,48 @@
+{
+  "id": "SCB-05",
+  "name": "wrong placement slot rejected",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-bearer-only",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "bearer-only",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_eeeeeeeeeeeeeeeeeeeeee",
+          "secret": { "kind": "inline", "value": "secret-bearer-only" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/me",
+      "headers": {
+        "X-API-Key": "scb_ph_v1_eeeeeeeeeeeeeeeeeeeeee"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_placeholder_misbound",
+        "upstream_received": false
+      }
+    }
+  ]
+}

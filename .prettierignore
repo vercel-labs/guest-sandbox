@@ -1,0 +1,12 @@
+.git/
+.next/
+.turbo/
+coverage/
+dist/
+node_modules/
+target/
+vendor/
+
+Cargo.lock
+pnpm-lock.yaml
+**/Cargo.lock

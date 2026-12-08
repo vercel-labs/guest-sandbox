@@ -1,0 +1,35 @@
+{
+  "name": "local-sandbox-workspace",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.32.1",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "format": "pnpm format:rust && pnpm format:toml && pnpm format:text",
+    "format:check": "pnpm format:rust:check && pnpm format:toml:check && pnpm format:text:check",
+    "format:rust": "cargo fmt --all",
+    "format:rust:check": "cargo fmt --all -- --check",
+    "format:toml": "taplo format Cargo.toml deny.toml rust-toolchain.toml rustfmt.toml \"crates/*/Cargo.toml\"",
+    "format:toml:check": "taplo format --check Cargo.toml deny.toml rust-toolchain.toml rustfmt.toml \"crates/*/Cargo.toml\"",
+    "format:text": "prettier --write . --ignore-unknown",
+    "format:text:check": "prettier --check . --ignore-unknown",
+    "test": "node --test packages/local-sandbox-client/test/*.test.mjs",
+    "typecheck": "tsc -p packages/local-sandbox-client/tsconfig.json"
+  },
+  "devDependencies": {
+    "@taplo/cli": "0.7.0",
+    "@types/node": "^22.15.21",
+    "@vercel/sandbox": "5.1.0",
+    "prettier": "3.8.3",
+    "typescript": "^5.8.3",
+    "undici": "7.30.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "zod": "^4.6.7"
+    }
+  }
+}

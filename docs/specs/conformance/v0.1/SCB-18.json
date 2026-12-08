@@ -1,0 +1,69 @@
+{
+  "id": "SCB-18",
+  "name": "authorization_basic_username preserves empty and non-empty password",
+  "required_capabilities": ["scb.core", "scb.basic_username"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-stripe",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "stripe-basic",
+        "credentials": [
+          {
+            "id": "secret_key",
+            "placeholder_prefix": "sk_test_scb_",
+            "placements": [{ "kind": "authorization_basic_username" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.stripe.com", "port": 443 }]
+      },
+      "bindings": {
+        "secret_key": {
+          "placeholder": "sk_test_scb_pppppppppppppppppppppp",
+          "secret": { "kind": "inline", "value": "sk_test_real_18" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.stripe.com",
+      "host": "api.stripe.com",
+      "method": "GET",
+      "target": "/v1/customers",
+      "headers": {
+        "Authorization": "Basic c2tfdGVzdF9zY2JfcHBwcHBwcHBwcHBwcHBwcHBwcHBwcDo="
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Basic c2tfdGVzdF9yZWFsXzE4Og=="
+        }
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.stripe.com",
+      "host": "api.stripe.com",
+      "method": "GET",
+      "target": "/v1/customers",
+      "headers": {
+        "Authorization": "Basic c2tfdGVzdF9zY2JfcHBwcHBwcHBwcHBwcHBwcHBwcHBwcDpwdzE4"
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Basic c2tfdGVzdF9yZWFsXzE4OnB3MTg="
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "SCB-07",
+  "name": "TLS SNI vs HTTP Host mismatch rejected",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-sni",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "sni-check",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_gggggggggggggggggggggg",
+          "secret": { "kind": "inline", "value": "secret-sni-bound" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "other.example.test",
+      "method": "GET",
+      "target": "/fronting",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_gggggggggggggggggggggg"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_authority_mismatch",
+        "upstream_received": false
+      }
+    }
+  ]
+}

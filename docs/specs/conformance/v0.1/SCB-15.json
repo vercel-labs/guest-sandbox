@@ -1,0 +1,102 @@
+{
+  "id": "SCB-15",
+  "name": "method path allow, deny precedence, and unauthenticated passthrough orthogonality",
+  "required_capabilities": ["scb.core", "scb.l7_rules"],
+  "policy_mode": "allow_list",
+  "allowed_hosts": ["github.com"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-gh-ro",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "github-readonly",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization_basic_password" }]
+          }
+        ],
+        "endpoints": [
+          {
+            "host": "github.com",
+            "port": 443,
+            "rules": [
+              {
+                "action": "allow",
+                "methods": ["GET", "HEAD"],
+                "paths": ["/**"]
+              },
+              {
+                "action": "allow",
+                "methods": ["POST"],
+                "paths": ["/**/git-upload-pack"]
+              },
+              {
+                "action": "deny",
+                "methods": ["POST"],
+                "paths": ["/**/git-receive-pack"]
+              }
+            ]
+          }
+        ]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_nnnnnnnnnnnnnnnnnnnnnn",
+          "secret": { "kind": "inline", "value": "ghp_readonly_15" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "github.com",
+      "host": "github.com",
+      "method": "POST",
+      "target": "/org/repo.git/git-upload-pack",
+      "headers": {
+        "Authorization": "Basic eC1hY2Nlc3MtdG9rZW46c2NiX3BoX3YxX25ubm5ubm5ubm5ubm5ubm5ubm5ubm4="
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3JlYWRvbmx5XzE1"
+        }
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "github.com",
+      "host": "github.com",
+      "method": "POST",
+      "target": "/org/repo.git/git-receive-pack",
+      "headers": {
+        "Authorization": "Basic eC1hY2Nlc3MtdG9rZW46c2NiX3BoX3YxX25ubm5ubm5ubm5ubm5ubm5ubm5ubm4="
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_endpoint_denied",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "github.com",
+      "host": "github.com",
+      "method": "POST",
+      "target": "/org/repo.git/git-receive-pack",
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "id": "SCB-04",
+  "name": "cross-host confused-deputy probe rejected",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-host-a",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "host-a",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_cccccccccccccccccccccc",
+          "secret": { "kind": "inline", "value": "secret-host-a-only" }
+        }
+      }
+    },
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-host-b",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "host-b",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "other.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_dddddddddddddddddddddd",
+          "secret": { "kind": "inline", "value": "secret-host-b-only" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "other.example.test",
+      "host": "other.example.test",
+      "method": "GET",
+      "target": "/steal",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_cccccccccccccccccccccc"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_placeholder_misbound",
+        "upstream_received": false
+      }
+    }
+  ]
+}

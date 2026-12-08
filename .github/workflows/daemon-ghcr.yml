@@ -1,0 +1,248 @@
+name: Daemon GHCR publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      oci_repository:
+        description: OCI repository without tag or digest
+        required: true
+        default: ghcr.io/vercel-labs/local-sandbox/daemon
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Compute build identity
+    runs-on: ubuntu-latest
+    outputs:
+      build_key: ${{ steps.identity.outputs.build_key }}
+      commit: ${{ steps.identity.outputs.commit }}
+      tree: ${{ steps.identity.outputs.tree }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute identity
+        id: identity
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/local-sandbox-daemon/Cargo.toml", "rb"))["package"]["version"])')
+          build_key="v${version}-${commit:0:12}"
+          {
+            echo "build_key=$build_key"
+            echo "commit=$commit"
+            echo "tree=$tree"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build darwin-arm64
+    needs: plan
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build daemon and CLI release binaries
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo build --release --locked -p local-sandbox-daemon -p local-sandbox-cli
+          mkdir -p dist
+          cp target/release/local-sandbox-daemon dist/local-sandbox-daemon-darwin-arm64
+          cp target/release/local-sandbox dist/local-sandbox-darwin-arm64
+          chmod +x dist/local-sandbox-daemon-darwin-arm64 dist/local-sandbox-darwin-arm64
+          ./dist/local-sandbox-daemon-darwin-arm64 --help > /dev/null
+          ./dist/local-sandbox-darwin-arm64 --help > /dev/null
+          shasum -a 256 dist/local-sandbox-daemon-darwin-arm64 | awk '{print $1 "  local-sandbox-daemon-darwin-arm64"}' \
+            > dist/local-sandbox-daemon-darwin-arm64.sha256
+          shasum -a 256 dist/local-sandbox-darwin-arm64 | awk '{print $1 "  local-sandbox-darwin-arm64"}' \
+            > dist/local-sandbox-darwin-arm64.sha256
+      - name: Generate license and third-party notices
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/LICENSE
+          python3 scripts/generate-third-party-notices.py \
+            --packages local-sandbox-daemon,local-sandbox-cli \
+            --target aarch64-apple-darwin \
+            --title "LOCAL-SANDBOX DAEMON AND CLI - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --offline \
+            --output dist/THIRD_PARTY_NOTICES.txt
+          test -s dist/LICENSE
+          test -s dist/THIRD_PARTY_NOTICES.txt
+          shasum -a 256 dist/LICENSE | awk '{print $1 "  LICENSE"}' \
+            > dist/LICENSE.sha256
+          shasum -a 256 dist/THIRD_PARTY_NOTICES.txt | awk '{print $1 "  THIRD_PARTY_NOTICES.txt"}' \
+            > dist/THIRD_PARTY_NOTICES.txt.sha256
+      - name: Upload binaries for publication job
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-sandbox-daemon-darwin-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish OCI artifact
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify main matches the planned daemon build
+        env:
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          TREE: ${{ needs.plan.outputs.tree }}
+        run: |
+          set -euo pipefail
+          main_commit=$(git rev-parse HEAD)
+          main_tree=$(git rev-parse 'HEAD^{tree}')
+          if [ "$COMMIT" != "$main_commit" ] || [ "$TREE" != "$main_tree" ]; then
+            echo "::error::planned daemon build does not match current main; rerun the workflow from main"
+            exit 1
+          fi
+      - name: Install ORAS
+        uses: oras-project/setup-oras@v1
+      - name: Download daemon artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: local-sandbox-daemon-darwin-arm64
+          path: dist
+      - name: Validate artifact authority
+        env:
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+        run: |
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/daemon"
+          if [ "$OCI_REPOSITORY" != "$expected" ]; then
+            echo "::error::OCI repository must be $expected"
+            exit 1
+          fi
+      - name: Build manifest
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-darwin-arm64.sha256)
+          cli_sha=$(cut -d' ' -f1 dist/local-sandbox-darwin-arm64.sha256)
+          license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
+          notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES.txt.sha256)
+          jq -n \
+            --arg repository "$OCI_REPOSITORY" \
+            --arg build_key "$BUILD_KEY" \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg tree "$TREE" \
+            --arg daemon_sha "$daemon_sha" \
+            --arg cli_sha "$cli_sha" \
+            --arg license_sha "$license_sha" \
+            --arg notices_sha "$notices_sha" \
+            '{
+              schema_version: 1,
+              repository: $repository,
+              build_key: $build_key,
+              version: $version,
+              commit: $commit,
+              tree: $tree,
+              binaries: {
+                "darwin-arm64": {
+                  daemon: {
+                    file: "local-sandbox-daemon-darwin-arm64",
+                    sha256: $daemon_sha
+                  },
+                  cli: {
+                    file: "local-sandbox-darwin-arm64",
+                    sha256: $cli_sha
+                  }
+                }
+              },
+              licenses: {
+                spdx: "MIT",
+                license: {
+                  file: "LICENSE",
+                  sha256: $license_sha
+                },
+                third_party_notices: {
+                  file: "THIRD_PARTY_NOTICES.txt",
+                  sha256: $notices_sha
+                }
+              }
+            }' > dist/daemon-manifest.json
+      - name: Publish OCI artifact
+        working-directory: dist
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          GHCR_TOKEN: ${{ github.token }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          reference="$OCI_REPOSITORY:$BUILD_KEY"
+          oras push "$reference" \
+            --artifact-type application/vnd.vercel.local-sandbox.daemon.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$COMMIT" \
+            --annotation "org.opencontainers.image.version=$VERSION" \
+            --annotation "org.opencontainers.image.licenses=MIT" \
+            local-sandbox-daemon-darwin-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
+            local-sandbox-darwin-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
+            daemon-manifest.json:application/vnd.vercel.local-sandbox.daemon.manifest.v1 \
+            LICENSE:text/plain \
+            THIRD_PARTY_NOTICES.txt:text/plain
+          digest=$(oras manifest fetch --descriptor "$reference" | \
+            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
+      - name: Pull with workflow credentials and verify artifacts
+        run: |
+          set -euo pipefail
+          mkdir verify
+          oras pull "$DIGEST_REFERENCE" -o verify
+          expected_daemon=$(jq -er '.binaries["darwin-arm64"].daemon.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
+          expected_cli=$(jq -er '.binaries["darwin-arm64"].cli.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
+          expected_license=$(jq -er '.licenses.license.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
+          expected_notices=$(jq -er '.licenses.third_party_notices.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
+          actual_daemon=$(sha256sum verify/local-sandbox-daemon-darwin-arm64 | cut -d' ' -f1)
+          actual_cli=$(sha256sum verify/local-sandbox-darwin-arm64 | cut -d' ' -f1)
+          actual_license=$(sha256sum verify/LICENSE | cut -d' ' -f1)
+          actual_notices=$(sha256sum verify/THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)
+          test "$actual_daemon" = "$expected_daemon"
+          test "$actual_cli" = "$expected_cli"
+          test "$actual_license" = "$expected_license"
+          test "$actual_notices" = "$expected_notices"
+          test -s verify/LICENSE
+          test -s verify/THIRD_PARTY_NOTICES.txt
+          echo "Published verified daemon artifact: $DIGEST_REFERENCE"
+          {
+            echo "### Published daemon OCI artifact"
+            echo ""
+            echo "- Reference: \`$DIGEST_REFERENCE\`"
+            echo "- Daemon SHA-256: \`$actual_daemon\`"
+            echo "- CLI SHA-256: \`$actual_cli\`"
+            echo "- License SHA-256: \`$actual_license\`"
+            echo "- Third-party notices SHA-256: \`$actual_notices\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,52 @@
+{
+  "id": "SCB-03",
+  "name": "header placement case-insensitive name and prefix",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-header",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "header-prefix",
+        "credentials": [
+          {
+            "id": "api_key",
+            "placements": [
+              { "kind": "header", "name": "X-API-Key", "prefix": "Token " }
+            ]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "api_key": {
+          "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+          "secret": { "kind": "inline", "value": "real-key-03" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/status",
+      "headers": {
+        "x-api-key": "Token scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "X-API-Key": "Token real-key-03"
+        }
+      }
+    }
+  ]
+}
