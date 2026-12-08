@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "kernel": {
-    "reference": "ghcr.io/vercel-labs/local-sandbox/kernel@sha256:52a45de188d205da51555e9bf48cf91822b8ced247499195eacc1f3609e7b8b1",
-    "build_key": "kata-4.4.0-linux-6.18.62-3da04486cbf6b160",
+    "reference": "ghcr.io/vercel-labs/local-sandbox/kernel@sha256:9aa9cc2bc77d1fa45d6cf974328ff5272402b06daebc4ac8278062d424ea2406",
+    "build_key": "kata-4.4.0-linux-6.18.62-805563e2d4421c09",
     "vmlinux_zst": {
       "file": "vmlinux-arm64.zst",
       "compressed_sha256": "aab5d919ffeef0578c0e42b573827b3b40bec601128613cde71294cb00a9ef13",
@@ -12,32 +12,32 @@
     },
     "initrd_gz": {
       "file": "initrd-arm64.cpio.gz",
-      "sha256": "200045a0573ab12ce1782c701ca68347c2a42d6730133814681ab14a20eeefed",
-      "size": 2531921
+      "sha256": "c26e96291185a462bb75d2a2965c4ff7eb456ea195df8891f111f961c3610266",
+      "size": 2546886
     }
   },
   "vz_runner": {
-    "reference": "ghcr.io/vercel-labs/local-sandbox/vz-runner@sha256:d8ca78be1ab2455b4cc94ace6dd9d31fa48658a3d7dd3959fb5735b13165ba5f",
+    "reference": "ghcr.io/vercel-labs/local-sandbox/vz-runner@sha256:f7272e3451f7d9a9c1ad85bbf41c488919bb343f31501cbccefc9e472d9a41f3",
     "protocol_version": 1,
     "build_key": "vz-v1-9807053f794263454a80",
     "signing": "ad-hoc",
     "binaries": {
       "darwin-arm64": {
         "file": "local-sandbox-vz-darwin-arm64",
-        "sha256": "30730db91eb1eb07137ef4ed6d1b8244f71052a6a81661c410663f8b2b07c3fe",
+        "sha256": "a4aa298bb42edf2c472c47cf4cadbfd2bbde1a2dd48a71a8c3dbc858fb0cb602",
         "size": 390032
       }
     }
   },
   "default_image": {
     "runtime": "node24",
-    "reference": "ghcr.io/vercel-labs/local-sandbox/runtime-node24@sha256:e02251471789dc9cd392016b77b2df40ffd231e8448ba78c13082c252b711078",
-    "build_key": "node24-arm64-009744d2954a03a0",
+    "reference": "ghcr.io/vercel-labs/local-sandbox/runtime-node24@sha256:b37e0539d6eb8954ab1abd65f5db333957b929d3ff281744b13f01b931d2e1f9",
+    "build_key": "node24-arm64-27949700be2fd99c",
     "disk_zst": {
       "file": "node24-arm64.ext4.zst",
-      "compressed_sha256": "0d5f190a5fe2ba30f407f2d73345b1a444d3499585211685adaa479d027e1aba",
-      "compressed_size": 119939667,
-      "expanded_sha256": "64e467f134705322d0bd632b85e8b498b235ed277c9390229944dceb457fbc97",
+      "compressed_sha256": "3fad96696aa9b6d7ded85007269889db6a115cf6c01cede213b9348e64e4b46d",
+      "compressed_size": 120678657,
+      "expanded_sha256": "3e587b0a5953327c88a5f5a426d61d8814b8a3935c51b65f08d357cb1317d54b",
       "expanded_size": 32212254720
     }
   }
