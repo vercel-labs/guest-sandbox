@@ -363,7 +363,8 @@ def load_srpm_index_from_mirror(mirror_base: str) -> dict[str, dict[str, object]
                 pkg_size = int(size_el.attrib["package"])
             except ValueError:
                 pkg_size = None
-        download_url = urllib.parse.urljoin(mirror_base, href)
+        encoded_href = urllib.parse.quote(href, safe="/-._~")
+        download_url = urllib.parse.urljoin(mirror_base, encoded_href)
         existing = index.get(filename)
         if existing is not None and existing["sha256"] != digest:
             raise RuntimeError(
