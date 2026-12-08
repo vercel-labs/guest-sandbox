@@ -81,7 +81,6 @@ jobs:
             --packages local-sandbox-daemon,local-sandbox-cli \
             --target aarch64-apple-darwin \
             --title "LOCAL-SANDBOX DAEMON AND CLI - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
-            --offline \
             --output dist/THIRD_PARTY_NOTICES.txt
           test -s dist/LICENSE
           test -s dist/THIRD_PARTY_NOTICES.txt
