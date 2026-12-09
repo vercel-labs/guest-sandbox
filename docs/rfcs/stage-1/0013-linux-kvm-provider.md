@@ -1,6 +1,6 @@
 # RFC 0013: Rootless Linux KVM Virtualization with Firecracker
 
-Status: stage-0
+Status: stage-1
 Date: 2026-12-08
 Updated: 2026-12-09
 
