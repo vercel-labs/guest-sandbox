@@ -46,9 +46,25 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build darwin-arm64
+    name: Build ${{ matrix.target }}
     needs: plan
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runs_on: macos-15
+            rust_target: aarch64-apple-darwin
+            expected_uname_m: arm64
+          - target: linux-x86_64
+            runs_on: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            expected_uname_m: x86_64
+          - target: linux-arm64
+            runs_on: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            expected_uname_m: aarch64
+    runs-on: ${{ matrix.runs_on }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,40 +74,67 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: daemon-${{ matrix.target }}
       - name: Build daemon and CLI release binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_UNAME_M: ${{ matrix.expected_uname_m }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$EXPECTED_UNAME_M"
           cargo build --release --locked -p local-sandbox-daemon -p local-sandbox-cli
           mkdir -p dist
-          cp target/release/local-sandbox-daemon dist/local-sandbox-daemon-darwin-arm64
-          cp target/release/local-sandbox dist/local-sandbox-darwin-arm64
-          chmod +x dist/local-sandbox-daemon-darwin-arm64 dist/local-sandbox-darwin-arm64
-          ./dist/local-sandbox-daemon-darwin-arm64 --help > /dev/null
-          ./dist/local-sandbox-darwin-arm64 --help > /dev/null
-          shasum -a 256 dist/local-sandbox-daemon-darwin-arm64 | awk '{print $1 "  local-sandbox-daemon-darwin-arm64"}' \
-            > dist/local-sandbox-daemon-darwin-arm64.sha256
-          shasum -a 256 dist/local-sandbox-darwin-arm64 | awk '{print $1 "  local-sandbox-darwin-arm64"}' \
-            > dist/local-sandbox-darwin-arm64.sha256
+          daemon_file="local-sandbox-daemon-${TARGET}"
+          cli_file="local-sandbox-${TARGET}"
+          cp target/release/local-sandbox-daemon "dist/${daemon_file}"
+          cp target/release/local-sandbox "dist/${cli_file}"
+          chmod +x "dist/${daemon_file}" "dist/${cli_file}"
+          "./dist/${daemon_file}" --help > /dev/null
+          "./dist/${cli_file}" --help > /dev/null
+
+          sha256_file() {
+            local file="$1"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file" | awk -v name="$(basename "$file")" '{print $1 "  " name}'
+            else
+              shasum -a 256 "$file" | awk -v name="$(basename "$file")" '{print $1 "  " name}'
+            fi
+          }
+
+          sha256_file "dist/${daemon_file}" > "dist/${daemon_file}.sha256"
+          sha256_file "dist/${cli_file}" > "dist/${cli_file}.sha256"
       - name: Generate license and third-party notices
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
           cp LICENSE dist/LICENSE
+          notices_file="THIRD_PARTY_NOTICES-${TARGET}.txt"
           python3 scripts/generate-third-party-notices.py \
             --packages local-sandbox-daemon,local-sandbox-cli \
-            --target aarch64-apple-darwin \
-            --title "LOCAL-SANDBOX DAEMON AND CLI - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
-            --output dist/THIRD_PARTY_NOTICES.txt
+            --target "$RUST_TARGET" \
+            --title "LOCAL-SANDBOX DAEMON AND CLI (${TARGET}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --output "dist/${notices_file}"
           test -s dist/LICENSE
-          test -s dist/THIRD_PARTY_NOTICES.txt
-          shasum -a 256 dist/LICENSE | awk '{print $1 "  LICENSE"}' \
-            > dist/LICENSE.sha256
-          shasum -a 256 dist/THIRD_PARTY_NOTICES.txt | awk '{print $1 "  THIRD_PARTY_NOTICES.txt"}' \
-            > dist/THIRD_PARTY_NOTICES.txt.sha256
+          test -s "dist/${notices_file}"
+
+          sha256_file() {
+            local file="$1"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file" | awk -v name="$(basename "$file")" '{print $1 "  " name}'
+            else
+              shasum -a 256 "$file" | awk -v name="$(basename "$file")" '{print $1 "  " name}'
+            fi
+          }
+
+          sha256_file dist/LICENSE > dist/LICENSE.sha256
+          sha256_file "dist/${notices_file}" > "dist/${notices_file}.sha256"
       - name: Upload binaries for publication job
         uses: actions/upload-artifact@v4
         with:
-          name: local-sandbox-daemon-darwin-arm64
+          name: local-sandbox-daemon-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -122,11 +165,12 @@ jobs:
           fi
       - name: Install ORAS
         uses: oras-project/setup-oras@v1
-      - name: Download daemon artifact
+      - name: Download daemon artifacts
         uses: actions/download-artifact@v4
         with:
-          name: local-sandbox-daemon-darwin-arm64
+          pattern: "local-sandbox-daemon-*"
           path: dist
+          merge-multiple: true
       - name: Validate artifact authority
         env:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
@@ -145,22 +189,38 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-darwin-arm64.sha256)
-          cli_sha=$(cut -d' ' -f1 dist/local-sandbox-darwin-arm64.sha256)
+          darwin_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-darwin-arm64.sha256)
+          darwin_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-darwin-arm64.sha256)
+          darwin_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-darwin-arm64.txt.sha256)
+
+          linux_x86_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-linux-x86_64.sha256)
+          linux_x86_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-linux-x86_64.sha256)
+          linux_x86_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-linux-x86_64.txt.sha256)
+
+          linux_arm_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-linux-arm64.sha256)
+          linux_arm_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-linux-arm64.sha256)
+          linux_arm_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-linux-arm64.txt.sha256)
+
           license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
-          notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES.txt.sha256)
+
           jq -n \
             --arg repository "$OCI_REPOSITORY" \
             --arg build_key "$BUILD_KEY" \
             --arg version "$VERSION" \
             --arg commit "$COMMIT" \
             --arg tree "$TREE" \
-            --arg daemon_sha "$daemon_sha" \
-            --arg cli_sha "$cli_sha" \
+            --arg darwin_daemon_sha "$darwin_daemon_sha" \
+            --arg darwin_cli_sha "$darwin_cli_sha" \
+            --arg darwin_notices_sha "$darwin_notices_sha" \
+            --arg linux_x86_daemon_sha "$linux_x86_daemon_sha" \
+            --arg linux_x86_cli_sha "$linux_x86_cli_sha" \
+            --arg linux_x86_notices_sha "$linux_x86_notices_sha" \
+            --arg linux_arm_daemon_sha "$linux_arm_daemon_sha" \
+            --arg linux_arm_cli_sha "$linux_arm_cli_sha" \
+            --arg linux_arm_notices_sha "$linux_arm_notices_sha" \
             --arg license_sha "$license_sha" \
-            --arg notices_sha "$notices_sha" \
             '{
-              schema_version: 1,
+              schema_version: 2,
               repository: $repository,
               build_key: $build_key,
               version: $version,
@@ -170,11 +230,43 @@ jobs:
                 "darwin-arm64": {
                   daemon: {
                     file: "local-sandbox-daemon-darwin-arm64",
-                    sha256: $daemon_sha
+                    sha256: $darwin_daemon_sha
                   },
                   cli: {
                     file: "local-sandbox-darwin-arm64",
-                    sha256: $cli_sha
+                    sha256: $darwin_cli_sha
+                  },
+                  third_party_notices: {
+                    file: "THIRD_PARTY_NOTICES-darwin-arm64.txt",
+                    sha256: $darwin_notices_sha
+                  }
+                },
+                "linux-x86_64": {
+                  daemon: {
+                    file: "local-sandbox-daemon-linux-x86_64",
+                    sha256: $linux_x86_daemon_sha
+                  },
+                  cli: {
+                    file: "local-sandbox-linux-x86_64",
+                    sha256: $linux_x86_cli_sha
+                  },
+                  third_party_notices: {
+                    file: "THIRD_PARTY_NOTICES-linux-x86_64.txt",
+                    sha256: $linux_x86_notices_sha
+                  }
+                },
+                "linux-arm64": {
+                  daemon: {
+                    file: "local-sandbox-daemon-linux-arm64",
+                    sha256: $linux_arm_daemon_sha
+                  },
+                  cli: {
+                    file: "local-sandbox-linux-arm64",
+                    sha256: $linux_arm_cli_sha
+                  },
+                  third_party_notices: {
+                    file: "THIRD_PARTY_NOTICES-linux-arm64.txt",
+                    sha256: $linux_arm_notices_sha
                   }
                 }
               },
@@ -183,10 +275,6 @@ jobs:
                 license: {
                   file: "LICENSE",
                   sha256: $license_sha
-                },
-                third_party_notices: {
-                  file: "THIRD_PARTY_NOTICES.txt",
-                  sha256: $notices_sha
                 }
               }
             }' > dist/daemon-manifest.json
@@ -210,9 +298,15 @@ jobs:
             --annotation "org.opencontainers.image.licenses=MIT" \
             local-sandbox-daemon-darwin-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
             local-sandbox-darwin-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
+            local-sandbox-daemon-linux-x86_64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
+            local-sandbox-linux-x86_64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
+            local-sandbox-daemon-linux-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
+            local-sandbox-linux-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
             daemon-manifest.json:application/vnd.vercel.local-sandbox.daemon.manifest.v1 \
             LICENSE:text/plain \
-            THIRD_PARTY_NOTICES.txt:text/plain
+            THIRD_PARTY_NOTICES-darwin-arm64.txt:text/plain \
+            THIRD_PARTY_NOTICES-linux-x86_64.txt:text/plain \
+            THIRD_PARTY_NOTICES-linux-arm64.txt:text/plain
           digest=$(oras manifest fetch --descriptor "$reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
           echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
@@ -221,27 +315,32 @@ jobs:
           set -euo pipefail
           mkdir verify
           oras pull "$DIGEST_REFERENCE" -o verify
-          expected_daemon=$(jq -er '.binaries["darwin-arm64"].daemon.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
-          expected_cli=$(jq -er '.binaries["darwin-arm64"].cli.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
-          expected_license=$(jq -er '.licenses.license.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
-          expected_notices=$(jq -er '.licenses.third_party_notices.sha256 | select(test("^[0-9a-f]{64}$"))' verify/daemon-manifest.json)
-          actual_daemon=$(sha256sum verify/local-sandbox-daemon-darwin-arm64 | cut -d' ' -f1)
-          actual_cli=$(sha256sum verify/local-sandbox-darwin-arm64 | cut -d' ' -f1)
-          actual_license=$(sha256sum verify/LICENSE | cut -d' ' -f1)
-          actual_notices=$(sha256sum verify/THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)
-          test "$actual_daemon" = "$expected_daemon"
-          test "$actual_cli" = "$expected_cli"
-          test "$actual_license" = "$expected_license"
-          test "$actual_notices" = "$expected_notices"
-          test -s verify/LICENSE
-          test -s verify/THIRD_PARTY_NOTICES.txt
-          echo "Published verified daemon artifact: $DIGEST_REFERENCE"
+
+          verify_sha() {
+            local jq_expr="$1"
+            local file_path="$2"
+            local expected actual
+            expected=$(jq -er "${jq_expr} | select(test(\"^[0-9a-f]{64}$\"))" verify/daemon-manifest.json)
+            actual=$(sha256sum "verify/${file_path}" | cut -d' ' -f1)
+            test -s "verify/${file_path}"
+            test "$actual" = "$expected"
+          }
+
+          verify_sha '.licenses.license.sha256' LICENSE
+          for target in darwin-arm64 linux-x86_64 linux-arm64; do
+            verify_sha ".binaries[\"${target}\"].daemon.sha256" "local-sandbox-daemon-${target}"
+            verify_sha ".binaries[\"${target}\"].cli.sha256" "local-sandbox-${target}"
+            verify_sha ".binaries[\"${target}\"].third_party_notices.sha256" "THIRD_PARTY_NOTICES-${target}.txt"
+          done
+
+          echo "Published verified multi-arch daemon artifact: $DIGEST_REFERENCE"
           {
-            echo "### Published daemon OCI artifact"
+            echo "### Published multi-arch daemon OCI artifact"
             echo ""
             echo "- Reference: \`$DIGEST_REFERENCE\`"
-            echo "- Daemon SHA-256: \`$actual_daemon\`"
-            echo "- CLI SHA-256: \`$actual_cli\`"
-            echo "- License SHA-256: \`$actual_license\`"
-            echo "- Third-party notices SHA-256: \`$actual_notices\`"
+            for target in darwin-arm64 linux-x86_64 linux-arm64; do
+              dsha=$(jq -er ".binaries[\"${target}\"].daemon.sha256" verify/daemon-manifest.json)
+              csha=$(jq -er ".binaries[\"${target}\"].cli.sha256" verify/daemon-manifest.json)
+              echo "- \`${target}\`: daemon \`${dsha}\`, cli \`${csha}\`"
+            done
           } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,583 @@
+name: Firecracker GHCR publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      oci_repository:
+        description: OCI repository without tag or digest
+        required: true
+        default: ghcr.io/vercel-labs/local-sandbox/firecracker
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FIRECRACKER_VERSION: "v1.18.0"
+  FIRECRACKER_SOURCE_REPO: "https://github.com/firecracker-microvm/firecracker.git"
+  FIRECRACKER_SOURCE_COMMIT: "eaf83bb718a559d324613d566eaf776b31a62340"
+  FIRECRACKER_X86_64_TARBALL: "firecracker-v1.18.0-x86_64.tgz"
+  FIRECRACKER_X86_64_URL: "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz"
+  FIRECRACKER_X86_64_SHA256: "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+  FIRECRACKER_AARCH64_TARBALL: "firecracker-v1.18.0-aarch64.tgz"
+  FIRECRACKER_AARCH64_URL: "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-aarch64.tgz"
+  FIRECRACKER_AARCH64_SHA256: "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
+
+jobs:
+  plan:
+    name: Compute build identity
+    runs-on: ubuntu-latest
+    outputs:
+      build_key: ${{ steps.identity.outputs.build_key }}
+      source_revision: ${{ steps.identity.outputs.source_revision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute identity
+        id: identity
+        run: |
+          set -euo pipefail
+          source_hash=$(sha256sum .github/workflows/firecracker-ghcr.yml | cut -d' ' -f1)
+          source_revision=$(git log -1 --format=%H -- .github/workflows/firecracker-ghcr.yml)
+          {
+            echo "build_key=firecracker-${FIRECRACKER_VERSION}-${source_hash:0:16}"
+            echo "source_revision=$source_revision"
+          } >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: Fetch, verify, and package Firecracker binaries and notices
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Install verification tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends file jq
+      - name: Download and verify official Firecracker release tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p work/x86_64 work/aarch64 dist
+
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "$FIRECRACKER_X86_64_URL" \
+            -o "work/$FIRECRACKER_X86_64_TARBALL"
+          echo "$FIRECRACKER_X86_64_SHA256  work/$FIRECRACKER_X86_64_TARBALL" | sha256sum -c -
+
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "$FIRECRACKER_AARCH64_URL" \
+            -o "work/$FIRECRACKER_AARCH64_TARBALL"
+          echo "$FIRECRACKER_AARCH64_SHA256  work/$FIRECRACKER_AARCH64_TARBALL" | sha256sum -c -
+
+          tar -xzf "work/$FIRECRACKER_X86_64_TARBALL" -C work/x86_64 \
+            "release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" \
+            "release-${FIRECRACKER_VERSION}-x86_64/LICENSE" \
+            "release-${FIRECRACKER_VERSION}-x86_64/NOTICE" \
+            "release-${FIRECRACKER_VERSION}-x86_64/THIRD-PARTY" \
+            "release-${FIRECRACKER_VERSION}-x86_64/SHA256SUMS"
+
+          tar -xzf "work/$FIRECRACKER_AARCH64_TARBALL" -C work/aarch64 \
+            "release-${FIRECRACKER_VERSION}-aarch64/firecracker-${FIRECRACKER_VERSION}-aarch64" \
+            "release-${FIRECRACKER_VERSION}-aarch64/LICENSE" \
+            "release-${FIRECRACKER_VERSION}-aarch64/NOTICE" \
+            "release-${FIRECRACKER_VERSION}-aarch64/THIRD-PARTY" \
+            "release-${FIRECRACKER_VERSION}-aarch64/SHA256SUMS"
+
+          (
+            cd "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64"
+            grep -E " \./(firecracker-${FIRECRACKER_VERSION}-x86_64|LICENSE|NOTICE|THIRD-PARTY)$" SHA256SUMS \
+              | sha256sum -c -
+          )
+          (
+            cd "work/aarch64/release-${FIRECRACKER_VERSION}-aarch64"
+            grep -E " \./(firecracker-${FIRECRACKER_VERSION}-aarch64|LICENSE|NOTICE|THIRD-PARTY)$" SHA256SUMS \
+              | sha256sum -c -
+          )
+
+          x86_bin="work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64"
+          arm_bin="work/aarch64/release-${FIRECRACKER_VERSION}-aarch64/firecracker-${FIRECRACKER_VERSION}-aarch64"
+
+          x86_desc="$(file "$x86_bin")"
+          echo "x86_64 binary: $x86_desc"
+          echo "$x86_desc" | grep -q "ELF 64-bit"
+          echo "$x86_desc" | grep -q "x86-64"
+          echo "$x86_desc" | grep -Eq "statically linked|static-pie linked"
+
+          arm_desc="$(file "$arm_bin")"
+          echo "aarch64 binary: $arm_desc"
+          echo "$arm_desc" | grep -q "ELF 64-bit"
+          echo "$arm_desc" | grep -q "ARM aarch64"
+          echo "$arm_desc" | grep -Eq "statically linked|static-pie linked"
+
+          cp "$x86_bin" dist/firecracker-linux-x86_64
+          cp "$arm_bin" dist/firecracker-linux-arm64
+          chmod 0755 dist/firecracker-linux-x86_64 dist/firecracker-linux-arm64
+
+          ./dist/firecracker-linux-x86_64 --version | grep -Fq "${FIRECRACKER_VERSION#v}"
+
+          sha256sum dist/firecracker-linux-x86_64 | awk '{print $1 "  firecracker-linux-x86_64"}' \
+            > dist/firecracker-linux-x86_64.sha256
+          stat -c '%s' dist/firecracker-linux-x86_64 > dist/firecracker-linux-x86_64.size
+
+          sha256sum dist/firecracker-linux-arm64 | awk '{print $1 "  firecracker-linux-arm64"}' \
+            > dist/firecracker-linux-arm64.sha256
+          stat -c '%s' dist/firecracker-linux-arm64 > dist/firecracker-linux-arm64.size
+
+          # Verify LICENSE, NOTICE, and THIRD-PARTY match between release tarballs.
+          cmp -s \
+            "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/LICENSE" \
+            "work/aarch64/release-${FIRECRACKER_VERSION}-aarch64/LICENSE"
+          cmp -s \
+            "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/NOTICE" \
+            "work/aarch64/release-${FIRECRACKER_VERSION}-aarch64/NOTICE"
+          cmp -s \
+            "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/THIRD-PARTY" \
+            "work/aarch64/release-${FIRECRACKER_VERSION}-aarch64/THIRD-PARTY"
+
+          cp "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/LICENSE" dist/LICENSE
+          cp "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/NOTICE" dist/NOTICE
+          cp "work/x86_64/release-${FIRECRACKER_VERSION}-x86_64/THIRD-PARTY" dist/THIRD-PARTY
+      - name: Generate THIRD_PARTY_NOTICES.txt from Firecracker Cargo.lock
+        run: |
+          set -euo pipefail
+          git init -q work/firecracker-src
+          git -C work/firecracker-src fetch --depth 1 "$FIRECRACKER_SOURCE_REPO" "$FIRECRACKER_SOURCE_COMMIT"
+          git -C work/firecracker-src checkout -q --detach FETCH_HEAD
+          test "$(git -C work/firecracker-src rev-parse HEAD)" = "$FIRECRACKER_SOURCE_COMMIT"
+          cmp -s work/firecracker-src/LICENSE dist/LICENSE
+          test -s work/firecracker-src/Cargo.lock
+
+          (cd work/firecracker-src && cargo fetch --locked)
+
+          python3 - work/firecracker-src dist/NOTICE dist/THIRD-PARTY dist/THIRD_PARTY_NOTICES.txt \
+            "$FIRECRACKER_VERSION" "$FIRECRACKER_SOURCE_COMMIT" <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo_dir = Path(sys.argv[1])
+          notice_path = Path(sys.argv[2])
+          third_party_path = Path(sys.argv[3])
+          out_path = Path(sys.argv[4])
+          fc_version = sys.argv[5]
+          fc_commit = sys.argv[6]
+
+          SKIP_DIRS = {
+              ".git", "benches", "bench", "examples", "example",
+              "fuzz", "target", "test", "tests", "testdata",
+          }
+          SKIP_EXTS = {
+              ".c", ".cc", ".cmake", ".cpp", ".go", ".h", ".hpp",
+              ".js", ".json", ".lock", ".mjs", ".py", ".rs", ".sh",
+              ".swift", ".toml", ".ts", ".yaml", ".yml",
+          }
+          LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "COPYRIGHT")
+
+          def is_notice(name: str) -> bool:
+              return Path(name).suffix.lower() not in SKIP_EXTS and (
+                  name.upper().startswith("NOTICE") or "NOTICES" in name.upper()
+              )
+
+          def is_license(name: str) -> bool:
+              return Path(name).suffix.lower() not in SKIP_EXTS and any(
+                  name.upper().startswith(p) for p in LICENSE_PREFIXES
+              )
+
+          def norm(raw: str) -> str:
+              lines = [l.rstrip() for l in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+              while lines and not lines[0]:
+                  lines.pop(0)
+              while lines and not lines[-1]:
+                  lines.pop()
+              return "\n".join(lines) + "\n"
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--locked", "--format-version", "1"],
+                  cwd=repo_dir,
+                  text=True,
+              )
+          )
+          ws_ids = set(meta["workspace_members"])
+          pkgs_by_id = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          ws_by_name = {pkgs_by_id[pid]["name"]: pid for pid in ws_ids if pid in pkgs_by_id}
+          if "firecracker" not in ws_by_name:
+              raise SystemExit(f"firecracker package not found in workspace: {sorted(ws_by_name)}")
+
+          visited = set()
+          stack = [ws_by_name["firecracker"]]
+          while stack:
+              cur = stack.pop()
+              if cur in visited:
+                  continue
+              visited.add(cur)
+              for dep in nodes[cur].get("deps", []):
+                  kinds = {dk.get("kind") for dk in dep.get("dep_kinds", [])}
+                  if not kinds or None in kinds or "build" in kinds:
+                      stack.append(dep["pkg"])
+
+          third_party = sorted(
+              (pkgs_by_id[pid] for pid in visited if pid not in ws_ids),
+              key=lambda p: (p["name"], p["version"], p["id"]),
+          )
+
+          all_notices = []
+          license_groups = {}
+          license_order = []
+
+          for pkg in third_party:
+              crate_dir = Path(pkg["manifest_path"]).parent
+              if not crate_dir.is_dir():
+                  raise SystemExit(f"missing cached crate directory: {crate_dir}")
+              seen = set()
+              found_notices = []
+              found_licenses = []
+
+              def consider(fpath: Path, kind: str) -> None:
+                  rel = fpath.relative_to(crate_dir).as_posix()
+                  if rel in seen or not fpath.is_file():
+                      return
+                  text = norm(fpath.read_text(encoding="utf-8", errors="replace"))
+                  if not text.strip():
+                      return
+                  seen.add(rel)
+                  if kind == "notice":
+                      found_notices.append((pkg["name"], pkg["version"], rel, text))
+                  else:
+                      found_licenses.append((pkg["name"], pkg["version"], rel, text))
+
+              if pkg.get("license_file"):
+                  cand = (crate_dir / pkg["license_file"]).resolve()
+                  if cand.is_file() and cand.is_relative_to(crate_dir.resolve()):
+                      consider(cand, "license")
+
+              for root, dirs, files in os.walk(crate_dir):
+                  dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                  rp = Path(root)
+                  for fname in sorted(files):
+                      fp = rp / fname
+                      if is_notice(fname):
+                          consider(fp, "notice")
+                      elif is_license(fname):
+                          consider(fp, "license")
+
+              all_notices.extend(sorted(found_notices, key=lambda x: x[2]))
+              for cname, cver, rel, text in sorted(found_licenses, key=lambda x: x[2]):
+                  digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                  label = f"{cname} {cver} ({rel})"
+                  if digest not in license_groups:
+                      license_groups[digest] = (text, [label])
+                      license_order.append(digest)
+                  else:
+                      license_groups[digest][1].append(label)
+
+          sep = "=" * 80
+          sub = "-" * 80
+          out = [
+              sep,
+              f"FIRECRACKER {fc_version} - THIRD-PARTY SOFTWARE NOTICES AND LICENSES",
+              sep,
+              "",
+              f"Upstream project   : Firecracker {fc_version} (commit {fc_commit})",
+              "Upstream license   : Apache-2.0 (see accompanying LICENSE file)",
+              f"Third-party crates : {len(third_party)}",
+              f"Notice files       : {len(all_notices)}",
+              f"Unique licenses    : {len(license_order)}",
+              "",
+              sep,
+              "1. UPSTREAM FIRECRACKER NOTICE AND THIRD-PARTY DISCLOSURES",
+              sep,
+              "",
+              norm(notice_path.read_text(encoding="utf-8", errors="replace")).rstrip("\n"),
+              "",
+              sub,
+              "UPSTREAM THIRD-PARTY FILE",
+              sub,
+              "",
+              norm(third_party_path.read_text(encoding="utf-8", errors="replace")).rstrip("\n"),
+              "",
+              sep,
+              "2. RUST CRATE DEPENDENCY INVENTORY (FROM CARGO.LOCK)",
+              sep,
+              "",
+          ]
+          for pkg in third_party:
+              spdx = pkg.get("license") or pkg.get("license_file") or "SEE LICENSE TEXT"
+              url = pkg.get("repository") or pkg.get("homepage") or f"https://crates.io/crates/{pkg['name']}"
+              out.append(f"- {pkg['name']} {pkg['version']} | {spdx} | {url}")
+          out.extend(["", sep, "3. THIRD-PARTY CRATE NOTICE FILES", sep, ""])
+          if not all_notices:
+              out.append("(No third-party crate NOTICE files were present.)")
+              out.append("")
+          else:
+              for cname, cver, rel, text in all_notices:
+                  out.extend([sub, f"NOTICE: {cname} {cver} ({rel})", sub, "", text.rstrip("\n"), ""])
+          out.extend([sep, "4. THIRD-PARTY CRATE LICENSE TEXTS", sep, ""])
+          for idx, digest in enumerate(license_order, start=1):
+              text, labels = license_groups[digest]
+              out.extend([sub, f"LICENSE TEXT {idx} (sha256: {digest[:16]})", "Applies to:"])
+              for label in labels:
+                  out.append(f"  - {label}")
+              out.extend([sub, "", text.rstrip("\n"), ""])
+
+          out_path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+          PY
+
+          test -s dist/LICENSE
+          test -s dist/NOTICE
+          test -s dist/THIRD-PARTY
+          test -s dist/THIRD_PARTY_NOTICES.txt
+
+          sha256sum dist/LICENSE | awk '{print $1 "  LICENSE"}' > dist/LICENSE.sha256
+          sha256sum dist/NOTICE | awk '{print $1 "  NOTICE"}' > dist/NOTICE.sha256
+          sha256sum dist/THIRD-PARTY | awk '{print $1 "  THIRD-PARTY"}' > dist/THIRD-PARTY.sha256
+          sha256sum dist/THIRD_PARTY_NOTICES.txt | awk '{print $1 "  THIRD_PARTY_NOTICES.txt"}' \
+            > dist/THIRD_PARTY_NOTICES.txt.sha256
+      - name: Upload Firecracker artifact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-binaries
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish OCI artifact
+    needs: [plan, prepare]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify main matches the planned build
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          set -euo pipefail
+          source_hash=$(sha256sum .github/workflows/firecracker-ghcr.yml | cut -d' ' -f1)
+          main_build_key="firecracker-${FIRECRACKER_VERSION}-${source_hash:0:16}"
+          main_source_revision=$(git log -1 --format=%H -- .github/workflows/firecracker-ghcr.yml)
+          if [ "$BUILD_KEY" != "$main_build_key" ] || [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
+            echo "::error::planned firecracker build does not match current main; rerun the workflow from main"
+            exit 1
+          fi
+      - name: Install ORAS
+        uses: oras-project/setup-oras@v1
+      - name: Download Firecracker bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: firecracker-binaries
+          path: dist
+      - name: Validate artifact authority
+        env:
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+        run: |
+          set -euo pipefail
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/firecracker"
+          if [ "$OCI_REPOSITORY" != "$expected" ]; then
+            echo "::error::OCI repository must be $expected"
+            exit 1
+          fi
+      - name: Build manifest
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          set -euo pipefail
+          x86_sha=$(cut -d' ' -f1 dist/firecracker-linux-x86_64.sha256)
+          x86_size=$(tr -d '\n' < dist/firecracker-linux-x86_64.size)
+          arm_sha=$(cut -d' ' -f1 dist/firecracker-linux-arm64.sha256)
+          arm_size=$(tr -d '\n' < dist/firecracker-linux-arm64.size)
+          license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
+          notice_sha=$(cut -d' ' -f1 dist/NOTICE.sha256)
+          third_party_sha=$(cut -d' ' -f1 dist/THIRD-PARTY.sha256)
+          notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES.txt.sha256)
+
+          jq -n \
+            --arg repository "$OCI_REPOSITORY" \
+            --arg build_key "$BUILD_KEY" \
+            --arg source_revision "$SOURCE_REVISION" \
+            --arg version "$FIRECRACKER_VERSION" \
+            --arg commit "$FIRECRACKER_SOURCE_COMMIT" \
+            --arg x86_tarball "$FIRECRACKER_X86_64_TARBALL" \
+            --arg x86_tarball_sha "$FIRECRACKER_X86_64_SHA256" \
+            --arg arm_tarball "$FIRECRACKER_AARCH64_TARBALL" \
+            --arg arm_tarball_sha "$FIRECRACKER_AARCH64_SHA256" \
+            --arg x86_sha "$x86_sha" \
+            --argjson x86_size "$x86_size" \
+            --arg arm_sha "$arm_sha" \
+            --argjson arm_size "$arm_size" \
+            --arg license_sha "$license_sha" \
+            --arg notice_sha "$notice_sha" \
+            --arg third_party_sha "$third_party_sha" \
+            --arg notices_sha "$notices_sha" \
+            '{
+              schema_version: 1,
+              repository: $repository,
+              build_key: $build_key,
+              source_revision: $source_revision,
+              version: $version,
+              upstream: {
+                repository: "https://github.com/firecracker-microvm/firecracker",
+                commit: $commit,
+                tarballs: {
+                  "linux-x86_64": {
+                    file: $x86_tarball,
+                    sha256: $x86_tarball_sha
+                  },
+                  "linux-arm64": {
+                    file: $arm_tarball,
+                    sha256: $arm_tarball_sha
+                  }
+                }
+              },
+              binaries: {
+                "linux-x86_64": {
+                  file: "firecracker-linux-x86_64",
+                  sha256: $x86_sha,
+                  size: $x86_size
+                },
+                "linux-arm64": {
+                  file: "firecracker-linux-arm64",
+                  sha256: $arm_sha,
+                  size: $arm_size
+                }
+              },
+              licenses: {
+                spdx: "Apache-2.0",
+                license: {
+                  file: "LICENSE",
+                  sha256: $license_sha
+                },
+                notice: {
+                  file: "NOTICE",
+                  sha256: $notice_sha
+                },
+                third_party: {
+                  file: "THIRD-PARTY",
+                  sha256: $third_party_sha
+                },
+                third_party_notices: {
+                  file: "THIRD_PARTY_NOTICES.txt",
+                  sha256: $notices_sha
+                }
+              }
+            }' > dist/firecracker-manifest.json
+      - name: Publish OCI artifact
+        working-directory: dist
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          GHCR_TOKEN: ${{ github.token }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          reference="$OCI_REPOSITORY:$BUILD_KEY"
+          oras push "$reference" \
+            --artifact-type application/vnd.vercel.local-sandbox.firecracker.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --annotation "org.opencontainers.image.version=$FIRECRACKER_VERSION" \
+            --annotation "org.opencontainers.image.licenses=Apache-2.0" \
+            firecracker-linux-x86_64:application/vnd.vercel.local-sandbox.firecracker.binary.v1 \
+            firecracker-linux-arm64:application/vnd.vercel.local-sandbox.firecracker.binary.v1 \
+            firecracker-manifest.json:application/vnd.vercel.local-sandbox.firecracker.manifest.v1 \
+            LICENSE:text/plain \
+            NOTICE:text/plain \
+            THIRD-PARTY:text/plain \
+            THIRD_PARTY_NOTICES.txt:text/plain
+          digest=$(oras manifest fetch --descriptor "$reference" | \
+            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
+      - name: Pull with workflow credentials and verify artifacts
+        run: |
+          set -euo pipefail
+          mkdir verify
+          oras pull "$DIGEST_REFERENCE" -o verify
+
+          verify_sha() {
+            local jq_expr="$1"
+            local file_path="$2"
+            local expected actual
+            expected=$(jq -er "${jq_expr} | select(test(\"^[0-9a-f]{64}$\"))" verify/firecracker-manifest.json)
+            actual=$(sha256sum "verify/${file_path}" | cut -d' ' -f1)
+            test -s "verify/${file_path}"
+            test "$actual" = "$expected"
+          }
+
+          verify_sha '.binaries["linux-x86_64"].sha256' firecracker-linux-x86_64
+          verify_sha '.binaries["linux-arm64"].sha256' firecracker-linux-arm64
+          verify_sha '.licenses.license.sha256' LICENSE
+          verify_sha '.licenses.notice.sha256' NOTICE
+          verify_sha '.licenses.third_party.sha256' THIRD-PARTY
+          verify_sha '.licenses.third_party_notices.sha256' THIRD_PARTY_NOTICES.txt
+
+          x86_sha=$(jq -er '.binaries["linux-x86_64"].sha256' verify/firecracker-manifest.json)
+          x86_size=$(jq -er '.binaries["linux-x86_64"].size' verify/firecracker-manifest.json)
+          arm_sha=$(jq -er '.binaries["linux-arm64"].sha256' verify/firecracker-manifest.json)
+          arm_size=$(jq -er '.binaries["linux-arm64"].size' verify/firecracker-manifest.json)
+
+          snippet=$(jq -n \
+            --arg reference "$DIGEST_REFERENCE" \
+            --arg version "$FIRECRACKER_VERSION" \
+            --arg x86_sha "$x86_sha" \
+            --argjson x86_size "$x86_size" \
+            --arg arm_sha "$arm_sha" \
+            --argjson arm_size "$arm_size" \
+            '{
+              firecracker: {
+                reference: $reference,
+                version: $version,
+                binaries: {
+                  "linux-x86_64": {
+                    file: "firecracker-linux-x86_64",
+                    sha256: $x86_sha,
+                    size: $x86_size
+                  },
+                  "linux-arm64": {
+                    file: "firecracker-linux-arm64",
+                    sha256: $arm_sha,
+                    size: $arm_size
+                  }
+                }
+              }
+            }')
+
+          echo "Published verified Firecracker artifact: $DIGEST_REFERENCE"
+          {
+            echo "### Published Firecracker OCI artifact"
+            echo ""
+            echo "- Reference: \`$DIGEST_REFERENCE\`"
+            echo "- Version: \`$FIRECRACKER_VERSION\`"
+            echo "- \`firecracker-linux-x86_64\` SHA-256: \`$x86_sha\` ($x86_size bytes)"
+            echo "- \`firecracker-linux-arm64\` SHA-256: \`$arm_sha\` ($arm_size bytes)"
+            echo ""
+            echo "#### \`runtime-lock.json\` snippet (\`runners.firecracker\`)"
+            echo ""
+            echo '```json'
+            echo "$snippet"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

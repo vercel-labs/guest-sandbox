@@ -24,7 +24,7 @@ pub use config::{
 };
 pub use image_cache::{
     is_default_image_alias, sanitize_working_dir, CachedImageEntry, CachedImageMetadata,
-    OciUnpackFn, RemovedImageReport, VzImageResolver,
+    OciImageResolver, OciUnpackFn, RemovedImageReport, VzImageResolver,
 };
 pub use local_sandbox_core::runtime::{
     copy_base_image, GuestAgentIdentity as VzGuestAgentIdentity,
@@ -36,8 +36,10 @@ pub use runner::{
 };
 pub use unpack::{
     compute_unpack_disk_size_mib, unpack_oci_layers, LayerCompression, OciImageConfig,
-    OciLayerInput, UnpackOciReport, UnpackOciRequest, DEFAULT_UNPACK_DISK_SIZE_MIB,
-    DEFAULT_UNPACK_LABEL, DEFAULT_UNPACK_MEMORY_MIB, DEFAULT_UNPACK_TIMEOUT, DEFAULT_UNPACK_VCPUS,
+    OciLayerInput, UnpackOciReport, UnpackOciRequest, UnpackVmRequest, UnpackVmRunner,
+    VzUnpackVmRunner, DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL,
+    DEFAULT_UNPACK_MEMORY_MIB, DEFAULT_UNPACK_TIMEOUT, DEFAULT_UNPACK_VCPUS,
+    MAX_AUTO_UNPACK_DISK_SIZE_MIB,
 };
 
 #[cfg(not(target_os = "macos"))]

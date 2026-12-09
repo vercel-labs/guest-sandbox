@@ -13,6 +13,7 @@ workspace = true
 base64.workspace = true
 fs2.workspace = true
 futures-util = "0.3"
+local-sandbox-core = { path = "../local-sandbox-core" }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

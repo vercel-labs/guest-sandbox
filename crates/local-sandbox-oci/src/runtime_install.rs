@@ -4,7 +4,10 @@ use crate::{
     client::{find_artifact_descriptor, FetchedManifest, OciClient, OciClientConfig},
     error::{OciError, OciResult},
     reference::ImageReference,
-    runtime_lock::{PlainArtifact, RuntimeLock},
+    runtime_lock::{
+        current_host_arch, current_host_target, KernelArchArtifacts, PlainArtifact, RuntimeLock,
+        RUNTIME_LOCK_SCHEMA_VERSION,
+    },
     sparse::{
         atomic_write_bytes, decompress_zstd_verified_cancellable, open_regular_nofollow,
         reject_if_symlink, sha256_file_hex, validate_ext4_magic,
@@ -31,6 +34,7 @@ const PULL_LOCK_FILENAME: &str = ".pull.lock";
 const VMLINUX_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.kernel.image.v1+zstd";
 const INITRD_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.initrd.v1+gzip";
 const VZ_RUNNER_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.vz-runner.binary.v1";
+const FIRECRACKER_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.firecracker.binary.v1";
 const NODE24_DISK_MEDIA_TYPE: &str =
     "application/vnd.vercel.local-sandbox.runtime-image.disk.v1+zstd";
 const MAX_KERNEL_OR_BINARY_BYTES: u64 = 512 * 1024 * 1024;
@@ -40,17 +44,41 @@ const MAX_COMPRESSED_ROOTFS_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeComponent {
-    /// Guest Linux kernel (`vmlinux-arm64`) and initramfs (`initrd-arm64.cpio.gz`).
+    /// Guest Linux kernel (`vmlinux-<arch>`) and initramfs (`initrd-<arch>.cpio.gz`).
     Kernel,
     /// Native macOS `Virtualization.framework` Swift runner (`local-sandbox-vz`).
     VzRunner,
+    /// Upstream Linux KVM Firecracker static VMM binary (`firecracker`).
+    Firecracker,
     /// Default prebuilt `node24` 30 GiB sparse ext4 root filesystem (`default.ext4`).
     Node24,
 }
 
 impl RuntimeComponent {
-    /// All three runtime components in installation order.
+    /// Default runtime components for the current host OS in installation order.
+    #[cfg(target_os = "macos")]
     pub const ALL: [Self; 3] = [Self::Kernel, Self::VzRunner, Self::Node24];
+
+    /// Default runtime components for the current host OS in installation order.
+    #[cfg(not(target_os = "macos"))]
+    pub const ALL: [Self; 3] = [Self::Kernel, Self::Firecracker, Self::Node24];
+
+    /// Default runtime components for a given `runtime-lock.json` target key
+    /// (`darwin-*` selects `VzRunner`; `linux-*` selects `Firecracker`).
+    #[must_use]
+    pub fn default_for_target(target: &str) -> [Self; 3] {
+        if target.starts_with("darwin-") {
+            [Self::Kernel, Self::VzRunner, Self::Node24]
+        } else {
+            [Self::Kernel, Self::Firecracker, Self::Node24]
+        }
+    }
+
+    /// Default runtime components for the current host OS.
+    #[must_use]
+    pub const fn default_for_host() -> [Self; 3] {
+        Self::ALL
+    }
 
     /// CLI/JSON identifier.
     #[must_use]
@@ -58,6 +86,7 @@ impl RuntimeComponent {
         match self {
             Self::Kernel => "kernel",
             Self::VzRunner => "vz-runner",
+            Self::Firecracker => "firecracker",
             Self::Node24 => "node24",
         }
     }
@@ -75,22 +104,40 @@ pub struct RuntimeInstallPaths {
 }
 
 impl RuntimeInstallPaths {
-    /// Path to `vmlinux-arm64`.
+    /// Path to the host-architecture guest kernel (`vmlinux-arm64` or `vmlinux-x86_64`).
     #[must_use]
     pub fn kernel_path(&self) -> PathBuf {
-        self.runtime_dir.join("vmlinux-arm64")
+        self.kernel_path_for_arch(default_arch_name())
     }
 
-    /// Path to `initrd-arm64.cpio.gz`.
+    /// Path to `vmlinux-<arch>`.
+    #[must_use]
+    pub fn kernel_path_for_arch(&self, arch: &str) -> PathBuf {
+        self.runtime_dir.join(format!("vmlinux-{arch}"))
+    }
+
+    /// Path to the host-architecture guest initrd (`initrd-arm64.cpio.gz` or `initrd-x86_64.cpio.gz`).
     #[must_use]
     pub fn initrd_path(&self) -> PathBuf {
-        self.runtime_dir.join("initrd-arm64.cpio.gz")
+        self.initrd_path_for_arch(default_arch_name())
+    }
+
+    /// Path to `initrd-<arch>.cpio.gz`.
+    #[must_use]
+    pub fn initrd_path_for_arch(&self, arch: &str) -> PathBuf {
+        self.runtime_dir.join(format!("initrd-{arch}.cpio.gz"))
     }
 
     /// Path to `local-sandbox-vz`.
     #[must_use]
     pub fn vz_runner_path(&self) -> PathBuf {
         self.runtime_dir.join("local-sandbox-vz")
+    }
+
+    /// Path to `firecracker`.
+    #[must_use]
+    pub fn firecracker_path(&self) -> PathBuf {
+        self.runtime_dir.join("firecracker")
     }
 
     /// Path to the default pure-ext4 `node24` disk image.
@@ -151,18 +198,24 @@ pub struct RuntimeInstallReport {
     pub pulled: Vec<RuntimeComponent>,
     /// Components already valid on disk.
     pub cached: Vec<RuntimeComponent>,
-    /// Target paths ensured.
+    /// Target path to `vmlinux-<arch>`.
     pub kernel_path: PathBuf,
-    /// Immutable digest-keyed path to `vmlinux-arm64`.
+    /// Immutable digest-keyed path to `vmlinux-<arch>`.
     pub immutable_kernel_path: PathBuf,
-    /// Target path to initrd.
+    /// Target path to `initrd-<arch>.cpio.gz`.
     pub initrd_path: PathBuf,
-    /// Immutable digest-keyed path to `initrd-arm64.cpio.gz`.
+    /// Immutable digest-keyed path to `initrd-<arch>.cpio.gz`.
     pub immutable_initrd_path: PathBuf,
     /// Target path to `local-sandbox-vz`.
     pub vz_runner_path: PathBuf,
-    /// Immutable digest-keyed path to `local-sandbox-vz`.
-    pub immutable_vz_runner_path: PathBuf,
+    /// Immutable digest-keyed path to `local-sandbox-vz` when pinned for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_vz_runner_path: Option<PathBuf>,
+    /// Target path to `firecracker`.
+    pub firecracker_path: PathBuf,
+    /// Immutable digest-keyed path to `firecracker` when pinned for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_firecracker_path: Option<PathBuf>,
     /// Target path to `default.ext4`.
     pub default_image_path: PathBuf,
     /// Expected expanded SHA-256 hex digest of `default.ext4` from `runtime-lock.json`.
@@ -175,10 +228,13 @@ pub struct RuntimeInstaller {
     lock: RuntimeLock,
     paths: RuntimeInstallPaths,
     client_config: OciClientConfig,
+    target_arch: String,
+    target_platform: String,
 }
 
 impl RuntimeInstaller {
-    /// Construct an installer backed by an explicit lockfile and target directories.
+    /// Construct an installer backed by an explicit lockfile and target directories,
+    /// targeting the current host OS and CPU architecture.
     #[must_use]
     pub fn new(
         lock: RuntimeLock,
@@ -189,6 +245,8 @@ impl RuntimeInstaller {
             lock,
             paths,
             client_config,
+            target_arch: default_arch_name().to_string(),
+            target_platform: default_target_name(),
         }
     }
 
@@ -200,81 +258,120 @@ impl RuntimeInstaller {
         Ok(Self::new(RuntimeLock::embedded()?, paths, client_config))
     }
 
-    /// Inspect cache status for all locked components without making network requests.
-    pub fn status(&self) -> OciResult<Vec<RuntimeArtifactStatus>> {
-        let receipt = read_installed_lock(&self.paths.runtime_dir);
-        let runner_bin = self.selected_vz_runner_binary()?;
+    /// Override the target guest architecture (`"arm64"` or `"x86_64"`) and host platform
+    /// (`"darwin-arm64"`, `"linux-x86_64"`, or `"linux-arm64"`).
+    #[must_use]
+    pub fn with_target(
+        mut self,
+        arch: impl Into<String>,
+        target_platform: impl Into<String>,
+    ) -> Self {
+        self.target_arch = arch.into();
+        self.target_platform = target_platform.into();
+        self
+    }
 
-        let checks = [
-            (
-                RuntimeComponent::Kernel,
-                self.paths.kernel_path(),
-                self.lock.kernel.reference.clone(),
-                self.lock.kernel.vmlinux_zst.uncompressed_sha256.clone(),
-                self.lock.kernel.vmlinux_zst.uncompressed_size,
-                false,
-                false,
-                "kernel.vmlinux",
-            ),
-            (
-                RuntimeComponent::Kernel,
-                self.paths.initrd_path(),
-                self.lock.kernel.reference.clone(),
-                self.lock.kernel.initrd_gz.sha256.clone(),
-                self.lock.kernel.initrd_gz.size,
-                false,
-                false,
-                "kernel.initrd",
-            ),
-            (
-                RuntimeComponent::VzRunner,
-                self.paths.vz_runner_path(),
-                self.lock.vz_runner.reference.clone(),
-                runner_bin.sha256.clone(),
-                runner_bin.size,
-                false,
-                true,
-                "vz_runner",
-            ),
-            (
-                RuntimeComponent::Node24,
-                self.paths.default_image_path(),
-                self.lock.default_image.reference.clone(),
-                self.lock.default_image.disk_zst.expanded_sha256.clone(),
-                self.lock.default_image.disk_zst.expanded_size,
-                true,
-                false,
-                "default_image",
-            ),
+    /// Return the default component set for this installer's target platform.
+    #[must_use]
+    pub fn default_components(&self) -> [RuntimeComponent; 3] {
+        RuntimeComponent::default_for_target(&self.target_platform)
+    }
+
+    /// Inspect cache status for all locked components applicable to this host target
+    /// without making network requests.
+    pub fn status(&self) -> OciResult<Vec<RuntimeArtifactStatus>> {
+        struct StatusCheck {
+            component: RuntimeComponent,
+            path: PathBuf,
+            reference: String,
+            expected_sha256: String,
+            expected_size: u64,
+            is_ext4: bool,
+            requires_executable: bool,
+            key: String,
+        }
+
+        let receipt = read_installed_lock(&self.paths.runtime_dir);
+        let kernel = self.lock.kernel_for_arch(&self.target_arch)?;
+        let default_img = self.lock.default_image_for_arch(&self.target_arch)?;
+
+        let mut checks = vec![
+            StatusCheck {
+                component: RuntimeComponent::Kernel,
+                path: self.paths.kernel_path_for_arch(&self.target_arch),
+                reference: self.lock.kernel.reference.clone(),
+                expected_sha256: kernel.vmlinux_zst.uncompressed_sha256.clone(),
+                expected_size: kernel.vmlinux_zst.uncompressed_size,
+                is_ext4: false,
+                requires_executable: false,
+                key: format!("kernel.{}.vmlinux", self.target_arch),
+            },
+            StatusCheck {
+                component: RuntimeComponent::Kernel,
+                path: self.paths.initrd_path_for_arch(&self.target_arch),
+                reference: self.lock.kernel.reference.clone(),
+                expected_sha256: kernel.initrd_gz.sha256.clone(),
+                expected_size: kernel.initrd_gz.size,
+                is_ext4: false,
+                requires_executable: false,
+                key: format!("kernel.{}.initrd", self.target_arch),
+            },
         ];
 
+        if self.target_platform.starts_with("darwin-") {
+            let runner_bin = self.selected_vz_runner_binary()?;
+            checks.push(StatusCheck {
+                component: RuntimeComponent::VzRunner,
+                path: self.paths.vz_runner_path(),
+                reference: self.lock.runners.vz.reference.clone(),
+                expected_sha256: runner_bin.sha256.clone(),
+                expected_size: runner_bin.size,
+                is_ext4: false,
+                requires_executable: true,
+                key: "vz_runner".to_string(),
+            });
+        } else if let Ok(fc_entry) = self.lock.firecracker_runner() {
+            let fc_bin = self.selected_firecracker_binary()?;
+            checks.push(StatusCheck {
+                component: RuntimeComponent::Firecracker,
+                path: self.paths.firecracker_path(),
+                reference: fc_entry.reference.clone(),
+                expected_sha256: fc_bin.sha256.clone(),
+                expected_size: fc_bin.size,
+                is_ext4: false,
+                requires_executable: true,
+                key: "firecracker".to_string(),
+            });
+        }
+
+        checks.push(StatusCheck {
+            component: RuntimeComponent::Node24,
+            path: self.paths.default_image_path(),
+            reference: self.lock.default_image.reference.clone(),
+            expected_sha256: default_img.disk_zst.expanded_sha256.clone(),
+            expected_size: default_img.disk_zst.expanded_size,
+            is_ext4: true,
+            requires_executable: false,
+            key: format!("default_image.{}", self.target_arch),
+        });
+
         let mut statuses = Vec::with_capacity(checks.len());
-        for (
-            component,
-            path,
-            reference,
-            expected_sha256,
-            expected_size,
-            is_ext4,
-            requires_executable,
-            key,
-        ) in checks
-        {
+        for check in checks {
             let state = classify_cached_artifact(
-                &path,
-                &reference,
-                &expected_sha256,
-                expected_size,
-                is_ext4,
-                requires_executable,
-                receipt.entries.get(key),
+                &check.path,
+                &check.reference,
+                &check.expected_sha256,
+                check.expected_size,
+                check.is_ext4,
+                check.requires_executable,
+                receipt.entries.get(&check.key),
             );
             statuses.push(RuntimeArtifactStatus {
-                component,
-                path,
-                reference,
-                expected_sha256,
-                expected_size,
+                component: check.component,
+                path: check.path,
+                reference: check.reference,
+                expected_sha256: check.expected_sha256,
+                expected_size: check.expected_size,
                 state,
             });
         }
@@ -319,7 +416,9 @@ impl RuntimeInstaller {
             if !force
                 && matches!(
                     component,
-                    RuntimeComponent::Kernel | RuntimeComponent::VzRunner
+                    RuntimeComponent::Kernel
+                        | RuntimeComponent::VzRunner
+                        | RuntimeComponent::Firecracker
                 )
             {
                 self.mirror_verified_artifacts_if_needed(component, &receipt)?;
@@ -332,7 +431,7 @@ impl RuntimeInstaller {
         }
 
         if needed.is_empty() {
-            return self.report(Vec::new(), cached);
+            return Ok(self.report(Vec::new(), cached));
         }
 
         if offline {
@@ -359,6 +458,9 @@ impl RuntimeInstaller {
                 RuntimeComponent::VzRunner => {
                     self.install_vz_runner(&client, &mut receipt).await?;
                 }
+                RuntimeComponent::Firecracker => {
+                    self.install_firecracker(&client, &mut receipt).await?;
+                }
                 RuntimeComponent::Node24 => {
                     self.install_node24(&client, &mut receipt).await?;
                 }
@@ -367,29 +469,50 @@ impl RuntimeInstaller {
             pulled.push(component);
         }
 
-        self.report(pulled, cached)
+        Ok(self.report(pulled, cached))
     }
 
     fn report(
         &self,
         pulled: Vec<RuntimeComponent>,
         cached: Vec<RuntimeComponent>,
-    ) -> OciResult<RuntimeInstallReport> {
-        let vz_bin = self.selected_vz_runner_binary()?;
-        let (immutable_kernel_path, immutable_initrd_path) = self.immutable_kernel_paths();
-        Ok(RuntimeInstallReport {
+    ) -> RuntimeInstallReport {
+        let kernel_path = self.paths.kernel_path_for_arch(&self.target_arch);
+        let initrd_path = self.paths.initrd_path_for_arch(&self.target_arch);
+        let (immutable_kernel_path, immutable_initrd_path) =
+            if let Ok(kernel_arch) = self.lock.kernel_for_arch(&self.target_arch) {
+                self.immutable_kernel_paths(kernel_arch)
+            } else {
+                (kernel_path.clone(), initrd_path.clone())
+            };
+        let immutable_vz_runner_path = self
+            .selected_vz_runner_binary()
+            .ok()
+            .map(|bin| self.immutable_binary_path(&bin.sha256, "local-sandbox-vz"));
+        let immutable_firecracker_path = self
+            .selected_firecracker_binary()
+            .ok()
+            .map(|bin| self.immutable_binary_path(&bin.sha256, "firecracker"));
+        let default_image_expected_sha256 = self
+            .lock
+            .default_image_for_arch(&self.target_arch)
+            .map(|img| img.disk_zst.expanded_sha256.clone())
+            .unwrap_or_default();
+
+        RuntimeInstallReport {
             pulled,
             cached,
-            kernel_path: self.paths.kernel_path(),
+            kernel_path,
             immutable_kernel_path,
-            initrd_path: self.paths.initrd_path(),
+            initrd_path,
             immutable_initrd_path,
             vz_runner_path: self.paths.vz_runner_path(),
-            immutable_vz_runner_path: self
-                .immutable_binary_path(&vz_bin.sha256, "local-sandbox-vz"),
+            immutable_vz_runner_path,
+            firecracker_path: self.paths.firecracker_path(),
+            immutable_firecracker_path,
             default_image_path: self.paths.default_image_path(),
-            default_image_expected_sha256: self.lock.default_image.disk_zst.expanded_sha256.clone(),
-        })
+            default_image_expected_sha256,
+        }
     }
 
     fn immutable_binary_path(&self, sha256: &str, filename: &str) -> PathBuf {
@@ -400,14 +523,14 @@ impl RuntimeInstaller {
             .join(filename)
     }
 
-    fn immutable_kernel_paths(&self) -> (PathBuf, PathBuf) {
+    fn immutable_kernel_paths(&self, kernel_arch: &KernelArchArtifacts) -> (PathBuf, PathBuf) {
         let dir_key = self.lock.kernel.reference.split_once("@sha256:").map_or(
-            self.lock.kernel.vmlinux_zst.uncompressed_sha256.as_str(),
+            kernel_arch.vmlinux_zst.uncompressed_sha256.as_str(),
             |(_, hex)| hex,
         );
         (
-            self.immutable_binary_path(dir_key, "vmlinux-arm64"),
-            self.immutable_binary_path(dir_key, "initrd-arm64.cpio.gz"),
+            self.immutable_binary_path(dir_key, &format!("vmlinux-{}", self.target_arch)),
+            self.immutable_binary_path(dir_key, &format!("initrd-{}.cpio.gz", self.target_arch)),
         )
     }
 
@@ -417,21 +540,24 @@ impl RuntimeInstaller {
         receipt: &InstalledLockState,
     ) -> OciResult<()> {
         if component == RuntimeComponent::Kernel {
-            let (immutable_kernel, immutable_initrd) = self.immutable_kernel_paths();
+            let kernel_arch = self.lock.kernel_for_arch(&self.target_arch)?;
+            let (immutable_kernel, immutable_initrd) = self.immutable_kernel_paths(kernel_arch);
+            let vmlinux_key = format!("kernel.{}.vmlinux", self.target_arch);
+            let initrd_key = format!("kernel.{}.initrd", self.target_arch);
             let pairs = [
                 (
-                    self.paths.kernel_path(),
+                    self.paths.kernel_path_for_arch(&self.target_arch),
                     immutable_kernel,
-                    &self.lock.kernel.vmlinux_zst.uncompressed_sha256,
-                    self.lock.kernel.vmlinux_zst.uncompressed_size,
-                    "kernel.vmlinux",
+                    &kernel_arch.vmlinux_zst.uncompressed_sha256,
+                    kernel_arch.vmlinux_zst.uncompressed_size,
+                    vmlinux_key.as_str(),
                 ),
                 (
-                    self.paths.initrd_path(),
+                    self.paths.initrd_path_for_arch(&self.target_arch),
                     immutable_initrd,
-                    &self.lock.kernel.initrd_gz.sha256,
-                    self.lock.kernel.initrd_gz.size,
-                    "kernel.initrd",
+                    &kernel_arch.initrd_gz.sha256,
+                    kernel_arch.initrd_gz.size,
+                    initrd_key.as_str(),
                 ),
             ];
             for (dest, immutable_dest, sha, size, key) in pairs {
@@ -465,9 +591,20 @@ impl RuntimeInstaller {
                 (
                     self.paths.vz_runner_path(),
                     self.immutable_binary_path(&bin.sha256, "local-sandbox-vz"),
-                    &self.lock.vz_runner.reference,
+                    &self.lock.runners.vz.reference,
                     bin,
                     "vz_runner",
+                )
+            }
+            RuntimeComponent::Firecracker => {
+                let fc = self.lock.firecracker_runner()?;
+                let bin = self.selected_firecracker_binary()?;
+                (
+                    self.paths.firecracker_path(),
+                    self.immutable_binary_path(&bin.sha256, "firecracker"),
+                    &fc.reference,
+                    bin,
+                    "firecracker",
                 )
             }
             _ => return Ok(()),
@@ -497,14 +634,32 @@ impl RuntimeInstaller {
     }
 
     fn selected_vz_runner_binary(&self) -> OciResult<&PlainArtifact> {
+        self.lock.vz_binary_for_target(&self.target_platform)
+    }
+
+    fn selected_firecracker_binary(&self) -> OciResult<&PlainArtifact> {
         self.lock
-            .vz_runner
-            .binaries
-            .get("darwin-arm64")
-            .ok_or_else(|| OciError::PlatformNotFound {
-                reference: self.lock.vz_runner.reference.clone(),
-                detail: "missing vz-runner binary for darwin-arm64".to_string(),
-            })
+            .firecracker_binary_for_target(&self.target_platform)
+    }
+
+    fn is_executable_pair_valid(
+        dest: &Path,
+        immutable: &Path,
+        reference: &str,
+        bin: &PlainArtifact,
+        receipt: Option<&InstalledArtifactReceipt>,
+    ) -> bool {
+        classify_cached_artifact(dest, reference, &bin.sha256, bin.size, false, true, receipt)
+            == ArtifactCacheState::Verified
+            && classify_cached_artifact(
+                immutable,
+                reference,
+                &bin.sha256,
+                bin.size,
+                false,
+                true,
+                None,
+            ) == ArtifactCacheState::Verified
     }
 
     fn is_component_valid(
@@ -514,39 +669,42 @@ impl RuntimeInstaller {
     ) -> OciResult<bool> {
         Ok(match component {
             RuntimeComponent::Kernel => {
-                let (immutable_kernel, immutable_initrd) = self.immutable_kernel_paths();
+                let kernel_arch = self.lock.kernel_for_arch(&self.target_arch)?;
+                let (immutable_kernel, immutable_initrd) = self.immutable_kernel_paths(kernel_arch);
+                let vmlinux_key = format!("kernel.{}.vmlinux", self.target_arch);
+                let initrd_key = format!("kernel.{}.initrd", self.target_arch);
                 classify_cached_artifact(
-                    &self.paths.kernel_path(),
+                    &self.paths.kernel_path_for_arch(&self.target_arch),
                     &self.lock.kernel.reference,
-                    &self.lock.kernel.vmlinux_zst.uncompressed_sha256,
-                    self.lock.kernel.vmlinux_zst.uncompressed_size,
+                    &kernel_arch.vmlinux_zst.uncompressed_sha256,
+                    kernel_arch.vmlinux_zst.uncompressed_size,
                     false,
                     false,
-                    receipt.entries.get("kernel.vmlinux"),
+                    receipt.entries.get(&vmlinux_key),
                 ) == ArtifactCacheState::Verified
                     && classify_cached_artifact(
                         &immutable_kernel,
                         &self.lock.kernel.reference,
-                        &self.lock.kernel.vmlinux_zst.uncompressed_sha256,
-                        self.lock.kernel.vmlinux_zst.uncompressed_size,
+                        &kernel_arch.vmlinux_zst.uncompressed_sha256,
+                        kernel_arch.vmlinux_zst.uncompressed_size,
                         false,
                         false,
                         None,
                     ) == ArtifactCacheState::Verified
                     && classify_cached_artifact(
-                        &self.paths.initrd_path(),
+                        &self.paths.initrd_path_for_arch(&self.target_arch),
                         &self.lock.kernel.reference,
-                        &self.lock.kernel.initrd_gz.sha256,
-                        self.lock.kernel.initrd_gz.size,
+                        &kernel_arch.initrd_gz.sha256,
+                        kernel_arch.initrd_gz.size,
                         false,
                         false,
-                        receipt.entries.get("kernel.initrd"),
+                        receipt.entries.get(&initrd_key),
                     ) == ArtifactCacheState::Verified
                     && classify_cached_artifact(
                         &immutable_initrd,
                         &self.lock.kernel.reference,
-                        &self.lock.kernel.initrd_gz.sha256,
-                        self.lock.kernel.initrd_gz.size,
+                        &kernel_arch.initrd_gz.sha256,
+                        kernel_arch.initrd_gz.size,
                         false,
                         false,
                         None,
@@ -555,34 +713,37 @@ impl RuntimeInstaller {
             RuntimeComponent::VzRunner => {
                 let bin = self.selected_vz_runner_binary()?;
                 let immutable = self.immutable_binary_path(&bin.sha256, "local-sandbox-vz");
-                classify_cached_artifact(
+                Self::is_executable_pair_valid(
                     &self.paths.vz_runner_path(),
-                    &self.lock.vz_runner.reference,
-                    &bin.sha256,
-                    bin.size,
-                    false,
-                    true,
+                    &immutable,
+                    &self.lock.runners.vz.reference,
+                    bin,
                     receipt.entries.get("vz_runner"),
-                ) == ArtifactCacheState::Verified
-                    && classify_cached_artifact(
-                        &immutable,
-                        &self.lock.vz_runner.reference,
-                        &bin.sha256,
-                        bin.size,
-                        false,
-                        true,
-                        None,
-                    ) == ArtifactCacheState::Verified
+                )
+            }
+            RuntimeComponent::Firecracker => {
+                let fc = self.lock.firecracker_runner()?;
+                let bin = self.selected_firecracker_binary()?;
+                let immutable = self.immutable_binary_path(&bin.sha256, "firecracker");
+                Self::is_executable_pair_valid(
+                    &self.paths.firecracker_path(),
+                    &immutable,
+                    &fc.reference,
+                    bin,
+                    receipt.entries.get("firecracker"),
+                )
             }
             RuntimeComponent::Node24 => {
+                let default_img = self.lock.default_image_for_arch(&self.target_arch)?;
+                let image_key = format!("default_image.{}", self.target_arch);
                 classify_cached_artifact(
                     &self.paths.default_image_path(),
                     &self.lock.default_image.reference,
-                    &self.lock.default_image.disk_zst.expanded_sha256,
-                    self.lock.default_image.disk_zst.expanded_size,
+                    &default_img.disk_zst.expanded_sha256,
+                    default_img.disk_zst.expanded_size,
                     true,
                     false,
-                    receipt.entries.get("default_image"),
+                    receipt.entries.get(&image_key),
                 ) == ArtifactCacheState::Verified
             }
         })
@@ -593,30 +754,31 @@ impl RuntimeInstaller {
         client: &OciClient,
         receipt: &mut InstalledLockState,
     ) -> OciResult<()> {
+        let kernel_arch = self.lock.kernel_for_arch(&self.target_arch)?;
         let img_ref = ImageReference::parse(&self.lock.kernel.reference)?;
         let manifest = fetch_single_manifest(client, &img_ref).await?;
 
         let vmlinux_desc = require_verified_layer(
             &manifest,
             &img_ref,
-            &self.lock.kernel.vmlinux_zst.file,
+            &kernel_arch.vmlinux_zst.file,
             VMLINUX_MEDIA_TYPE,
             "kernel.vmlinux_zst",
-            &self.lock.kernel.vmlinux_zst.compressed_sha256,
+            &kernel_arch.vmlinux_zst.compressed_sha256,
         )?;
         let initrd_layer = require_verified_layer(
             &manifest,
             &img_ref,
-            &self.lock.kernel.initrd_gz.file,
+            &kernel_arch.initrd_gz.file,
             INITRD_MEDIA_TYPE,
             "kernel.initrd_gz",
-            &self.lock.kernel.initrd_gz.sha256,
+            &kernel_arch.initrd_gz.sha256,
         )?;
 
         let staging = tempfile::Builder::new()
             .prefix(".tmp-kernel-")
             .tempdir_in(&self.paths.runtime_dir)?;
-        let zst_path = staging.path().join(&self.lock.kernel.vmlinux_zst.file);
+        let zst_path = staging.path().join(&kernel_arch.vmlinux_zst.file);
         client
             .download_blob_to_file(
                 &img_ref,
@@ -626,19 +788,19 @@ impl RuntimeInstaller {
             )
             .await?;
 
-        let kernel_staged = staging.path().join("vmlinux-arm64");
+        let kernel_staged = staging.path().join(format!("vmlinux-{}", self.target_arch));
         decompress_zstd_blocking(
             zst_path,
             kernel_staged.clone(),
-            self.lock.kernel.vmlinux_zst.compressed_sha256.clone(),
-            self.lock.kernel.vmlinux_zst.uncompressed_size,
-            self.lock.kernel.vmlinux_zst.uncompressed_sha256.clone(),
+            kernel_arch.vmlinux_zst.compressed_sha256.clone(),
+            kernel_arch.vmlinux_zst.uncompressed_size,
+            kernel_arch.vmlinux_zst.uncompressed_sha256.clone(),
             false,
             0o644,
         )
         .await?;
 
-        let initrd_tmp = staging.path().join(&self.lock.kernel.initrd_gz.file);
+        let initrd_tmp = staging.path().join(&kernel_arch.initrd_gz.file);
         let initrd_len = client
             .download_blob_to_file(
                 &img_ref,
@@ -647,41 +809,42 @@ impl RuntimeInstaller {
                 MAX_KERNEL_OR_BINARY_BYTES,
             )
             .await?;
-        if initrd_len != self.lock.kernel.initrd_gz.size {
+        if initrd_len != kernel_arch.initrd_gz.size {
             return Err(OciError::DigestMismatch(format!(
                 "initrd size {initrd_len} differed from lock {}",
-                self.lock.kernel.initrd_gz.size
+                kernel_arch.initrd_gz.size
             )));
         }
 
         // Publish both files into an immutable digest-keyed pair before updating shared aliases
         // so concurrent pulls never expose a mismatched kernel/initrd pair.
-        let (immutable_kernel_dest, immutable_initrd_dest) = self.immutable_kernel_paths();
+        let (immutable_kernel_dest, immutable_initrd_dest) =
+            self.immutable_kernel_paths(kernel_arch);
         persist_file_atomic(&kernel_staged, &immutable_kernel_dest, 0o644)?;
         persist_file_atomic(&initrd_tmp, &immutable_initrd_dest, 0o644)?;
 
-        let kernel_dest = self.paths.kernel_path();
-        let initrd_dest = self.paths.initrd_path();
+        let kernel_dest = self.paths.kernel_path_for_arch(&self.target_arch);
+        let initrd_dest = self.paths.initrd_path_for_arch(&self.target_arch);
         persist_file_atomic(&kernel_staged, &kernel_dest, 0o644)?;
         persist_file_atomic(&initrd_tmp, &initrd_dest, 0o644)?;
 
-        receipt.schema_version = 1;
+        receipt.schema_version = RUNTIME_LOCK_SCHEMA_VERSION;
         receipt.entries.insert(
-            "kernel.vmlinux".to_string(),
+            format!("kernel.{}.vmlinux", self.target_arch),
             record_receipt(
                 &kernel_dest,
                 &self.lock.kernel.reference,
-                &self.lock.kernel.vmlinux_zst.uncompressed_sha256,
-                self.lock.kernel.vmlinux_zst.uncompressed_size,
+                &kernel_arch.vmlinux_zst.uncompressed_sha256,
+                kernel_arch.vmlinux_zst.uncompressed_size,
             )?,
         );
         receipt.entries.insert(
-            "kernel.initrd".to_string(),
+            format!("kernel.{}.initrd", self.target_arch),
             record_receipt(
                 &initrd_dest,
                 &self.lock.kernel.reference,
-                &self.lock.kernel.initrd_gz.sha256,
-                self.lock.kernel.initrd_gz.size,
+                &kernel_arch.initrd_gz.sha256,
+                kernel_arch.initrd_gz.size,
             )?,
         );
         Ok(())
@@ -697,17 +860,48 @@ impl RuntimeInstaller {
         let immutable_dest = self.immutable_binary_path(&bin.sha256, "local-sandbox-vz");
         self.install_single_executable(
             client,
-            &self.lock.vz_runner.reference,
+            &self.lock.runners.vz.reference,
             &bin,
             VZ_RUNNER_MEDIA_TYPE,
             &dest,
             &immutable_dest,
         )
         .await?;
-        receipt.schema_version = 1;
+        receipt.schema_version = RUNTIME_LOCK_SCHEMA_VERSION;
         receipt.entries.insert(
             "vz_runner".to_string(),
-            record_receipt(&dest, &self.lock.vz_runner.reference, &bin.sha256, bin.size)?,
+            record_receipt(
+                &dest,
+                &self.lock.runners.vz.reference,
+                &bin.sha256,
+                bin.size,
+            )?,
+        );
+        Ok(())
+    }
+
+    async fn install_firecracker(
+        &self,
+        client: &OciClient,
+        receipt: &mut InstalledLockState,
+    ) -> OciResult<()> {
+        let fc = self.lock.firecracker_runner()?;
+        let bin = self.selected_firecracker_binary()?.clone();
+        let dest = self.paths.firecracker_path();
+        let immutable_dest = self.immutable_binary_path(&bin.sha256, "firecracker");
+        self.install_single_executable(
+            client,
+            &fc.reference,
+            &bin,
+            FIRECRACKER_MEDIA_TYPE,
+            &dest,
+            &immutable_dest,
+        )
+        .await?;
+        receipt.schema_version = RUNTIME_LOCK_SCHEMA_VERSION;
+        receipt.entries.insert(
+            "firecracker".to_string(),
+            record_receipt(&dest, &fc.reference, &bin.sha256, bin.size)?,
         );
         Ok(())
     }
@@ -754,9 +948,12 @@ impl RuntimeInstaller {
         client: &OciClient,
         receipt: &mut InstalledLockState,
     ) -> OciResult<()> {
+        let disk = &self
+            .lock
+            .default_image_for_arch(&self.target_arch)?
+            .disk_zst;
         let img_ref = ImageReference::parse(&self.lock.default_image.reference)?;
         let manifest = fetch_single_manifest(client, &img_ref).await?;
-        let disk = &self.lock.default_image.disk_zst;
         let layer = find_artifact_descriptor(&manifest, &disk.file, NODE24_DISK_MEDIA_TYPE)
             .ok_or_else(|| {
                 OciError::InvalidManifest(format!(
@@ -798,9 +995,9 @@ impl RuntimeInstaller {
         .await?;
         validate_ext4_magic(&dest)?;
 
-        receipt.schema_version = 1;
+        receipt.schema_version = RUNTIME_LOCK_SCHEMA_VERSION;
         receipt.entries.insert(
-            "default_image".to_string(),
+            format!("default_image.{}", self.target_arch),
             record_receipt(
                 &dest,
                 &self.lock.default_image.reference,
@@ -810,6 +1007,17 @@ impl RuntimeInstaller {
         );
         Ok(())
     }
+}
+
+fn default_arch_name() -> &'static str {
+    current_host_arch().unwrap_or(std::env::consts::ARCH)
+}
+
+fn default_target_name() -> String {
+    current_host_target().map_or_else(
+        |_| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        str::to_string,
+    )
 }
 
 struct PullLockGuard(fs::File);
@@ -1053,13 +1261,10 @@ mod tests {
     use super::*;
     use crate::auth::CredentialLookupOptions;
     use crate::runtime_lock::{
-        CompressedExt4Artifact, CompressedKernelArtifact, DefaultImageLockEntry, KernelLockEntry,
-        RunnerLockEntry,
+        CompressedExt4Artifact, CompressedKernelArtifact, DefaultImageArchArtifacts,
+        DefaultImageLockEntry, FirecrackerRunnerLockEntry, KernelArchArtifacts, KernelLockEntry,
+        RunnerLockEntry, RunnersLockEntry,
     };
-
-    fn blob_sha256(bytes: &[u8]) -> String {
-        crate::sparse::sha256_bytes(bytes)
-    }
     use axum::{
         body::Body,
         extract::{Path as AxumPath, State},
@@ -1076,6 +1281,10 @@ mod tests {
             Arc,
         },
     };
+
+    fn blob_sha256(bytes: &[u8]) -> String {
+        crate::sparse::sha256_bytes(bytes)
+    }
 
     #[derive(Clone)]
     struct MockOciArtifacts {
@@ -1103,16 +1312,29 @@ mod tests {
         let mut manifests = HashMap::new();
         let mut blobs = HashMap::new();
 
-        let kernel_raw = b"fake-vmlinux-arm64-kernel".to_vec();
-        let kernel_zst = zstd_compress(&kernel_raw);
-        let initrd_gz = b"fake-initrd-cpio-gz".to_vec();
-        let runner_bin = b"fake-local-sandbox-vz-binary".to_vec();
+        let kernel_arm_raw = b"fake-vmlinux-arm64-kernel".to_vec();
+        let kernel_arm_zst = zstd_compress(&kernel_arm_raw);
+        let initrd_arm_gz = b"fake-initrd-arm64-cpio-gz".to_vec();
 
-        let mut ext4_raw = vec![0_u8; 2 * 1024 * 1024];
-        ext4_raw[0x438] = 0x53;
-        ext4_raw[0x439] = 0xEF;
-        ext4_raw[1024 * 1024..1024 * 1024 + 6].copy_from_slice(b"node24");
-        let ext4_zst = zstd_compress(&ext4_raw);
+        let kernel_x86_raw = b"fake-vmlinux-x86_64-elf-kernel".to_vec();
+        let kernel_x86_zst = zstd_compress(&kernel_x86_raw);
+        let initrd_x86_gz = b"fake-initrd-x86_64-cpio-gz".to_vec();
+
+        let vz_bin = b"fake-local-sandbox-vz-binary".to_vec();
+        let fc_x86_bin = b"fake-firecracker-linux-x86_64-binary".to_vec();
+        let fc_arm_bin = b"fake-firecracker-linux-arm64-binary".to_vec();
+
+        let mut ext4_arm_raw = vec![0_u8; 2 * 1024 * 1024];
+        ext4_arm_raw[0x438] = 0x53;
+        ext4_arm_raw[0x439] = 0xEF;
+        ext4_arm_raw[1024 * 1024..1024 * 1024 + 10].copy_from_slice(b"node24-arm");
+        let ext4_arm_zst = zstd_compress(&ext4_arm_raw);
+
+        let mut ext4_x86_raw = vec![0_u8; 2 * 1024 * 1024];
+        ext4_x86_raw[0x438] = 0x53;
+        ext4_x86_raw[0x439] = 0xEF;
+        ext4_x86_raw[1024 * 1024..1024 * 1024 + 10].copy_from_slice(b"node24-x86");
+        let ext4_x86_zst = zstd_compress(&ext4_x86_raw);
 
         let mut insert_artifact = |repo: &str, files: Vec<(&str, &str, Vec<u8>)>| -> String {
             let mut layers = Vec::new();
@@ -1141,25 +1363,65 @@ mod tests {
         let kernel_digest = insert_artifact(
             "vercel-labs/local-sandbox/kernel",
             vec![
-                ("vmlinux-arm64.zst", VMLINUX_MEDIA_TYPE, kernel_zst.clone()),
-                ("initrd-arm64.cpio.gz", INITRD_MEDIA_TYPE, initrd_gz.clone()),
+                (
+                    "vmlinux-arm64.zst",
+                    VMLINUX_MEDIA_TYPE,
+                    kernel_arm_zst.clone(),
+                ),
+                (
+                    "initrd-arm64.cpio.gz",
+                    INITRD_MEDIA_TYPE,
+                    initrd_arm_gz.clone(),
+                ),
+                (
+                    "vmlinux-x86_64.zst",
+                    VMLINUX_MEDIA_TYPE,
+                    kernel_x86_zst.clone(),
+                ),
+                (
+                    "initrd-x86_64.cpio.gz",
+                    INITRD_MEDIA_TYPE,
+                    initrd_x86_gz.clone(),
+                ),
             ],
         );
-        let runner_digest = insert_artifact(
+        let vz_digest = insert_artifact(
             "vercel-labs/local-sandbox/vz-runner",
             vec![(
                 "local-sandbox-vz-darwin-arm64",
                 VZ_RUNNER_MEDIA_TYPE,
-                runner_bin.clone(),
+                vz_bin.clone(),
             )],
+        );
+        let fc_digest = insert_artifact(
+            "vercel-labs/local-sandbox/firecracker",
+            vec![
+                (
+                    "firecracker-linux-x86_64",
+                    FIRECRACKER_MEDIA_TYPE,
+                    fc_x86_bin.clone(),
+                ),
+                (
+                    "firecracker-linux-arm64",
+                    FIRECRACKER_MEDIA_TYPE,
+                    fc_arm_bin.clone(),
+                ),
+            ],
         );
         let node24_digest = insert_artifact(
             "vercel-labs/local-sandbox/runtime-node24",
-            vec![(
-                "node24-arm64.ext4.zst",
-                NODE24_DISK_MEDIA_TYPE,
-                ext4_zst.clone(),
-            )],
+            vec![
+                (
+                    "node24-arm64.ext4.zst",
+                    NODE24_DISK_MEDIA_TYPE,
+                    ext4_arm_zst.clone(),
+                ),
+                (
+                    "node24-x86_64.ext4.zst",
+                    NODE24_DISK_MEDIA_TYPE,
+                    ext4_x86_zst.clone(),
+                ),
+            ],
         );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1230,40 +1492,116 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let mut runner_bins = BTreeMap::new();
-        runner_bins.insert(
+        let mut kernel_arches = BTreeMap::new();
+        kernel_arches.insert(
+            "arm64".to_string(),
+            KernelArchArtifacts {
+                vmlinux_zst: CompressedKernelArtifact {
+                    file: "vmlinux-arm64.zst".to_string(),
+                    compressed_sha256: blob_sha256(&kernel_arm_zst),
+                    compressed_size: kernel_arm_zst.len() as u64,
+                    uncompressed_sha256: blob_sha256(&kernel_arm_raw),
+                    uncompressed_size: kernel_arm_raw.len() as u64,
+                },
+                initrd_gz: PlainArtifact {
+                    file: "initrd-arm64.cpio.gz".to_string(),
+                    sha256: blob_sha256(&initrd_arm_gz),
+                    size: initrd_arm_gz.len() as u64,
+                },
+            },
+        );
+        kernel_arches.insert(
+            "x86_64".to_string(),
+            KernelArchArtifacts {
+                vmlinux_zst: CompressedKernelArtifact {
+                    file: "vmlinux-x86_64.zst".to_string(),
+                    compressed_sha256: blob_sha256(&kernel_x86_zst),
+                    compressed_size: kernel_x86_zst.len() as u64,
+                    uncompressed_sha256: blob_sha256(&kernel_x86_raw),
+                    uncompressed_size: kernel_x86_raw.len() as u64,
+                },
+                initrd_gz: PlainArtifact {
+                    file: "initrd-x86_64.cpio.gz".to_string(),
+                    sha256: blob_sha256(&initrd_x86_gz),
+                    size: initrd_x86_gz.len() as u64,
+                },
+            },
+        );
+
+        let mut vz_bins = BTreeMap::new();
+        vz_bins.insert(
             "darwin-arm64".to_string(),
             PlainArtifact {
                 file: "local-sandbox-vz-darwin-arm64".to_string(),
-                sha256: blob_sha256(&runner_bin),
-                size: runner_bin.len() as u64,
+                sha256: blob_sha256(&vz_bin),
+                size: vz_bin.len() as u64,
+            },
+        );
+
+        let mut fc_bins = BTreeMap::new();
+        fc_bins.insert(
+            "linux-x86_64".to_string(),
+            PlainArtifact {
+                file: "firecracker-linux-x86_64".to_string(),
+                sha256: blob_sha256(&fc_x86_bin),
+                size: fc_x86_bin.len() as u64,
+            },
+        );
+        fc_bins.insert(
+            "linux-arm64".to_string(),
+            PlainArtifact {
+                file: "firecracker-linux-arm64".to_string(),
+                sha256: blob_sha256(&fc_arm_bin),
+                size: fc_arm_bin.len() as u64,
+            },
+        );
+
+        let mut img_arches = BTreeMap::new();
+        img_arches.insert(
+            "arm64".to_string(),
+            DefaultImageArchArtifacts {
+                disk_zst: CompressedExt4Artifact {
+                    file: "node24-arm64.ext4.zst".to_string(),
+                    compressed_sha256: blob_sha256(&ext4_arm_zst),
+                    compressed_size: ext4_arm_zst.len() as u64,
+                    expanded_sha256: blob_sha256(&ext4_arm_raw),
+                    expanded_size: ext4_arm_raw.len() as u64,
+                },
+            },
+        );
+        img_arches.insert(
+            "x86_64".to_string(),
+            DefaultImageArchArtifacts {
+                disk_zst: CompressedExt4Artifact {
+                    file: "node24-x86_64.ext4.zst".to_string(),
+                    compressed_sha256: blob_sha256(&ext4_x86_zst),
+                    compressed_size: ext4_x86_zst.len() as u64,
+                    expanded_sha256: blob_sha256(&ext4_x86_raw),
+                    expanded_size: ext4_x86_raw.len() as u64,
+                },
             },
         );
 
         let lock = RuntimeLock {
-            schema_version: 1,
+            schema_version: RUNTIME_LOCK_SCHEMA_VERSION,
             kernel: KernelLockEntry {
                 reference: format!("{addr}/vercel-labs/local-sandbox/kernel@{kernel_digest}"),
                 build_key: "kata-test".to_string(),
-                vmlinux_zst: CompressedKernelArtifact {
-                    file: "vmlinux-arm64.zst".to_string(),
-                    compressed_sha256: blob_sha256(&kernel_zst),
-                    compressed_size: kernel_zst.len() as u64,
-                    uncompressed_sha256: blob_sha256(&kernel_raw),
-                    uncompressed_size: kernel_raw.len() as u64,
-                },
-                initrd_gz: PlainArtifact {
-                    file: "initrd-arm64.cpio.gz".to_string(),
-                    sha256: blob_sha256(&initrd_gz),
-                    size: initrd_gz.len() as u64,
-                },
+                arches: kernel_arches,
             },
-            vz_runner: RunnerLockEntry {
-                reference: format!("{addr}/vercel-labs/local-sandbox/vz-runner@{runner_digest}"),
-                protocol_version: 1,
-                build_key: "vz-v1-test".to_string(),
-                signing: "ad-hoc".to_string(),
-                binaries: runner_bins,
+            runners: RunnersLockEntry {
+                vz: RunnerLockEntry {
+                    reference: format!("{addr}/vercel-labs/local-sandbox/vz-runner@{vz_digest}"),
+                    protocol_version: 1,
+                    build_key: "vz-v1-test".to_string(),
+                    signing: "ad-hoc".to_string(),
+                    binaries: vz_bins,
+                },
+                firecracker: Some(FirecrackerRunnerLockEntry {
+                    reference: format!("{addr}/vercel-labs/local-sandbox/firecracker@{fc_digest}"),
+                    version: "v1.18.0".to_string(),
+                    binaries: fc_bins,
+                }),
             },
             default_image: DefaultImageLockEntry {
                 runtime: "node24".to_string(),
@@ -1271,20 +1609,25 @@ mod tests {
                     "{addr}/vercel-labs/local-sandbox/runtime-node24@{node24_digest}"
                 ),
                 build_key: "node24-test".to_string(),
-                disk_zst: CompressedExt4Artifact {
-                    file: "node24-arm64.ext4.zst".to_string(),
-                    compressed_sha256: blob_sha256(&ext4_zst),
-                    compressed_size: ext4_zst.len() as u64,
-                    expanded_sha256: blob_sha256(&ext4_raw),
-                    expanded_size: ext4_raw.len() as u64,
-                },
+                arches: img_arches,
             },
         };
         (addr, lock, requests, handle)
     }
 
+    fn test_client_config() -> OciClientConfig {
+        OciClientConfig {
+            allow_insecure_localhost: true,
+            credentials: CredentialLookupOptions {
+                docker_config_dir: Some(PathBuf::from("/nonexistent-docker-cfg")),
+                allow_gh_cli_token: false,
+            },
+            ..OciClientConfig::default()
+        }
+    }
+
     #[tokio::test]
-    async fn runtime_installer_pulls_caches_repairs_and_honors_offline() {
+    async fn runtime_installer_pulls_caches_repairs_and_honors_offline_on_darwin_arm64() {
         let (_addr, lock, requests, handle) = start_mock_ghcr().await;
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimeInstallPaths {
@@ -1292,39 +1635,42 @@ mod tests {
             images_dir: dir.path().join("images"),
             default_image_filename: "default.ext4".to_string(),
         };
-        let installer = RuntimeInstaller::new(
-            lock,
-            paths.clone(),
-            OciClientConfig {
-                allow_insecure_localhost: true,
-                credentials: CredentialLookupOptions {
-                    docker_config_dir: Some(PathBuf::from("/nonexistent-docker-cfg")),
-                    allow_gh_cli_token: false,
-                },
-                ..OciClientConfig::default()
-            },
+        let installer = RuntimeInstaller::new(lock, paths.clone(), test_client_config())
+            .with_target("arm64", "darwin-arm64");
+        let darwin_components = installer.default_components();
+        assert_eq!(
+            darwin_components,
+            [
+                RuntimeComponent::Kernel,
+                RuntimeComponent::VzRunner,
+                RuntimeComponent::Node24,
+            ]
         );
 
         let offline_err = installer
-            .ensure_components(&RuntimeComponent::ALL, true, false, None)
+            .ensure_components(&darwin_components, true, false, None)
             .await
             .unwrap_err();
         assert!(matches!(offline_err, OciError::Offline(_)));
         assert_eq!(requests.load(Ordering::SeqCst), 0);
 
         let first = installer
-            .ensure_components(&RuntimeComponent::ALL, false, false, None)
+            .ensure_components(&darwin_components, false, false, None)
             .await
             .unwrap();
         assert_eq!(first.pulled.len(), 3);
         assert!(first.cached.is_empty());
-        assert!(first.immutable_vz_runner_path.is_file());
+        let imm_vz = first
+            .immutable_vz_runner_path
+            .as_ref()
+            .expect("darwin-arm64 immutable vz runner path");
+        assert!(imm_vz.is_file());
         assert_eq!(
-            fs::read(&first.immutable_vz_runner_path).unwrap(),
+            fs::read(imm_vz).unwrap(),
             fs::read(&first.vz_runner_path).unwrap()
         );
-        assert!(paths.kernel_path().is_file());
-        assert!(paths.initrd_path().is_file());
+        assert!(paths.kernel_path_for_arch("arm64").is_file());
+        assert!(paths.initrd_path_for_arch("arm64").is_file());
         assert!(paths.vz_runner_path().is_file());
         validate_ext4_magic(&paths.default_image_path()).unwrap();
 
@@ -1339,7 +1685,7 @@ mod tests {
 
         let requests_after_first = requests.load(Ordering::SeqCst);
         let second = installer
-            .ensure_components(&RuntimeComponent::ALL, true, false, None)
+            .ensure_components(&darwin_components, true, false, None)
             .await
             .unwrap();
         assert!(second.pulled.is_empty());
@@ -1350,13 +1696,13 @@ mod tests {
         fs::write(paths.vz_runner_path(), b"corrupt-runner").unwrap();
         assert!(matches!(
             installer
-                .ensure_components(&RuntimeComponent::ALL, true, false, None)
+                .ensure_components(&darwin_components, true, false, None)
                 .await
                 .unwrap_err(),
             OciError::Offline(_)
         ));
         let repaired = installer
-            .ensure_components(&RuntimeComponent::ALL, false, false, None)
+            .ensure_components(&darwin_components, false, false, None)
             .await
             .unwrap();
         assert_eq!(repaired.pulled, vec![RuntimeComponent::VzRunner]);
@@ -1373,7 +1719,7 @@ mod tests {
             assert_eq!(vz_status.state, ArtifactCacheState::StaleOrModified);
 
             let restored = installer
-                .ensure_components(&RuntimeComponent::ALL, false, false, None)
+                .ensure_components(&darwin_components, false, false, None)
                 .await
                 .unwrap();
             assert_eq!(restored.pulled, vec![RuntimeComponent::VzRunner]);
@@ -1383,6 +1729,80 @@ mod tests {
                 .mode();
             assert_ne!(mode & 0o100, 0, "reinstalled runner must be executable");
         }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_installer_selects_linux_x86_64_and_firecracker_layers() {
+        let (_addr, lock, requests, handle) = start_mock_ghcr().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimeInstallPaths {
+            runtime_dir: dir.path().join("runtime"),
+            images_dir: dir.path().join("images"),
+            default_image_filename: "default.ext4".to_string(),
+        };
+        let installer = RuntimeInstaller::new(lock, paths.clone(), test_client_config())
+            .with_target("x86_64", "linux-x86_64");
+        let linux_components = installer.default_components();
+        assert_eq!(
+            linux_components,
+            [
+                RuntimeComponent::Kernel,
+                RuntimeComponent::Firecracker,
+                RuntimeComponent::Node24,
+            ]
+        );
+
+        let report = installer
+            .ensure_components(&linux_components, false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.pulled, linux_components);
+        assert!(report.cached.is_empty());
+        assert_eq!(report.kernel_path, paths.kernel_path_for_arch("x86_64"));
+        assert_eq!(report.initrd_path, paths.initrd_path_for_arch("x86_64"));
+        assert_eq!(
+            fs::read(&report.kernel_path).unwrap(),
+            b"fake-vmlinux-x86_64-elf-kernel"
+        );
+        assert_eq!(
+            fs::read(&report.initrd_path).unwrap(),
+            b"fake-initrd-x86_64-cpio-gz"
+        );
+        let imm_fc = report
+            .immutable_firecracker_path
+            .as_ref()
+            .expect("linux-x86_64 immutable firecracker path");
+        assert!(imm_fc.is_file());
+        assert_eq!(
+            fs::read(&report.firecracker_path).unwrap(),
+            b"fake-firecracker-linux-x86_64-binary"
+        );
+        assert_eq!(
+            fs::read(imm_fc).unwrap(),
+            fs::read(&report.firecracker_path).unwrap()
+        );
+        assert!(report.immutable_vz_runner_path.is_none());
+        validate_ext4_magic(&paths.default_image_path()).unwrap();
+
+        let statuses = installer.status().unwrap();
+        assert_eq!(statuses.len(), 4);
+        assert!(statuses
+            .iter()
+            .all(|s| s.state == ArtifactCacheState::Verified));
+        assert!(statuses
+            .iter()
+            .any(|s| s.component == RuntimeComponent::Firecracker));
+
+        let reqs_after_pull = requests.load(Ordering::SeqCst);
+        let second = installer
+            .ensure_components(&linux_components, true, false, None)
+            .await
+            .unwrap();
+        assert!(second.pulled.is_empty());
+        assert_eq!(second.cached, linux_components);
+        assert_eq!(requests.load(Ordering::SeqCst), reqs_after_pull);
 
         handle.abort();
     }

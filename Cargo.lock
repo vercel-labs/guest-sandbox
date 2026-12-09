@@ -1348,6 +1348,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "local-sandbox-core",
  "reqwest",
  "rustls",
  "serde",
