@@ -124,8 +124,6 @@ jobs:
         run: cargo run -p local-sandbox-cli -- runtime pull
       - name: Run live Firecracker KVM E2E qualification suite
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
-        env:
-          LOCAL_SANDBOX_RUNTIME_DIAGNOSTICS: "1"
         run: |
           cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
           cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture

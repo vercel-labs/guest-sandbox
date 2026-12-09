@@ -284,9 +284,7 @@ async fn wait_for_http_json(
     sandbox_dir: &Path,
 ) -> Value {
     let deadline = Instant::now() + timeout;
-    let mut attempt = 0_u32;
     loop {
-        attempt += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_timeout = remaining.min(Duration::from_secs(3));
         let last_err = if attempt_timeout.is_zero() {
@@ -300,7 +298,6 @@ async fn wait_for_http_json(
                 Err(err) => err,
             }
         };
-        eprintln!("wait_for_http_json attempt={attempt} {base_url}{path} -> {last_err}");
         if Instant::now() >= deadline {
             let console = fs::read_to_string(sandbox_dir.join("console.log"))
                 .unwrap_or_else(|e| format!("<unreadable console.log: {e}>"));
@@ -618,8 +615,13 @@ const srv = http.createServer((req, res) => {
   if (url.pathname === "/bump") {
     note = url.searchParams.get("note") || note;
   }
-  res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({ pid: process.pid, hits, note }));
+  const payload = JSON.stringify({ pid: process.pid, hits, note });
+  res.writeHead(200, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(payload),
+    "connection": "close",
+  });
+  res.end(payload);
 });
 srv.listen(8080, "127.0.0.1", () => {
   fs.writeFileSync("/tmp/bg.ready", "1");
