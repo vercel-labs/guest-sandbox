@@ -237,13 +237,17 @@ async fn http_get_body(base_url: &str, path: &str) -> Result<String, String> {
 async fn wait_for_http_json(base_url: &str, path: &str, timeout: Duration) -> Value {
     let deadline = Instant::now() + timeout;
     loop {
-        let last_err = match http_get_body(base_url, path).await {
-            Ok(body) => match serde_json::from_str::<Value>(&body) {
-                Ok(parsed) => return parsed,
-                Err(err) => format!("invalid JSON body ({err}): {body:?}"),
-            },
-            Err(err) => err,
-        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt_timeout = remaining.min(Duration::from_secs(5));
+        let last_err =
+            match tokio::time::timeout(attempt_timeout, http_get_body(base_url, path)).await {
+                Ok(Ok(body)) => match serde_json::from_str::<Value>(&body) {
+                    Ok(parsed) => return parsed,
+                    Err(err) => format!("invalid JSON body ({err}): {body:?}"),
+                },
+                Ok(Err(err)) => err,
+                Err(_) => format!("HTTP GET timed out after {}ms", attempt_timeout.as_millis()),
+            };
         assert!(
             Instant::now() < deadline,
             "timed out waiting for HTTP JSON at {base_url}{path}: {last_err}"

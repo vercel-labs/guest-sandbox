@@ -74,6 +74,7 @@ jobs:
     name: Linux KVM integration
     needs: rust-lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: read
@@ -104,7 +105,7 @@ jobs:
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
             echo "KVM is readable and writable on this runner."
             echo "=== local-sandbox doctor ==="
-            cargo run --release -p local-sandbox-cli -- doctor --json
+            cargo run -p local-sandbox-cli -- doctor --json
           elif [ -e /dev/kvm ]; then
             echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
             echo "=== local-sandbox doctor ==="
@@ -120,7 +121,7 @@ jobs:
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo run --release -p local-sandbox-cli -- runtime pull
+        run: cargo run -p local-sandbox-cli -- runtime pull
       - name: Run live Firecracker KVM E2E qualification suite
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         run: |
