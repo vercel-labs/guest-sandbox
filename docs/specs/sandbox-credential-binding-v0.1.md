@@ -3,7 +3,7 @@
 **Status:** Draft Specification  
 **Version:** `0.1-draft`  
 **Date:** 2026-12-07  
-**Editors:** Drafted for collaborative review among sandbox implementors, secret-management vendors, and framework authors
+**Editors:** Yehuda Katz
 
 ---
 
@@ -15,7 +15,7 @@ to sandboxed workloads without placing real credentials inside the sandbox. A
 sandbox runtime exposes opaque, per-sandbox _placeholders_ in the workload's
 environment or templated configuration files, while an external egress proxy
 verifies each outbound HTTPS request against declared host, protocol, rule,
-placement, and lifetime constraints and substitutes the real secret strictly on
+placement, and lifetime constraints and substitutes the real secret on
 the wire. SCB separates a small universal conformance floor (`scb.core`) from
 named optional capabilities, decouples credential authorization from outer
 network firewalling, and specifies an executable conformance harness suitable
@@ -26,55 +26,52 @@ for validating both new and existing proxy implementations.
 ## Table of Contents
 
 1. [Introduction](#1-introduction)
-2. [Conventions, Terminology, and Capabilities](#2-conventions-terminology-and-capabilities)
+2. [Conventions and Capabilities](#2-conventions-and-capabilities)
 3. [Architecture and Trust Model](#3-architecture-and-trust-model)
 4. [Syntax and Data Model](#4-syntax-and-data-model)
 5. [Host Runtime Processing Model](#5-host-runtime-processing-model)
 6. [Egress Proxy Processing Model](#6-egress-proxy-processing-model)
-7. [Grant Lifecycle, Rotation, and Snapshot Safety](#7-grant-lifecycle-rotation-and-snapshot-safety)
+7. [Grant Lifecycle and Snapshots](#7-grant-lifecycle-and-snapshots)
 8. [Error Model and Diagnostics](#8-error-model-and-diagnostics)
-9. [Security and Privacy Considerations](#9-security-and-privacy-considerations)
-10. [Conformance and Interoperability Harness](#10-conformance-and-interoperability-harness)
+9. [Security Considerations](#9-security-considerations)
+10. [Conformance Harness](#10-conformance-harness)
 
-- [Appendix A: Complete Profile and Grant Examples](#appendix-a-complete-profile-and-grant-examples)
-- [Appendix B: Conformance Assessment Template for Existing Implementations](#appendix-b-conformance-assessment-template-for-existing-implementations)
+- [Appendix A: Complete Examples](#appendix-a-complete-examples)
+- [Appendix B: Assessment Template](#appendix-b-assessment-template)
 
 ---
 
 ## 1. Introduction
 
-Software sandboxes—whether microVMs, containers, or isolated worker runtimes—are
-increasingly used to execute autonomous coding agents, untrusted build
-pipelines, and third-party tool invocations. These workloads routinely require
-authenticated access to external HTTP services such as source-control hosts,
-package registries, inference APIs, issue trackers, and cloud storage.
+MicroVMs, containers, and hosted worker runtimes isolate untrusted code from
+the host OS, yet the agents, build pipelines, and CLI tools running inside them
+still need authenticated access to source-control hosts, package registries,
+inference APIs, issue trackers, and cloud storage.
 
-Historically, runtimes delivered credentials to workloads by injecting raw API
-keys or OAuth tokens into environment variables (`GITHUB_TOKEN`,
-`OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`). That model
-collapses when the workload itself is untrusted or susceptible to prompt
-injection and dependency supply-chain attacks: any code running inside the
-sandbox can read `/proc/self/environ`, inspect mounted files, print tokens into
-model context or build logs, or exfiltrate credentials for replay outside the
-sandbox.
+Delivering raw API keys or OAuth tokens through environment variables
+(`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`)
+exposes those credentials whenever untrusted code, prompt injection, or a
+compromised dependency executes inside the sandbox. Any guest process can read
+`/proc/self/environ`, inspect mounted files, print tokens into model context or
+build logs, or transmit them for replay outside the sandbox.
 
-Across the industry, sandbox runtimes and secret managers have independently
-converged on an external brokering architecture: keep real secrets strictly
-outside the sandbox, provide standard CLI and SDK tooling inside the sandbox
-with non-sensitive _placeholder_ values so existing tools continue to operate
-unmodified, and terminate TLS at a trusted external egress proxy that validates
-the request and substitutes the real secret into the appropriate HTTP
-authentication slot before forwarding upstream.
+Sandbox runtimes and secret managers have independently arrived at an external
+brokering pattern: keep real secrets outside the sandbox, supply guest tools
+with non-sensitive _placeholder_ values so existing CLIs and SDKs keep working,
+and terminate TLS at a trusted egress proxy that checks each request and
+substitutes the real secret into the declared HTTP authentication slot on the
+wire.
 
-Despite this architectural convergence, implementations currently diverge in
-subtle, security-critical ways: how Basic authentication headers are decoded
-for Git over HTTPS, how percent-encoded paths and dot-segments are normalized
-before rule evaluation, what happens when a placeholder is replayed to another
-allowed host, how token rotation interacts with long-lived sandbox processes,
-and whether request bodies are scanned for placeholder markers.
+Even with that shared pattern, implementations diverge on subtle wire details:
+decoding HTTP Basic authentication for Git over HTTPS when secrets contain `:`,
+normalizing percent-encoded paths and dot-segments before rule evaluation,
+handling a placeholder replayed to another bound host, rotating short-lived
+tokens for long-lived guest processes, and avoiding request-body scanning on
+LLM payloads.
 
-SCB defines the smallest shared specification needed to make this boundary
-interoperable, auditable, and testable across runtimes and secret managers.
+SCB specifies the small shared contract needed to make this boundary
+interoperable, auditable, and verifiable across runtimes, secret stores, and
+egress proxies.
 
 ### 1.1 Scope and Non-Goals
 
@@ -114,7 +111,7 @@ for version `0.1`:
 
 ---
 
-## 2. Conventions, Terminology, and Capabilities
+## 2. Conventions and Capabilities
 
 ### 2.1 Normative Language and Grammar
 
@@ -186,7 +183,7 @@ capability identifiers it implements.
 | --------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `scb.core`            | Mandatory | `mode: "placeholder"`; placements `authorization`, `authorization_basic_password`, and `header`; selective TLS interception on bound HTTPS endpoints; SNI/`Host` verification; duplicate-slot rejection; cross-host, wrong-slot, plaintext, and expired placeholder rejection on all inspected requests; no default request-body scanning; `expires_at` cutoff and in-place grant refresh; secret-safe diagnostics; fail-closed `unsupported` reporting. |
 | `scb.l7_rules`        | Optional  | Endpoint `rules` restricting credential authorization by HTTP method and canonicalized path glob, with explicit `deny`-before-`allow` precedence (§6.4).                                                                                                                                                                                                                                                                                                 |
-| `scb.inject`          | Optional  | `mode: "inject"`, enabling unconditional setting of a single unambiguous header or query slot on matching endpoints without requiring a guest placeholder (§6.5.2).                                                                                                                                                                                                                                                                                      |
+| `scb.inject`          | Optional  | `mode: "inject"`, enabling unconditional setting of a single unambiguous header or query slot on matching endpoints without requiring a guest placeholder (§6.5 Step 4).                                                                                                                                                                                                                                                                                 |
 | `scb.basic_username`  | Optional  | `authorization_basic_username` placement for APIs that transmit tokens in the Basic authentication username field (§4.3.4).                                                                                                                                                                                                                                                                                                                              |
 | `scb.query`           | Optional  | `query` URL parameter matching and RFC 3986 percent-encoded substitution (§4.3.5).                                                                                                                                                                                                                                                                                                                                                                       |
 | `scb.path_template`   | Optional  | `path_template` URL `{credential}` path-segment matching and substitution (§4.3.6).                                                                                                                                                                                                                                                                                                                                                                      |
@@ -254,7 +251,7 @@ Two architectural separations are load-bearing:
 
 A conformant implementation provides four guarantees:
 
-1. **Zero secret residency inside the sandbox.** Real secret bytes never enter
+1. **No secret residency inside the sandbox.** Real secret bytes never enter
    sandbox environment variables, guest filesystems, process command lines,
    guest RAM, or saved VM/disk snapshots. Even full root compromise inside the
    sandbox yields only placeholders.
@@ -265,14 +262,14 @@ A conformant implementation provides four guarantees:
 3. **Selective-interception safety.** Because placeholders are randomly
    generated and meaningful only to the issuing sandbox's egress proxy,
    presenting a placeholder to an uninspected TLS-passthrough host discloses
-   zero secret material. Proxies therefore do not need to break certificate
+   no secret material. Proxies therefore do not need to break certificate
    pinning on unrelated hosts to preserve secret confidentiality.
 4. **Hard temporal and operational bounds.** Expiration (`expires_at`) and
    revocation are enforced on the trusted proxy for every individual HTTP
    request—including requests multiplexed over long-lived keep-alive or HTTP/2
    connections—regardless of guest cooperation.
 
-### 3.3 Threat Model and Adversary Capabilities
+### 3.3 Threat Model
 
 Proxies MUST assume that code executing inside the sandbox is actively
 adversarial and can:
@@ -291,7 +288,7 @@ adversarial and can:
 - Resume or fork from a saved VM snapshot whose memory still holds previously
   issued placeholders.
 
-### 3.4 Out-of-Boundary Threats (Explicit Limitations)
+### 3.4 Out-of-Boundary Threats
 
 SCB cannot prevent a compromised workload from misusing an endpoint that a
 grant explicitly authorizes (for example, sending unwanted prompts to an
@@ -466,7 +463,7 @@ credentials in the profile are bound:
 A Placement object has a required string member `kind` determining its schema,
 required capability, and wire semantics.
 
-#### 4.3.1 `authorization` (`scb.core`)
+#### 4.3.1 `authorization`
 
 ```json
 { "kind": "authorization", "scheme": "bearer" }
@@ -483,9 +480,9 @@ required capability, and wire semantics.
 - **Substitution:** Replaces `<credentials>` with the resolved secret while
   preserving the original `<scheme>` token casing sent by the client.
 - **Injection (`mode: "inject"`, `scb.inject`):** Sets `Authorization` to
-  `<TitleCaseOrDeclaredScheme> <secret>` (for `"bearer"`, `"Bearer <secret>"`).
+  `<scheme>` + space + `<secret>` (for `"bearer"`, `"Bearer <secret>"`).
 
-#### 4.3.2 `authorization_basic_password` (`scb.core`)
+#### 4.3.2 `authorization_basic_password`
 
 ```json
 { "kind": "authorization_basic_password" }
@@ -505,10 +502,10 @@ required capability, and wire semantics.
   proxies MUST reject `mode: "inject"` grants referencing this placement.
 
 > **Note:** Splitting on the _first_ `:` ensures that real secrets containing
-> `:` characters are preserved cleanly, while `user` (such as `x-access-token`
+> `:` characters are preserved, while `user` (such as `x-access-token`
 > or a GitHub username supplied by `git`) passes through unmodified.
 
-#### 4.3.3 `header` (`scb.core`)
+#### 4.3.3 `header`
 
 ```json
 { "kind": "header", "name": "x-api-key", "prefix": "" }
@@ -528,7 +525,7 @@ required capability, and wire semantics.
 - **Injection (`mode: "inject"`, `scb.inject`):** Sets header `name` to
   `<prefix><secret>`.
 
-#### 4.3.4 `authorization_basic_username` (`scb.basic_username`)
+#### 4.3.4 `authorization_basic_username`
 
 ```json
 { "kind": "authorization_basic_username" }
@@ -539,7 +536,7 @@ splitting `<user>:<pass>` on the first `:`, the proxy verifies that `user`
 equals the placeholder, preserves `pass` byte-for-byte (commonly empty, as in
 Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`.
 
-#### 4.3.5 `query` (`scb.query`)
+#### 4.3.5 `query`
 
 ```json
 { "kind": "query", "param": "key" }
@@ -548,10 +545,9 @@ Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`.
 - **`param`** _(string, REQUIRED)_: Non-empty query parameter name.
 - **Wire matching (`mode: "placeholder"`):** Parses the raw request-target
   query string into `name=value` pairs split on `&`. If `param` appears more
-  than once, the proxy MUST reject the request (§6.5.1). If `param` appears
-  once, the proxy percent-decodes its value (treating `%XX` per RFC 3986; `+`
-  is NOT turned into space unless unambiguous, and placeholders contain neither
-  `+` nor space) and compares it against the placeholder.
+  than once, the proxy MUST reject the request (§6.5 Step 2). If `param` appears
+  once, the proxy percent-decodes its value (treating `%XX` per RFC 3986 with `+` kept literal, since placeholders contain
+  neither `+` nor space) and compares it against the placeholder.
 - **Substitution:** Replaces that parameter's value with the RFC 3986
   percent-encoded secret (encoding all bytes outside `ALPHA / DIGIT / "-" / "."
 / "_" / "~"` so `&`, `=`, `+`, `#`, and `%` in secrets cannot smuggle extra
@@ -559,7 +555,7 @@ Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`.
 - **Injection (`mode: "inject"`, `scb.inject`):** Sets or appends
   `<param>=<percent-encoded secret>` on the request target query string.
 
-#### 4.3.6 `path_template` (`scb.path_template`)
+#### 4.3.6 `path_template`
 
 ```json
 { "kind": "path_template", "pattern": "/bot{credential}/**" }
@@ -574,7 +570,7 @@ Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`.
   path with the RFC 3986 path-segment percent-encoded secret. Proxies MUST
   redact the resolved path in all logs and traces (§8.2).
 
-#### 4.3.7 `aws_sigv4` (`scb.aws_sigv4`)
+#### 4.3.7 `aws_sigv4`
 
 ```json
 { "kind": "aws_sigv4", "service": "s3", "region": "us-east-1" }
@@ -593,12 +589,12 @@ AWS4-HMAC-SHA256 Credential=<akid>/<date>/<region>/<service>/aws4_request,
 SignedHeaders=..., Signature=...`, verifies that `<akid>` equals the grant's
   `access_key_id` placeholder (and that `<service>` and `<region>` match the
   placement), buffers or hashes the payload as required by the SigV4 canonical
-  request (honoring `x-amz-content-sha256: UNSIGNED-PAYLOAD` where permitted),
+  request (honoring `x-amz-content-sha256` set to `UNSIGNED-PAYLOAD` where permitted),
   injects the real `X-Amz-Security-Token` if `session_token` is bound, and
   recomputes the full SigV4 `Authorization` header using the real AWS
   credentials.
 
-### 4.4 Credential Grant (Two-Layer Model)
+### 4.4 Two-Layer Credential Grant
 
 An SCB Grant binds a Profile to concrete secret material and a bounded
 lifetime.
@@ -614,7 +610,7 @@ lifetime.
 | `expires_at`   | string \| null    | Yes      | RFC 3339 UTC timestamp (`Z` or explicit offset, parsed to UTC instant) after which substitution MUST cease, or explicit `null` ONLY when the runtime's local policy permits non-expiring grants. Omitting the `expires_at` key MUST be rejected so callers cannot accidentally create non-expiring grants. |
 | `bindings`     | map               | Yes      | Object mapping each bound `credential_id` to a Binding Entry. Every `required: true` credential in `profile.credentials` MUST appear in `bindings`; unknown keys MUST be rejected.                                                                                                                         |
 
-#### 4.4.2 Binding Entry (`bindings[credential_id]`)
+#### 4.4.2 Binding Entry
 
 - **`placeholder`** _(string, OPTIONAL in Authoring Grant, REQUIRED in Resolved
   Proxy Grant when `mode == "placeholder"`)_: Must satisfy §5.1. Omitted when
@@ -659,7 +655,7 @@ example, to re-bind an existing placeholder when resuming a saved sandbox
 snapshot per §7.4), the runtime MUST still validate that it matches
 `placeholder-value` and contains no forbidden characters.
 
-### 5.2 Secret Reference Resolution and Refresh Scheduling
+### 5.2 Secret Resolution and Refresh
 
 When an Authoring Grant contains `secret.kind == "ref"`, the Sandbox Runtime:
 
@@ -674,10 +670,10 @@ When an Authoring Grant contains `secret.kind == "ref"`, the Sandbox Runtime:
    sandbox workloads to use it.
 4. When the Secret Source returns an upstream token TTL shorter than the
    grant's requested `expires_at`, the runtime MUST clamp the Resolved Proxy
-   Grant's `expires_at` to `min(requested_expires_at, upstream_token_expiry)`
+   Grant's `expires_at` to the lesser of `requested_expires_at` and `upstream_token_expiry`
    and MAY schedule an in-place background refresh (§7.2) prior to expiration.
 
-### 5.3 Guest Environment and File Rendering
+### 5.3 Guest Env and File Rendering
 
 1. **Environment variable collision defense:** Before admitting a new grant to
    a sandbox, the runtime MUST verify that none of the grant's
@@ -713,7 +709,7 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
    - If any endpoint in `G.profile.endpoints` has a non-empty `rules` array,
      add `"scb.l7_rules"`.
    - For every placement `P` across `G.profile.credentials`:
-     - If `P.kind == "authorization_basic_username"`, add `"scb.basic_username"`.
+     - If `P.kind` is `"authorization_basic_username"`, add `"scb.basic_username"`.
      - If `P.kind == "query"`, add `"scb.query"`.
      - If `P.kind == "path_template"`, add `"scb.path_template"`.
      - If `P.kind == "aws_sigv4"`, add `"scb.aws_sigv4"`.
@@ -745,12 +741,13 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
    proxy's TLS-interception host table so every `(host, port)` in
    `G.profile.endpoints` is routed to TLS interception.
 
-### 6.2 Selective TLS Interception and Authority Resolution
+### 6.2 Selective TLS and Authority
 
 An SCB proxy MUST intercept TLS for every `(host, port)` bound to an active
-grant. An SCB proxy is NOT required to intercept TLS for allowed hosts that
-have no active grant (and no other L7 inspection requirement); such connections
-MAY be forwarded as opaque TCP/SNI passthrough flows.
+or tombstoned grant (§7.3). An SCB proxy is NOT required to intercept TLS for
+allowed hosts that have no active or tombstoned grant (and no other L7
+inspection requirement); such connections MAY be forwarded as opaque TCP/SNI
+passthrough flows.
 
 To _resolve and verify request authority_ for an inspected request `req` on
 connection `conn`:
@@ -771,8 +768,8 @@ Request`.
    - Normalize the TLS ClientHello SNI hostname `sni_host` (ASCII lowercase,
      strip at most one trailing `.`).
    - If `sni_host` is missing or `sni_host != req_host`, immediately reject
-     with `421 Misdirected Request` (or `403 Forbidden`) with code
-     `scb_authority_mismatch`. Do NOT evaluate grants or substitute secrets.
+     with `403 Forbidden` (or `421 Misdirected Request`; the `v0.1` conformance
+     fixture asserts `403`) with code `scb_authority_mismatch`. Do NOT evaluate grants or substitute secrets.
 4. Return `(scheme, req_host, req_port)`.
 
 #### Host Pattern Matching
@@ -785,7 +782,7 @@ An `endpoint.host` matches `req_host` if and only if:
   `.<suffix>` (thus `a.example.com` and `a.b.example.com` match `*.example.com`,
   while `example.com` and `notexample.com` do NOT).
 
-### 6.3 Request Path Canonicalization (`scb.l7_rules` and `scb.path_template`)
+### 6.3 Request Path Canonicalization
 
 Proxy-versus-upstream path-parsing differentials are a classic bypass vector
 against L7 authorization proxies. Before evaluating `endpoints[].rules[]` or
@@ -799,12 +796,15 @@ raw request-target path component `raw_path`:
      backslash (`\`, `0x5C`) with `400 Bad Request`.
    - Whenever `%` is encountered, verify at least two ASCII hex digits follow;
      otherwise reject with `400 Bad Request`.
-   - Decode the hex pair to byte `b`: - If `b == 0x00` (`%00`) or `b == 0x5C` (`%5C`) or `b == 0x2F` (`%2F`,
-     encoded forward slash), reject with `400 Bad Request`
-     (`scb_malformed_path`). - If `b` is an RFC 3986 §2.3 unreserved character (`ALPHA / DIGIT / "-" /
-"." / "_" / "~"`), replace `%XX` with the literal byte `b` (notably
-     converting `%2e`/`%2E` into `.` so encoded dot-segments cannot evade
-     normalization). - Otherwise preserve `%XX` normalized to uppercase hex.
+   - Decode the hex pair to byte `b`:
+     - If `b == 0x00` (`%00`), `b == 0x5C` (`%5C`), or `b == 0x2F` (`%2F`,
+       encoded forward slash), reject with `400 Bad Request`
+       (`scb_malformed_path`).
+     - If `b` is an RFC 3986 §2.3 unreserved character
+       (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), replace `%XX` with the
+       literal byte `b` (notably converting `%2e`/`%2E` into `.` so encoded
+       dot-segments cannot evade normalization).
+     - Otherwise preserve `%XX` normalized to uppercase hex.
 3. Collapse consecutive `/` separators (`//` -> `/`).
 4. Apply RFC 3986 §5.2.4 `remove_dot_segments` to resolve all `.` and `..`
    segments.
@@ -814,11 +814,11 @@ raw request-target path component `raw_path`:
 > an upstream router keeps `%2F` intact (or vice versa), an attacker can craft
 > paths that match an `allow` rule on the proxy while routing to a denied
 > handler upstream. Rejecting `%2F` on rule-evaluated requests eliminates this
-> differential cleanly; proxies MAY allow a profile-level opt-in extension in a
+> differential; proxies MAY allow a profile-level opt-in extension in a
 > future version if a specific upstream API requires encoded slashes in path
 > parameters.
 
-### 6.4 Rule Evaluation and Path Glob Matching (`scb.l7_rules`)
+### 6.4 Rule Evaluation and Path Globs
 
 #### Segment-Based Glob Matching
 
@@ -859,12 +859,12 @@ Given an endpoint `E` and `(method, canonical_path)`:
      return `authorized`.
    - Otherwise, return `denied`.
 
-### 6.5 Main Request Interception Algorithm
+### 6.5 Request Interception Algorithm
 
 To _process an inspected HTTP request_ `req` on connection `conn` with sandbox
 proxy state `S` and current host timestamp `now`:
 
-#### Step 1 — Authority and Path Preparation
+#### Step 1 — Authority and Path
 
 1. Run _resolve and verify request authority_ (§6.2) to obtain
    `(scheme, req_host, req_port)`. On failure, return the specified `400` or
@@ -873,7 +873,7 @@ proxy state `S` and current host timestamp `now`:
    `scb.l7_rules` or `scb.path_template`, run _canonicalize a request path_
    (§6.3) to obtain `canonical_path`. On failure, return `400 Bad Request`.
 
-#### Step 2 — Extract Candidate Credentials from Inspected Slots
+#### Step 2 — Extract Inspected Slots
 
 Collect all candidate token occurrences from `req` across the **inspected
 slot set**, which consists of:
@@ -908,7 +908,7 @@ query parameters.
 `req.body` during Step 2 unless request-body rewriting has been explicitly
 opted into for `(req_host, req_port)` by an extension outside `scb.core`.
 
-#### Step 3 — Match Against Known Placeholder Registry
+#### Step 3 — Match Known Placeholders
 
 For every extracted candidate `(slot, value)` from Step 2, check whether
 `value` exists in `S.known_placeholders` using constant-time equality (or a
@@ -931,7 +931,7 @@ keyed HMAC/hash bucket followed by constant-time equality):
    - **L7 rule check (`scb.l7_rules`):** Evaluate `E.rules` against
      `(req.method, canonical_path)` (§6.4). If `denied`, reject with `403
 Forbidden` (`scb_endpoint_denied`).
-   - **Schedule substitution:** Record `(slot, placement, G.bindings[C.id].secret)`
+   - **Schedule substitution:** Record `slot`, `placement`, and `G.bindings[C.id].secret`
      for in-place substitution in Step 5.
 2. **If `value` is NOT in `S.known_placeholders`:** Leave `slot` untouched.
 
@@ -940,23 +940,22 @@ Forbidden` (`scb_endpoint_denied`).
 > for Host B in another header is still rejected `403` before any substitution
 > occurs.
 
-#### Step 4 — Evaluate `mode: "inject"` Grants (`scb.inject`)
+#### Step 4 — Evaluate Inject Grants
 
 If `scheme == "https"` and `scb.inject` is supported, inspect active grants in
 `S` with `mode == "inject"` whose endpoint `E` matches `(req_host, req_port)`:
 
 1. Skip any grant whose `expires_at != null` and `now >= expires_at` (retiring
    it per §7.3).
-2. Evaluate `E.rules` against `(req.method, canonical_path)`. If `denied`, do
-   NOT inject for this grant. (Because `inject` mode carries no guest
-   placeholder, an unmatched request falls through to outer network policy per
-   §3.1 rather than returning `403` unless outer policy denies it.)
+2. Evaluate `E.rules` against `(req.method, canonical_path)`. If `denied`,
+   leave the request untouched; outer network policy decides whether the
+   unauthenticated request reaches the host (§3.1).
 3. If `authorized`, schedule setting the grant's single declared placement slot
    to the resolved secret in Step 5. If two active `inject` grants target the
    same slot on the same request, reject with `500` or `403`
    (`scb_grant_conflict`) rather than picking arbitrarily.
 
-#### Step 5 — Apply Substitutions and Forward Upstream
+#### Step 5 — Substitute and Forward
 
 1. If no rejection occurred in Steps 1–4, apply all scheduled substitutions
    atomically to a mutable copy of the outbound request headers/URI (or
@@ -970,7 +969,7 @@ If `scheme == "https"` and `scb.inject` is supported, inspect active grants in
 
 ---
 
-## 7. Grant Lifecycle, Rotation, and Snapshot Safety
+## 7. Grant Lifecycle and Snapshots
 
 ### 7.1 State Machine
 
@@ -983,12 +982,12 @@ stateDiagram-v2
     Active --> Expired: now >= expires_at
     Active --> Revoked: revoke(grant_id) / removed from set_grants
     Expired --> Active: explicit re-grant with fresh expires_at
-    Expired --> Tombstoned: secret bytes zeroized; placeholder retained
-    Revoked --> Tombstoned: secret bytes zeroized; placeholder retained
+    Expired --> Tombstoned: secret bytes zeroized, placeholder retained
+    Revoked --> Tombstoned: secret bytes zeroized, placeholder retained
     Tombstoned --> [*]: sandbox destroyed
 ```
 
-### 7.2 In-Place Secret Rotation and TTL Extension
+### 7.2 Secret Rotation and TTL Extension
 
 When the Sandbox Runtime refreshes a short-lived upstream token (for example an
 OAuth access token or rotating vault lease) and re-submits an existing
@@ -1000,11 +999,11 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
    intact (unless already expired).
 2. Upon success, the proxy swaps the in-memory secret bytes and `expires_at`
    atomically and SHOULD preserve active keep-alive connections and HTTP/2
-   streams so running workloads experience zero interruption.
+   streams so running workloads continue without dropping active requests.
 3. Because the guest-visible placeholder string is unchanged, no guest process
    needs to restart or re-read environment variables.
 
-### 7.3 Expiration, Revocation, and Connection Retirement
+### 7.3 Expiration and Revocation
 
 1. **Per-request cutoff:** `now < expires_at` MUST be checked on every
    individual HTTP request, including subsequent requests sent on an already
@@ -1023,12 +1022,12 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
    minutes after expiry/revocation in long-lived sandboxes) to ensure stale
    placeholders continue failing closed with `403`.
 
-### 7.4 VM Snapshots, Pause/Resume, and Fork Semantics
+### 7.4 VM Snapshots and Forks
 
 Sandboxes that support process-level pause/resume or cloning (such as VM memory
-snapshots or container checkpoint/restore) interact cleanly with SCB:
+snapshots or container checkpoint/restore) work with SCB under three rules:
 
-1. **Zero secrets in snapshots:** Because resolved secrets exist only in proxy
+1. **No secrets in snapshots:** Because resolved secrets exist only in proxy
    memory outside the sandbox, saving a sandbox disk or RAM snapshot never
    captures real credentials.
 2. **Fail-closed restore and fork:** A newly restored or forked sandbox MUST
@@ -1036,13 +1035,13 @@ snapshots or container checkpoint/restore) interact cleanly with SCB:
    guest process that immediately retries an API call with its in-RAM
    placeholder MUST fail closed (`403` or upstream auth failure) until the host
    explicitly grants new authority.
-3. **Seamless authorized resume:** When the host _does_ want a resumed sandbox
+3. **Authorized resume:** When the host _does_ want a resumed sandbox
    to continue operating without restarting processes, the host submits a fresh
    Grant carrying a fresh `expires_at` and explicitly passing the sandbox's
    original `placeholder` value (which is non-sensitive and MAY be recorded in
    snapshot metadata). Live guest processes immediately resume authenticated
    requests on their next call, while forked clones that are not re-granted
-   remain isolated with zero access.
+   remain isolated with no active grants.
 
 ---
 
@@ -1051,23 +1050,26 @@ snapshots or container checkpoint/restore) interact cleanly with SCB:
 ### 8.1 Stable Error Codes
 
 Admission errors (returned to the Sandbox Runtime) and HTTP rejection codes
-(returned to the Sandbox) SHOULD use the following stable identifiers:
+(returned to the Sandbox) SHOULD use the following stable identifiers. For HTTP
+request rejections, proxies SHOULD respond with `content-type: application/json`
+and a JSON body `{"error": "<code>"}` (the format verified by the `v0.1`
+conformance suite):
 
 | Code                       | Surface             | HTTP Status   | Meaning                                                                            |
 | -------------------------- | ------------------- | ------------- | ---------------------------------------------------------------------------------- |
 | `scb_invalid_grant`        | Admission           | —             | Schema, syntax, or binding validation failed.                                      |
 | `scb_unsupported`          | Admission           | —             | Grant requires a capability not advertised by the proxy.                           |
 | `scb_grant_conflict`       | Admission / Request | `403` / `500` | Duplicate placeholder across grants, env collision, or ambiguous `inject` overlap. |
-| `scb_authority_mismatch`   | Request             | `421` / `403` | TLS SNI did not match HTTP `Host` / `:authority`.                                  |
+| `scb_authority_mismatch`   | Request             | `403` / `421` | TLS SNI did not match HTTP `Host` / `:authority`.                                  |
 | `scb_malformed_path`       | Request             | `400`         | NUL, backslash, malformed `%XX`, or `%2F` in rule-evaluated path.                  |
-| `scb_duplicate_slot`       | Request             | `400` / `403` | Duplicate inspected auth header or declared query parameter.                       |
+| `scb_duplicate_slot`       | Request             | `400`         | Duplicate inspected auth header or declared query parameter.                       |
 | `scb_plaintext_refused`    | Request             | `403`         | Known placeholder presented over plaintext HTTP.                                   |
 | `scb_grant_expired`        | Request             | `403`         | Known placeholder's grant passed `expires_at`.                                     |
 | `scb_grant_revoked`        | Request             | `403`         | Known placeholder's grant was revoked.                                             |
 | `scb_placeholder_misbound` | Request             | `403`         | Known placeholder presented on unbound host/port or wrong placement slot.          |
 | `scb_endpoint_denied`      | Request             | `403`         | Request method or canonical path denied by `endpoints[].rules`.                    |
 
-### 8.2 Secret-Safe Diagnostics and Redaction
+### 8.2 Diagnostics and Redaction
 
 1. Proxy logs, structured audit events, OpenTelemetry spans, metrics, and
    diagnostic APIs MUST NOT record raw secret values, resolved `Authorization`
@@ -1082,9 +1084,9 @@ Admission errors (returned to the Sandbox Runtime) and HTTP rejection codes
 
 ---
 
-## 9. Security and Privacy Considerations
+## 9. Security Considerations
 
-### 9.1 Confused-Deputy Prevention on Multi-Tenant APIs
+### 9.1 Confused-Deputy Prevention
 
 Binding a credential solely to a shared hostname such as `api.github.com`
 protects against cross-provider replay (preventing a GitHub token from leaking
@@ -1094,7 +1096,7 @@ access. Deployments SHOULD pair SCB path rules (such as `/repos/my-org/**`
 under `scb.l7_rules`) with finely scoped upstream tokens (such as GitHub App
 installation tokens limited to specific repositories).
 
-### 9.2 Credential-Minting and Header-Echo Endpoints
+### 9.2 Minting and Header-Echo Risks
 
 Even when raw secrets never enter the sandbox, a sufficiently privileged token
 can sometimes invoke an upstream endpoint that mints a _new_ readable secret
@@ -1103,7 +1105,7 @@ URL) or echoes request headers back in the response body. Profile authors
 SHOULD inspect the target API's surface and attach explicit `action: "deny"`
 rules (`scb.l7_rules`) for token-issuance, key-creation, and reflection paths.
 
-### 9.3 Parser Differentials Between Proxy and Upstream
+### 9.3 Proxy-Upstream Differentials
 
 Any disagreement between how the proxy parses an HTTP request and how the
 upstream server parses it can allow policy bypasses. SCB mitigates the highest-
@@ -1112,43 +1114,41 @@ impact classes directly:
 - **Domain fronting:** Blocked by mandatory TLS SNI vs. `Host`/`:authority`
   reconciliation (§6.2).
 - **Header smuggling:** Blocked by rejecting duplicate occurrences of any
-  inspected authentication header or declared query parameter (§6.5.1), and by
+  inspected authentication header or declared query parameter (§6.5 Step 2), and by
   forbidding hop-by-hop/framing headers in `header` placements (§4.3.3).
 - **Path confusion:** Blocked by rejecting NUL, backslashes, malformed escapes,
   and `%2F`, decoding unreserved percent-escapes including `%2E`, and applying
   RFC 3986 `remove_dot_segments` before glob evaluation (§6.3).
 
-### 9.4 Timing Side-Channels on Placeholder Lookup
+### 9.4 Lookup Timing Side-Channels
 
 Although placeholders are already known to the sandbox, proxies SHOULD use
 constant-time byte comparisons (`crypto/subtle.ConstantTimeCompare` or
 equivalent) when matching candidate tokens against active placeholders, and
 MUST NOT short-circuit comparison against raw secret values anywhere.
 
-### 9.5 Memory Hygiene and Host Trust Boundaries
+### 9.5 Memory Hygiene and Trust
 
-Proxies SHOULD hold secret values strictly in volatile memory (never paging
-them to configuration files, temporary directories, or crash dumps where
-preventable) and zeroize or overwrite secret byte slices upon grant expiry or
-revocation. Per-sandbox TLS interception CAs used for Stage B MITM MUST be
-installed only inside the disposable sandbox's trust store—never into the host
-OS trust store—and CA private keys MUST remain strictly outside guest memory
-and disk.
+Proxies SHOULD hold secret values in volatile memory only (never paging them to
+configuration files, temporary directories, or crash dumps where preventable)
+and zeroize or overwrite secret byte slices upon grant expiry or revocation.
+Per-sandbox CAs used for selective TLS interception MUST be installed only
+inside the disposable sandbox's trust store—never into the host OS trust
+store—and CA private keys MUST remain outside guest memory and disk.
 
-### 9.6 Why Default Request-Body Scanning Is Prohibited
+### 9.6 Prohibiting Body Scanning
 
 Some early agent-sandbox proxies scan arbitrary HTTP request bodies for
 placeholder prefixes and reject matching requests with `403` to catch
-accidental leakage. Experience in production agent workloads has shown this to
-be an anti-pattern: coding agents routinely inspect environment variables,
+accidental leakage. In practice, default body scanning breaks agent sessions: coding agents regularly inspect environment variables,
 print shell transcripts, or quote documentation containing a placeholder prefix
 inside JSON prompts sent to LLM inference APIs, causing permanent session
 deadlocks (`403` on every subsequent turn). Because an SCB proxy never
 substitutes secrets inside request bodies by default, a placeholder string in a
-body carries zero secret value; prohibiting default body scanning eliminates
+body carries no secret value; prohibiting default body scanning eliminates
 false-positive lockouts without weakening confidentiality.
 
-### 9.7 Vendor-Shaped `placeholder_prefix` and Secret Scanners
+### 9.7 Custom Prefixes and Scanners
 
 Allowing profiles to set `placeholder_prefix` (for example `sk_test_scb_` or
 `pypi-scb-`) prevents client SDKs with local key-format validators from failing
@@ -1159,7 +1159,7 @@ authors SHOULD keep the default `scb_ph_v1_` whenever client tools permit it.
 
 ---
 
-## 10. Conformance and Interoperability Harness
+## 10. Conformance Harness
 
 To make SCB verifiable across independent proxy implementations (Go, Rust,
 TypeScript/Workers, Python), conformance is defined by an executable,
@@ -1180,6 +1180,7 @@ and the exact upstream-observed request:
   "required_capabilities": ["scb.core"],
   "grants": [
     {
+      "spec_version": "0.1",
       "grant_id": "gr-git",
       "expires_at_offset_sec": 300,
       "mode": "placeholder",
@@ -1228,8 +1229,11 @@ and the exact upstream-observed request:
 ### 10.2 Normative Test Matrix
 
 A proxy claiming conformance to `scb.core` MUST pass `SCB-01` through `SCB-14`.
-A proxy advertising any optional capability MUST pass every vector tagged with
-that capability.
+A proxy advertising any optional capability MUST pass every positive-path
+vector tagged with that capability. In the `v0.1` fixture pack, `SCB-01`
+through `SCB-19` test end-to-end wire behavior, while `SCB-20.json` and
+`SCB-21.json` are fail-closed admission stubs asserting `scb_unsupported` until
+positive-path fixtures accompany their first reference implementations.
 
 | ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                      |
 | -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1239,27 +1243,27 @@ that capability.
 | `SCB-04` | `scb.core`           | Cross-host confused-deputy probe (placeholder for Host A sent in `Authorization` to inspected Host B)      | Proxy returns `403` (`scb_placeholder_misbound`); Host B receives no request.                                                                        |
 | `SCB-05` | `scb.core`           | Wrong placement slot (bearer-only placeholder sent in `X-API-Key` on bound Host A)                         | Proxy returns `403` (`scb_placeholder_misbound`); secret never emitted.                                                                              |
 | `SCB-06` | `scb.core`           | Plaintext HTTP refusal (known placeholder sent over `http://` to bound host)                               | Proxy returns `403` (`scb_plaintext_refused`); secret never emitted.                                                                                 |
-| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `421` or `403` (`scb_authority_mismatch`); no substitution.                                                                            |
-| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`) or closes.                                                |
+| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `403` (`scb_authority_mismatch`; `421` also permitted in §6.2); no substitution.                                                       |
+| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`).                                                          |
 | `SCB-09` | `scb.core`           | Explicit revocation + tombstone retention                                                                  | Request after `revoke_grant` fails `403` (`scb_grant_revoked`); bound keep-alive retired.                                                            |
 | `SCB-10` | `scb.core`           | In-place secret rotation and TTL extension (`grant_id` + same `placeholder`, new secret)                   | Subsequent request with original placeholder forwards new secret without guest env change.                                                           |
 | `SCB-11` | `scb.core`           | LLM JSON body quoting placeholder prefix or full placeholder on allowed inference host                     | Request succeeds (`200`) with body forwarded intact; proxy MUST NOT 403 on body content.                                                             |
-| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` or `403` (`scb_duplicate_slot`); upstream receives no request.                                                                   |
-| `SCB-13` | `scb.core`           | Honest unsupported capability & unresolved `ref` rejection at admission                                    | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                    |
-| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches strictly to its own grant's secret and endpoints.                                                                        |
+| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` (`scb_duplicate_slot`); upstream receives no request.                                                                            |
+| `SCB-13` | `scb.core`           | Fail-closed unsupported capability & unresolved `ref` rejection at admission                               | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                    |
+| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches only to its own grant's secret and endpoints.                                                                            |
 | `SCB-15` | `scb.l7_rules`       | Method/path allow, explicit `deny` precedence, and unauthenticated passthrough orthogonality               | Placeholder on denied path returns `403` (`scb_endpoint_denied`); unauthenticated request on same host obeys outer network policy without SCB `403`. |
 | `SCB-16` | `scb.l7_rules`       | Path canonicalization (`/v1/ok/../../admin`, `%2e%2e`, `%2f`, backslash)                                   | Traversal normalized and denied (`403`); `%2f`/backslash rejected (`400` `scb_malformed_path`).                                                      |
 | `SCB-17` | `scb.inject`         | Unconditional `mode: "inject"` header set + conflict rejection                                             | Matching request receives injected secret without guest placeholder; overlapping ambiguous `inject` grants rejected.                                 |
 | `SCB-18` | `scb.basic_username` | `authorization_basic_username` substitution preserving empty or non-empty password                         | Upstream receives `Basic base64(secret + ":" + pass)`.                                                                                               |
-| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400`/`403`.                                                             |
-| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` segment substitution + log redaction check                                  | Upstream receives substituted path; proxy logs contain neither secret nor resolved path.                                                             |
-| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 placeholder `AWS_ACCESS_KEY_ID` verification and full upstream request re-signing                | Upstream verifies valid SigV4 signature computed with real AWS credentials and session token.                                                        |
+| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400` (`scb_duplicate_slot`).                                            |
+| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` admission stub (`v0.1`; positive-path vector pending)                       | Proxies without `scb.path_template` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                        |
+| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 admission stub (`v0.1`; positive-path vector pending)                                            | Proxies without `scb.aws_sigv4` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                            |
 
 ---
 
-## Appendix A: Complete Profile and Grant Examples
+## Appendix A: Complete Examples
 
-### A.1 Minimal OpenAI Inference Profile (Requires Only `scb.core`)
+### A.1 OpenAI Inference Profile
 
 ```json
 {
@@ -1277,7 +1281,7 @@ that capability.
 }
 ```
 
-### A.2 Stripe Test-Mode Profile (Custom `placeholder_prefix` + `scb.basic_username`)
+### A.2 Stripe Test-Mode Profile
 
 ```json
 {
@@ -1307,7 +1311,7 @@ that capability.
 }
 ```
 
-### A.3 Private npm Registry Profile (Runtime `files[]` Template + `scb.core`)
+### A.3 Private npm Registry Profile
 
 ```json
 {
@@ -1334,14 +1338,16 @@ that capability.
 
 ---
 
-## Appendix B: Conformance Assessment Template for Existing Implementations _(Informative)_
+## Appendix B: Assessment Template
+
+_(Informative — conformance assessment template for existing proxy implementations.)_
 
 Implementors evaluating an existing egress proxy against SCB v0.1 can record
 status across capabilities and known conformance deltas using the matrix below:
 
-| Implementation                                                                   | Target Capabilities                                                                                 | Key Alignment & Gaps to Verify via Harness                                                                                                                                                                                                                                       |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `local-sandbox` (`local-sandbox-scb` + `local-sandbox-net`, RFC 0010 + RFC 0012) | `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`                         | Builds on RFC 0010 selective Stage B TLS interception, `plaintext_transform_refused`, and lease retirement while isolating SCB grant evaluation, Basic decode/re-encode, explicit `deny` rules, and `SCB-01`–`SCB-19` in pure safe Rust (`crates/local-sandbox-scb`).            |
-| OpenShell Supervisor Proxy                                                       | `scb.core`, `scb.l7_rules`, `scb.basic_username`, `scb.query`, `scb.path_template`, `scb.aws_sigv4` | Already implements selective TLS interception, endpoint-bound placeholders, Basic decode/re-encode, query/path/SigV4, and L7 rules; verify `SCB-11` (disable default request-body placeholder guard) and `SCB-15` (orthogonality when used without generated L7 firewall rules). |
-| Docker Sandboxes (`sbx`)                                                         | `scb.core`                                                                                          | Already implements host-resolved `op://` refs and header-level placeholder substitution; verify `SCB-02` (Basic password), `SCB-04`–`SCB-12` (cross-host, SNI/`Host`, duplicate headers, TTL keep-alive cutoff).                                                                 |
-| Edge / Worker Egress Proxies                                                     | `scb.core`, `scb.inject`                                                                            | Lightweight proxies can target `scb.core` (+ `scb.inject`) directly without implementing `scb.l7_rules`, `scb.query`, or `scb.aws_sigv4`, returning `scb_unsupported` honestly for profiles requiring them.                                                                      |
+| Implementation                                              | Target Capabilities                                                                                 | Key Alignment & Gaps to Verify via Harness                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local-sandbox` (`local-sandbox-scb` + `local-sandbox-net`) | `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`                         | Reference Rust implementation passing `SCB-01`–`SCB-19` end-to-end and failing closed with `scb_unsupported` for `SCB-20`–`SCB-21`.                                                                                                                                              |
+| OpenShell Supervisor Proxy                                  | `scb.core`, `scb.l7_rules`, `scb.basic_username`, `scb.query`, `scb.path_template`, `scb.aws_sigv4` | Already implements selective TLS interception, endpoint-bound placeholders, Basic decode/re-encode, query/path/SigV4, and L7 rules; verify `SCB-11` (disable default request-body placeholder guard) and `SCB-15` (orthogonality when used without generated L7 firewall rules). |
+| Docker Sandboxes (`sbx`)                                    | `scb.core`                                                                                          | Already implements host-resolved `op://` refs and header-level placeholder substitution; verify `SCB-02` (Basic password), `SCB-04`–`SCB-12` (cross-host, SNI/`Host`, duplicate headers, TTL keep-alive cutoff).                                                                 |
+| Edge / Worker Egress Proxies                                | `scb.core`, `scb.inject`                                                                            | Lightweight proxies can target `scb.core` (+ `scb.inject`) directly without implementing `scb.l7_rules`, `scb.query`, or `scb.aws_sigv4`, failing closed with `scb_unsupported` for profiles requiring them.                                                                     |
