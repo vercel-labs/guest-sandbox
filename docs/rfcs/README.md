@@ -23,6 +23,11 @@ interfaces, and failure semantics.
   specification via placeholder/inject credential grants, host-side secret
   resolution, and capability-negotiated HTTPS substitution in
   `local-sandbox-net`.
+- [RFC 0013: Rootless Linux KVM Virtualization with Firecracker](stage-0/0013-linux-kvm-provider.md)
+  — Adding rootless Linux KVM microVM support (`x86_64`, `arm64`, and WSL2)
+  behind `ProcessSpawner` using Firecracker, PID 1 `eth0` (`IFF_TAP`) bridged
+  over `AF_VSOCK` into `local-sandbox-net`, `vsock`-streamed OCI unpacking,
+  sparse/reflink Linux disk cloning, and multi-arch GHCR runtime artifacts.
 
 ## Stages
 
