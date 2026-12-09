@@ -9,9 +9,16 @@
 //! `PR_SET_PDEATHSIG` process spawner, host KVM/reflink diagnostics, and the
 //! air-gapped microVM OCI-to-ext4 unpacker over `vsock.sock_1026`.
 
+mod checkpoint;
 mod config;
 mod firecracker;
 mod unpack;
+
+pub use checkpoint::{
+    overlay_sparse_diff_extents, VmStateManifest, ACTIVE_BASE_MEM_FILE, CHECKPOINTS_DIR,
+    CHECKPOINT_DISK_FILE, CHECKPOINT_MEM_FILE, CHECKPOINT_STATE_FILE, VM_STATE_MANIFEST_FILE,
+    VM_STATE_MANIFEST_VERSION,
+};
 
 pub use config::{
     check_linux_host_readiness, default_base_image_path, default_cache_root_dir,
@@ -174,11 +181,19 @@ impl LinuxProvider {
                 },
                 ..SmoltcpNetworkConfig::default()
             }));
-        let process: Arc<dyn ProcessSpawner> = Arc::new(FirecrackerSpawner::new(
-            config.vmm_binary.clone(),
-            config.kernel_path.clone(),
-            config.initrd_path.clone(),
-        ));
+        let native_arch = config
+            .supported_architectures
+            .first()
+            .copied()
+            .unwrap_or_else(host_native_architecture);
+        let process: Arc<dyn ProcessSpawner> = Arc::new(
+            FirecrackerSpawner::new(
+                config.vmm_binary.clone(),
+                config.kernel_path.clone(),
+                config.initrd_path.clone(),
+            )
+            .with_architecture(native_arch),
+        );
         let mut components = RuntimeComponents::from_config(&runtime_config, network, process);
         components.images = Some(Arc::new(LinuxImageResolver::from_config(&config)));
         let inner = ManagedSandboxProvider::with_components(runtime_config, components);
@@ -424,7 +439,7 @@ mod tests {
     use local_sandbox_core::SandboxFeature;
 
     #[tokio::test]
-    async fn linux_capabilities_advertise_kvm_firecracker_and_phase1_features() {
+    async fn linux_capabilities_advertise_kvm_firecracker_and_process_persistence() {
         let root = tempfile::tempdir().unwrap();
         let provider = LinuxProvider::new(LinuxConfig {
             root_dir: root.path().join("sandboxes"),
@@ -436,8 +451,8 @@ mod tests {
         assert!(caps.features.contains(&SandboxFeature::Snapshots));
         assert!(caps.features.contains(&SandboxFeature::ServiceRegistration));
         assert!(
-            !caps.features.contains(&SandboxFeature::ProcessPersistence),
-            "Phase 1 must exclude ProcessPersistence until Phase 2"
+            caps.features.contains(&SandboxFeature::ProcessPersistence),
+            "LinuxProvider must advertise ProcessPersistence (RFC 0013 Phase 2)"
         );
     }
 

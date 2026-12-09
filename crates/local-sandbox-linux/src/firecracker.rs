@@ -1,7 +1,17 @@
 //! Firecracker microVM HTTP-over-UDS client, dedicated `PR_SET_PDEATHSIG`
 //! spawner thread, and [`ProcessSpawner`] implementation (RFC 0013).
 
-use crate::config::validate_ext4_disk_image;
+use crate::{
+    checkpoint::{
+        create_unique_checkpoint_dir, file_sha256_hex, load_and_validate_manifest,
+        overlay_sparse_diff_extents, prepare_active_base_mem, prepare_restore_disk,
+        prune_stale_checkpoints, remove_regular_file_if_exists, resolve_egress_ca_metadata,
+        write_manifest_atomic, VmStateManifest, ACTIVE_BASE_MEM_FILE, CHECKPOINTS_DIR,
+        CHECKPOINT_DIFF_MEM_FILE, CHECKPOINT_DISK_FILE, CHECKPOINT_MEM_FILE, CHECKPOINT_STATE_FILE,
+        VM_STATE_MANIFEST_FILE, VM_STATE_MANIFEST_VERSION,
+    },
+    config::{host_native_architecture, validate_ext4_disk_image},
+};
 use local_sandbox_core::{
     runtime::{
         clone_image, prepare_unix_socket_path, AgentSocketProtocol, DiskBootMode,
@@ -39,6 +49,7 @@ pub const MAX_CONSOLE_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 const API_SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const API_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const SNAPSHOT_API_TIMEOUT: Duration = Duration::from_mins(1);
 const VM_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CTRL_ALT_DEL_GRACE: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -748,6 +759,20 @@ pub(crate) fn prepare_boot_disk(
     }
 }
 
+/// Per-VM boot metadata captured at start/restore time so
+/// `pause_and_save_and_stop` records exact boot-time digests and parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FirecrackerLaunchMetadata {
+    pub(crate) persist_processes: bool,
+    pub(crate) kernel_sha256: Option<String>,
+    pub(crate) initrd_sha256: Option<String>,
+    pub(crate) firecracker_version: Option<String>,
+    pub(crate) cmdline: String,
+    pub(crate) vcpus: u16,
+    pub(crate) memory_mib: u64,
+    pub(crate) architecture: SandboxArchitecture,
+}
+
 /// Live Firecracker microVM process implementing [`RunningProcess`].
 #[derive(Debug)]
 pub struct FirecrackerProcess {
@@ -757,6 +782,11 @@ pub struct FirecrackerProcess {
     architecture: SandboxArchitecture,
     sandbox_dir: PathBuf,
     console_log_path: PathBuf,
+    metadata: FirecrackerLaunchMetadata,
+    /// Sparse base memory file (`<sandbox_dir>/active-base.mem`) mapped by a
+    /// restored Firecracker VM and retained until the VM stops so subsequent
+    /// `Diff` pauses can overlay newly dirtied extents onto it.
+    active_base_mem: Option<PathBuf>,
     /// Holds the `<= 96`-byte host-connectable path (including any temporary `0700`
     /// short symlink directory) alive for the lifetime of this process.
     agent_socket_guard: UnixSocketPathGuard,
@@ -770,7 +800,7 @@ impl FirecrackerProcess {
             .lock()
             .map_err(|_| SandboxError::provider("firecracker process lock poisoned"))?;
         let Some(mut child) = guard.take() else {
-            self.cleanup_runtime_sockets();
+            self.cleanup_runtime_artifacts();
             return Ok(());
         };
         drop(guard);
@@ -781,13 +811,36 @@ impl FirecrackerProcess {
             self.architecture,
             VM_STOP_TIMEOUT,
         );
-        self.cleanup_runtime_sockets();
+        self.cleanup_runtime_artifacts();
         result
     }
 
-    fn cleanup_runtime_sockets(&self) {
+    /// Terminate an already-paused Firecracker child without sending
+    /// `SendCtrlAltDel` (which could disturb or delay shutdown after a snapshot
+    /// has already been committed), then remove runtime sockets and any
+    /// `active-base.mem`.
+    fn stop_paused_child(&self) -> SandboxResult<()> {
+        let mut guard = self
+            .child
+            .lock()
+            .map_err(|_| SandboxError::provider("firecracker process lock poisoned"))?;
+        let Some(mut child) = guard.take() else {
+            self.cleanup_runtime_artifacts();
+            return Ok(());
+        };
+        drop(guard);
+
+        let result = terminate_paused_firecracker_child(&mut child, VM_STOP_TIMEOUT);
+        self.cleanup_runtime_artifacts();
+        result
+    }
+
+    fn cleanup_runtime_artifacts(&self) {
         let _ = unlink_stale_socket(&self.sandbox_dir.join(FIRECRACKER_API_SOCKET_NAME));
         let _ = unlink_stale_socket(&self.sandbox_dir.join(FIRECRACKER_VSOCK_SOCKET_NAME));
+        if let Some(ref base_mem) = self.active_base_mem {
+            let _ = remove_regular_file_if_exists(base_mem);
+        }
     }
 }
 
@@ -801,7 +854,7 @@ impl Drop for FirecrackerProcess {
                 }
             }
         }
-        self.cleanup_runtime_sockets();
+        self.cleanup_runtime_artifacts();
     }
 }
 
@@ -869,6 +922,13 @@ pub(crate) fn terminate_firecracker_child(
         }
     }
 
+    terminate_paused_firecracker_child(child, timeout)
+}
+
+fn terminate_paused_firecracker_child(child: &mut Child, timeout: Duration) -> SandboxResult<()> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
     send_sigterm(child.id());
     if wait_for_exit(child, timeout)?.is_some() {
         return Ok(());
@@ -917,6 +977,7 @@ pub struct FirecrackerSpawner {
     vmm_binary: PathBuf,
     kernel_path: PathBuf,
     initrd_path: PathBuf,
+    architecture: SandboxArchitecture,
     spawner_thread: Arc<Mutex<Option<SpawnerThread>>>,
 }
 
@@ -928,8 +989,16 @@ impl FirecrackerSpawner {
             vmm_binary,
             kernel_path,
             initrd_path,
+            architecture: host_native_architecture(),
             spawner_thread: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Override the expected guest architecture (defaults to the native host architecture).
+    #[must_use]
+    pub const fn with_architecture(mut self, architecture: SandboxArchitecture) -> Self {
+        self.architecture = architecture;
+        self
     }
 
     fn spawn_child(
@@ -971,13 +1040,164 @@ impl FirecrackerSpawner {
     pub fn initrd_path(&self) -> &Path {
         &self.initrd_path
     }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_from_saved_state(&self, spec: &ProcessSpec) -> SandboxResult<ProcessHandle> {
+        match &spec.network_attachment {
+            NetworkAttachment::VsockFrames { .. } => {}
+            other => {
+                return Err(SandboxError::unsupported(format!(
+                    "firecracker requires VsockFrames networking, got {other:?}"
+                )));
+            }
+        }
+
+        let sandbox_dir = spec.disk_path.clone();
+        enforce_private_dir(&sandbox_dir)?;
+
+        let validated = load_and_validate_manifest(
+            &sandbox_dir,
+            &self.vmm_binary,
+            &self.kernel_path,
+            &self.initrd_path,
+            self.architecture,
+        )?;
+        let manifest = validated.manifest;
+
+        if spec.architecture != manifest.architecture {
+            return Err(SandboxError::provider(format!(
+                "cannot restore saved VM state: requested architecture {:?} does not match saved {:?}",
+                spec.architecture, manifest.architecture
+            )));
+        }
+        if let Some(resources) = spec.resources {
+            if resources.vcpus.is_some_and(|vcpus| vcpus != manifest.vcpus) {
+                return Err(SandboxError::provider(format!(
+                    "cannot restore saved VM state: requested vcpus {:?} does not match saved {}",
+                    resources.vcpus, manifest.vcpus
+                )));
+            }
+            if resources
+                .memory_mib
+                .is_some_and(|mem| mem != manifest.memory_mib)
+            {
+                return Err(SandboxError::provider(format!(
+                    "cannot restore saved VM state: requested memory_mib {:?} does not match saved {}",
+                    resources.memory_mib, manifest.memory_mib
+                )));
+            }
+        }
+
+        // Clone immutable checkpoint disk into live disk.img so a failed restore
+        // never mutates the saved checkpoint.
+        let disk_img = sandbox_dir.join(DISK_IMAGE_FILE);
+        prepare_restore_disk(&validated.disk_path, &disk_img)?;
+
+        // Clone sparse checkpoint vm.mem into `<sandbox_dir>/active-base.mem` (0600)
+        // so `discard_saved_state` (invoked once the restored VM enters Running) can
+        // safely remove `checkpoints/` without destroying the base memory required
+        // for future multi-pause `Diff` overlays.
+        let active_base_mem = sandbox_dir.join(ACTIVE_BASE_MEM_FILE);
+        prepare_active_base_mem(&validated.mem_path, &active_base_mem)?;
+
+        // Unlink only stale Firecracker-owned sockets; leave `./vsock.sock_<net_port>`
+        // untouched because `SmoltcpNetworkManager` has already bound it.
+        if let Err(error) = unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_API_SOCKET_NAME))
+            .and_then(|()| unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_VSOCK_SOCKET_NAME)))
+        {
+            let _ = remove_regular_file_if_exists(&active_base_mem);
+            return Err(error);
+        }
+
+        let console_log_path = sandbox_dir.join(CONSOLE_LOG_FILENAME);
+        let mut child = match self.spawn_child(
+            sandbox_dir.clone(),
+            format!("./{FIRECRACKER_API_SOCKET_NAME}"),
+            console_log_path.clone(),
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = remove_regular_file_if_exists(&active_base_mem);
+                return Err(error);
+            }
+        };
+
+        let api = FirecrackerApiClient::new(sandbox_dir.clone()).with_timeout(SNAPSHOT_API_TIMEOUT);
+        let restore_result = (|| -> SandboxResult<()> {
+            api.wait_until_ready(&mut child, &console_log_path, API_SOCKET_READY_TIMEOUT)?;
+            api.put_json(
+                "/snapshot/load",
+                &json!({
+                    "snapshot_path": validated.state_path.to_string_lossy(),
+                    "mem_backend": {
+                        "backend_type": "File",
+                        "backend_path": active_base_mem.to_string_lossy(),
+                    },
+                    "track_dirty_pages": true,
+                    "resume_vm": true,
+                }),
+            )?;
+            Ok(())
+        })();
+
+        if let Err(error) = restore_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_API_SOCKET_NAME));
+            let _ = unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_VSOCK_SOCKET_NAME));
+            let _ = remove_regular_file_if_exists(&active_base_mem);
+            let console = read_bounded_console_log(&console_log_path, 64 * 1024);
+            return Err(SandboxError::provider(format!(
+                "{error}\n{}",
+                format_console_tail(&console)
+            )));
+        }
+
+        let agent_socket_guard =
+            match prepare_unix_socket_path(&sandbox_dir, FIRECRACKER_VSOCK_SOCKET_NAME) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_API_SOCKET_NAME));
+                    let _ = unlink_stale_socket(&sandbox_dir.join(FIRECRACKER_VSOCK_SOCKET_NAME));
+                    let _ = remove_regular_file_if_exists(&active_base_mem);
+                    return Err(error);
+                }
+            };
+
+        let metadata = FirecrackerLaunchMetadata {
+            persist_processes: true,
+            kernel_sha256: Some(manifest.kernel_sha256),
+            initrd_sha256: Some(manifest.initrd_sha256),
+            firecracker_version: Some(manifest.firecracker_version),
+            cmdline: manifest.cmdline,
+            vcpus: manifest.vcpus,
+            memory_mib: manifest.memory_mib,
+            architecture: manifest.architecture,
+        };
+
+        let pid = child.id();
+        Ok(ProcessHandle::new(Arc::new(FirecrackerProcess {
+            sandbox_id: spec.sandbox_id,
+            token: format!("firecracker:{pid}"),
+            pid,
+            architecture: manifest.architecture,
+            sandbox_dir,
+            console_log_path,
+            metadata,
+            active_base_mem: Some(active_base_mem),
+            agent_socket_guard,
+            child: Mutex::new(Some(child)),
+        })))
+    }
 }
 
 impl ProcessSpawner for FirecrackerSpawner {
     #[allow(clippy::too_many_lines)]
     fn start(&self, spec: &ProcessSpec) -> SandboxResult<ProcessHandle> {
         if spec.disk_boot_mode == DiskBootMode::RestoreFromState {
-            return Err(SandboxError::unsupported("persistent_processes"));
+            return self.start_from_saved_state(spec);
         }
 
         let resources = VmResources::from_request(spec.resources)?;
@@ -1009,8 +1229,24 @@ impl ProcessSpawner for FirecrackerSpawner {
             )));
         }
 
+        // Capture boot-time kernel, initrd, and Firecracker version metadata
+        // before spawning so on-disk updates while the guest runs cannot poison
+        // future vm-state.json manifests.
+        let (boot_kernel_sha256, boot_initrd_sha256, boot_fc_version) = if spec.persist_processes {
+            (
+                Some(file_sha256_hex(&self.kernel_path)?),
+                Some(file_sha256_hex(&self.initrd_path)?),
+                Some(probe_firecracker_version(&self.vmm_binary)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
         let sandbox_dir = spec.disk_path.clone();
         enforce_private_dir(&sandbox_dir)?;
+
+        // Clean up any orphaned active-base.mem left by an abrupt prior crash.
+        remove_regular_file_if_exists(&sandbox_dir.join(ACTIVE_BASE_MEM_FILE))?;
 
         let disk_img = sandbox_dir.join(DISK_IMAGE_FILE);
         prepare_boot_disk(spec.disk_boot_mode, &spec.source_image_path, &disk_img)?;
@@ -1096,6 +1332,17 @@ impl ProcessSpawner for FirecrackerSpawner {
                 }
             };
 
+        let metadata = FirecrackerLaunchMetadata {
+            persist_processes: spec.persist_processes,
+            kernel_sha256: boot_kernel_sha256,
+            initrd_sha256: boot_initrd_sha256,
+            firecracker_version: boot_fc_version,
+            cmdline,
+            vcpus: resources.vcpus,
+            memory_mib: resources.memory_mib,
+            architecture: spec.architecture,
+        };
+
         let pid = child.id();
         Ok(ProcessHandle::new(Arc::new(FirecrackerProcess {
             sandbox_id: spec.sandbox_id,
@@ -1104,6 +1351,8 @@ impl ProcessSpawner for FirecrackerSpawner {
             architecture: spec.architecture,
             sandbox_dir,
             console_log_path,
+            metadata,
+            active_base_mem: None,
             agent_socket_guard,
             child: Mutex::new(Some(child)),
         })))
@@ -1116,23 +1365,206 @@ impl ProcessSpawner for FirecrackerSpawner {
         process.stop_child()
     }
 
-    fn has_saved_state(&self, _sandbox_dir: &Path) -> bool {
-        false
+    fn has_saved_state(&self, sandbox_dir: &Path) -> bool {
+        sandbox_dir.join(VM_STATE_MANIFEST_FILE).is_file()
     }
 
-    fn validate_restore(&self, _sandbox_dir: &Path) -> SandboxResult<()> {
-        Err(SandboxError::unsupported("persistent_processes"))
+    fn validate_restore(&self, sandbox_dir: &Path) -> SandboxResult<()> {
+        load_and_validate_manifest(
+            sandbox_dir,
+            &self.vmm_binary,
+            &self.kernel_path,
+            &self.initrd_path,
+            self.architecture,
+        )
+        .map(|_| ())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn pause_and_save_and_stop(
         &self,
-        _handle: &ProcessHandle,
-        _sandbox_dir: &Path,
+        handle: &ProcessHandle,
+        sandbox_dir: &Path,
     ) -> SandboxResult<PathBuf> {
-        Err(SandboxError::unsupported("persistent_processes"))
+        let process = handle.downcast_ref::<FirecrackerProcess>().ok_or_else(|| {
+            SandboxError::provider("unexpected process handle for FirecrackerSpawner")
+        })?;
+        if !process.metadata.persist_processes {
+            return Err(SandboxError::unsupported("persistent_processes"));
+        }
+
+        let kernel_sha256 =
+            process.metadata.kernel_sha256.clone().ok_or_else(|| {
+                SandboxError::provider("missing boot-time kernel SHA-256 metadata")
+            })?;
+        let initrd_sha256 =
+            process.metadata.initrd_sha256.clone().ok_or_else(|| {
+                SandboxError::provider("missing boot-time initrd SHA-256 metadata")
+            })?;
+        let firecracker_version =
+            process
+                .metadata
+                .firecracker_version
+                .clone()
+                .ok_or_else(|| {
+                    SandboxError::provider("missing boot-time Firecracker version metadata")
+                })?;
+        let egress_ca = resolve_egress_ca_metadata(process.sandbox_id, sandbox_dir)?;
+
+        let checkpoints_root = sandbox_dir.join(CHECKPOINTS_DIR);
+        let (checkpoint_id, checkpoint_dir) = create_unique_checkpoint_dir(&checkpoints_root)?;
+        let state_path = checkpoint_dir.join(CHECKPOINT_STATE_FILE);
+        let diff_mem_path = checkpoint_dir.join(CHECKPOINT_DIFF_MEM_FILE);
+        let final_mem_path = checkpoint_dir.join(CHECKPOINT_MEM_FILE);
+        let snapshot_disk_path = checkpoint_dir.join(CHECKPOINT_DISK_FILE);
+        let live_disk_path = sandbox_dir.join(DISK_IMAGE_FILE);
+
+        let api =
+            FirecrackerApiClient::new(sandbox_dir.to_path_buf()).with_timeout(SNAPSHOT_API_TIMEOUT);
+
+        // 1. Pause the running microVM before writing memory and disk clones.
+        if let Err(error) = api.patch_json("/vm", &json!({ "state": "Paused" })) {
+            let _ = fs::remove_dir_all(&checkpoint_dir);
+            return Err(error);
+        }
+
+        // 2. Capture sparse Diff snapshot, merge onto active-base.mem if this VM
+        //    was restored, clone live disk.img as immutable 0400, and atomically
+        //    commit vm-state.json. Any failure before manifest commit removes the
+        //    staging directory, resumes the VM, and leaves active-base.mem intact.
+        let save_result = (|| -> SandboxResult<PathBuf> {
+            api.put_json(
+                "/snapshot/create",
+                &json!({
+                    "snapshot_type": "Diff",
+                    "snapshot_path": state_path.to_string_lossy(),
+                    "mem_file_path": diff_mem_path.to_string_lossy(),
+                }),
+            )?;
+
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).map_err(
+                |error| {
+                    SandboxError::provider(format!(
+                        "failed setting 0600 permissions on {}: {error}",
+                        state_path.display()
+                    ))
+                },
+            )?;
+
+            if let Some(base_mem_path) = process.active_base_mem.as_deref() {
+                clone_image(base_mem_path, &final_mem_path)?;
+                fs::set_permissions(&final_mem_path, fs::Permissions::from_mode(0o600)).map_err(
+                    |error| {
+                        SandboxError::provider(format!(
+                            "failed setting 0600 permissions on {}: {error}",
+                            final_mem_path.display()
+                        ))
+                    },
+                )?;
+                overlay_sparse_diff_extents(&diff_mem_path, &final_mem_path)?;
+                fs::remove_file(&diff_mem_path).map_err(|error| {
+                    SandboxError::provider(format!(
+                        "failed removing staging diff memory {}: {error}",
+                        diff_mem_path.display()
+                    ))
+                })?;
+            } else {
+                fs::rename(&diff_mem_path, &final_mem_path).map_err(|error| {
+                    SandboxError::provider(format!(
+                        "failed committing sparse diff memory {} -> {}: {error}",
+                        diff_mem_path.display(),
+                        final_mem_path.display()
+                    ))
+                })?;
+                fs::set_permissions(&final_mem_path, fs::Permissions::from_mode(0o600)).map_err(
+                    |error| {
+                        SandboxError::provider(format!(
+                            "failed setting 0600 permissions on {}: {error}",
+                            final_mem_path.display()
+                        ))
+                    },
+                )?;
+            }
+
+            clone_image(&live_disk_path, &snapshot_disk_path)?;
+            validate_ext4_disk_image(&snapshot_disk_path)?;
+            fs::set_permissions(&snapshot_disk_path, fs::Permissions::from_mode(0o400)).map_err(
+                |error| {
+                    SandboxError::provider(format!(
+                        "failed setting 0400 permissions on checkpoint disk {}: {error}",
+                        snapshot_disk_path.display()
+                    ))
+                },
+            )?;
+
+            let (egress_ca_path, egress_ca_sha256) = match egress_ca {
+                Some((path, sha256)) => (Some(path), Some(sha256)),
+                None => (None, None),
+            };
+            let manifest = VmStateManifest {
+                version: VM_STATE_MANIFEST_VERSION,
+                state_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_STATE_FILE}"),
+                mem_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_MEM_FILE}"),
+                disk_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_DISK_FILE}"),
+                egress_ca_path,
+                egress_ca_sha256,
+                kernel_sha256,
+                initrd_sha256,
+                cmdline: process.metadata.cmdline.clone(),
+                vcpus: process.metadata.vcpus,
+                memory_mib: process.metadata.memory_mib,
+                firecracker_version,
+                architecture: process.metadata.architecture,
+            };
+            write_manifest_atomic(sandbox_dir, &manifest)
+        })();
+
+        let manifest_path = match save_result {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&checkpoint_dir);
+                let _ = api.patch_json("/vm", &json!({ "state": "Resumed" }));
+                return Err(error);
+            }
+        };
+
+        // 3. Manifest is durably committed; terminate the paused Firecracker
+        //    process cleanly (also removing any old active-base.mem) and prune
+        //    stale checkpoint directories.
+        let stop_result = process.stop_paused_child();
+        prune_stale_checkpoints(&checkpoints_root, &checkpoint_id);
+        stop_result?;
+
+        Ok(manifest_path)
     }
 
-    fn discard_saved_state(&self, _sandbox_dir: &Path) -> SandboxResult<()> {
+    fn discard_saved_state(&self, sandbox_dir: &Path) -> SandboxResult<()> {
+        let manifest_path = sandbox_dir.join(VM_STATE_MANIFEST_FILE);
+        match fs::remove_file(&manifest_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SandboxError::provider(format!(
+                    "failed to remove saved VM state manifest {}: {error}",
+                    manifest_path.display()
+                )));
+            }
+        }
+        let checkpoints_root = sandbox_dir.join(CHECKPOINTS_DIR);
+        match fs::remove_dir_all(&checkpoints_root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SandboxError::provider(format!(
+                    "failed to remove saved VM checkpoints {}: {error}",
+                    checkpoints_root.display()
+                )));
+            }
+        }
+        // Intentionally leave `<sandbox_dir>/active-base.mem` untouched:
+        // `ManagedSandboxProvider` calls `discard_saved_state` immediately after
+        // a restored VM enters `Running`, while the live Firecracker process
+        // still relies on `active-base.mem` for any future `Diff` pause.
         Ok(())
     }
 }
@@ -1379,12 +1811,10 @@ while running:
         // Network listener socket must NOT have been unlinked.
         assert!(sandbox_dir.join("vsock.sock_1025").exists());
 
-        // Phase 1 stubs behave as specified.
+        // No saved state exists for this non-persistent sandbox; pause_and_save_and_stop
+        // must fail closed with Unsupported because `persist_processes` was false.
         assert!(!spawner.has_saved_state(&sandbox_dir));
-        assert!(matches!(
-            spawner.validate_restore(&sandbox_dir),
-            Err(SandboxError::Unsupported { .. })
-        ));
+        assert!(spawner.validate_restore(&sandbox_dir).is_err());
         assert!(matches!(
             spawner.pause_and_save_and_stop(&handle, &sandbox_dir),
             Err(SandboxError::Unsupported { .. })
@@ -1428,5 +1858,431 @@ while running:
         let vsock = recorded.iter().find(|v| v["path"] == "/vsock").unwrap();
         assert_eq!(vsock["body"]["guest_cid"], 3);
         assert_eq!(vsock["body"]["uds_path"], "./vsock.sock");
+    }
+
+    fn write_mock_snapshot_firecracker(
+        script_path: &Path,
+        record_path: &Path,
+        fail_snapshot: bool,
+    ) {
+        let fail_flag = if fail_snapshot { "True" } else { "False" };
+        fs::write(
+            script_path,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys
+
+if "--version" in sys.argv:
+    print("Firecracker v1.18.0")
+    sys.exit(0)
+
+sock_path = sys.argv[sys.argv.index("--api-sock") + 1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+
+running = True
+def on_term(_sig, _frame):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, on_term)
+
+log_path = {record_path:?}
+fail_snapshot = {fail_flag}
+restored = False
+mib = 1024 * 1024
+logical_len = 128 * mib
+
+srv.settimeout(0.05)
+while running:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    with conn:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if b"\r\n\r\n" not in data:
+            continue
+        header_part, rest = data.split(b"\r\n\r\n", 1)
+        lines = header_part.decode().split("\r\n")
+        method, path, _ = lines[0].split(" ", 2)
+        cl = 0
+        for h in lines[1:]:
+            if h.lower().startswith("content-length:"):
+                cl = int(h.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            rest += conn.recv(cl - len(rest))
+        body = json.loads(rest[:cl].decode()) if cl > 0 else None
+        with open(log_path, "a") as f:
+            f.write(json.dumps({{"method": method, "path": path, "body": body}}) + "\n")
+
+        if path == "/vsock":
+            open(body["uds_path"], "w").close()
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+        elif path == "/snapshot/load":
+            restored = True
+            open("./vsock.sock", "w").close()
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+        elif path == "/snapshot/create":
+            if fail_snapshot:
+                err = json.dumps({{"fault_message": "simulated diff snapshot failure"}}).encode()
+                conn.sendall(
+                    f"HTTP/1.1 500 Internal Server Error\r\nContent-Length: {{len(err)}}\r\n\r\n".encode()
+                    + err
+                )
+            else:
+                with open(body["snapshot_path"], "wb") as sf:
+                    sf.write(b"fc-vmstate-v2" if restored else b"fc-vmstate-v1")
+                with open(body["mem_file_path"], "wb") as mf:
+                    mf.truncate(logical_len)
+                    if not restored:
+                        # 1st pause (cold boot): dirty extents at 0 MiB and 32 MiB.
+                        mf.seek(0)
+                        mf.write(b"\x11" * 4096)
+                        mf.seek(32 * mib)
+                        mf.write(b"\x22" * 4096)
+                    else:
+                        # 2nd pause (post-restore Diff): overwrite 32 MiB and dirty 64 MiB;
+                        # leave 0 MiB as a hole so overlay preserves 0x11 from active-base.mem!
+                        mf.seek(32 * mib)
+                        mf.write(b"\x44" * 4096)
+                        mf.seek(64 * mib)
+                        mf.write(b"\x88" * 4096)
+                conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+        elif path == "/actions" and body and body.get("action_type") == "SendCtrlAltDel":
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            running = False
+            break
+        else:
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+"#,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_pause_diff_snapshot_overlay_restore_and_cleanup_roundtrip() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("sandboxes");
+        let sandbox_id = SandboxId::new();
+        let sandbox_dir = root_dir.join(sandbox_id.to_string());
+        fs::create_dir_all(&sandbox_dir).unwrap();
+
+        let kernel = dir.path().join("vmlinux-x86_64");
+        let initrd = dir.path().join("initrd-x86_64.cpio.gz");
+        let base_image = dir.path().join("base.ext4");
+        fs::write(&kernel, b"kernel-v1").unwrap();
+        fs::write(&initrd, b"initrd-v1").unwrap();
+        let expected_kernel_sha = file_sha256_hex(&kernel).unwrap();
+        let mut ext4 = vec![0_u8; 4096];
+        ext4[0x438] = 0x53;
+        ext4[0x439] = 0xEF;
+        fs::write(&base_image, &ext4).unwrap();
+
+        let fake_fc = dir.path().join("fake-fc-snapshot");
+        let record_path = dir.path().join("api-calls.jsonl");
+        write_mock_snapshot_firecracker(&fake_fc, &record_path, false);
+
+        let spawner = FirecrackerSpawner::new(fake_fc, kernel.clone(), initrd)
+            .with_architecture(SandboxArchitecture::X86_64);
+
+        // 1. Cold boot with persist_processes = true.
+        let cold_spec = ProcessSpec {
+            sandbox_id,
+            architecture: SandboxArchitecture::X86_64,
+            runtime: "default".to_string(),
+            disk_path: sandbox_dir.clone(),
+            source_image_path: base_image.clone(),
+            disk_boot_mode: DiskBootMode::CloneFromBase,
+            persist_processes: true,
+            resources: None,
+            network_attachment: NetworkAttachment::VsockFrames {
+                listener_path: sandbox_dir.join("vsock.sock_1025"),
+                port: 1025,
+            },
+            vm_net_fd: None,
+        };
+        let handle1 = spawner.start(&cold_spec).expect("cold start");
+        assert!(!spawner.has_saved_state(&sandbox_dir));
+        assert!(!sandbox_dir.join(ACTIVE_BASE_MEM_FILE).exists());
+
+        // Mutate kernel while VM runs -> manifest must still record boot-time digest.
+        fs::write(&kernel, b"kernel-v2").unwrap();
+
+        // 2. First pause (cold boot): Diff snapshot renamed directly to vm.mem.
+        let manifest_path = spawner
+            .pause_and_save_and_stop(&handle1, &sandbox_dir)
+            .expect("first pause");
+        assert!(spawner.has_saved_state(&sandbox_dir));
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let manifest1: VmStateManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest1.version, 1);
+        assert_eq!(manifest1.kernel_sha256, expected_kernel_sha);
+        assert_eq!(manifest1.firecracker_version, "Firecracker v1.18.0");
+        assert_eq!(manifest1.architecture, SandboxArchitecture::X86_64);
+        assert_eq!(
+            fs::metadata(sandbox_dir.join(&manifest1.disk_path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+
+        // Kernel mismatch rejects validate_restore without discarding state.
+        assert!(spawner.validate_restore(&sandbox_dir).is_err());
+        assert!(spawner.has_saved_state(&sandbox_dir));
+        fs::write(&kernel, b"kernel-v1").unwrap();
+        spawner
+            .validate_restore(&sandbox_dir)
+            .expect("manifest validates once kernel matches");
+
+        // 3. First restore: clones vm.mem -> active-base.mem and calls PUT /snapshot/load.
+        let restore_spec = ProcessSpec {
+            sandbox_id,
+            architecture: SandboxArchitecture::X86_64,
+            runtime: "default".to_string(),
+            disk_path: sandbox_dir.clone(),
+            source_image_path: base_image,
+            disk_boot_mode: DiskBootMode::RestoreFromState,
+            persist_processes: true,
+            resources: None,
+            network_attachment: NetworkAttachment::VsockFrames {
+                listener_path: sandbox_dir.join("vsock.sock_1025"),
+                port: 1025,
+            },
+            vm_net_fd: None,
+        };
+        let handle2 = spawner.start(&restore_spec).expect("first restore");
+        let active_base_path = sandbox_dir.join(ACTIVE_BASE_MEM_FILE);
+        assert!(active_base_path.is_file());
+        assert_eq!(
+            fs::metadata(&active_base_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Engine calls discard_saved_state right after Running: must delete manifest
+        // and checkpoints/ while leaving active-base.mem intact!
+        spawner.discard_saved_state(&sandbox_dir).unwrap();
+        assert!(!spawner.has_saved_state(&sandbox_dir));
+        assert!(!sandbox_dir.join(CHECKPOINTS_DIR).exists());
+        assert!(
+            active_base_path.is_file(),
+            "discard_saved_state must NOT remove active-base.mem while restored VM runs"
+        );
+
+        // 4. Second pause (post-restore): overlays 2nd Diff SEEK_DATA extents onto active-base.mem!
+        let manifest2_path = spawner
+            .pause_and_save_and_stop(&handle2, &sandbox_dir)
+            .expect("second pause");
+        assert!(spawner.has_saved_state(&sandbox_dir));
+        assert!(
+            !active_base_path.exists(),
+            "pause_and_save_and_stop must clean up old active-base.mem after stopping paused VM"
+        );
+        let manifest2: VmStateManifest =
+            serde_json::from_slice(&fs::read(&manifest2_path).unwrap()).unwrap();
+        assert_ne!(manifest1.mem_path, manifest2.mem_path);
+
+        let mem2_path = sandbox_dir.join(&manifest2.mem_path);
+        let ckpt2_dir = mem2_path.parent().unwrap();
+        assert!(
+            !ckpt2_dir.join(CHECKPOINT_DIFF_MEM_FILE).exists(),
+            "staging diff.mem must be removed after overlay"
+        );
+        let mem2_meta = fs::metadata(&mem2_path).unwrap();
+        let mib: u64 = 1024 * 1024;
+        assert_eq!(mem2_meta.len(), 128 * mib);
+        assert!(
+            mem2_meta.blocks() * 512 < 4 * mib,
+            "2nd-pause vm.mem must stay sparse (allocated={}, logical={})",
+            mem2_meta.blocks() * 512,
+            mem2_meta.len()
+        );
+
+        // Verify overlaid memory contains 0x11 @ 0 MiB (from 1st pause), 0x44 @ 32 MiB
+        // (overwritten in 2nd pause), 0x88 @ 64 MiB (new in 2nd pause), and 0x00 in holes!
+        let mem2_file = File::open(&mem2_path).unwrap();
+        let mut page = vec![0_u8; 4096];
+        mem2_file.read_exact_at(&mut page, 0).unwrap();
+        assert_eq!(page, vec![0x11_u8; 4096]);
+        mem2_file.read_exact_at(&mut page, 16 * mib).unwrap();
+        assert!(page.iter().all(|&b| b == 0));
+        mem2_file.read_exact_at(&mut page, 32 * mib).unwrap();
+        assert_eq!(page, vec![0x44_u8; 4096]);
+        mem2_file.read_exact_at(&mut page, 64 * mib).unwrap();
+        assert_eq!(page, vec![0x88_u8; 4096]);
+        mem2_file.read_exact_at(&mut page, 96 * mib).unwrap();
+        assert!(page.iter().all(|&b| b == 0));
+
+        // 5. Second restore + normal stop cleans up active-base.mem.
+        let handle3 = spawner.start(&restore_spec).expect("second restore");
+        assert!(active_base_path.is_file());
+        spawner.stop(&handle3).expect("stop after second restore");
+        assert!(
+            !active_base_path.exists(),
+            "stop() must clean up active-base.mem"
+        );
+
+        // Inspect recorded API calls for exact Firecracker protocol conformance.
+        let recorded: Vec<Value> = fs::read_to_string(&record_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let machine_cfg = recorded
+            .iter()
+            .find(|v| v["path"] == "/machine-config")
+            .unwrap();
+        assert_eq!(machine_cfg["body"]["track_dirty_pages"], true);
+
+        let snap_creates: Vec<&Value> = recorded
+            .iter()
+            .filter(|v| v["path"] == "/snapshot/create")
+            .collect();
+        assert_eq!(snap_creates.len(), 2);
+        for sc in snap_creates {
+            assert_eq!(sc["body"]["snapshot_type"], "Diff");
+        }
+
+        let snap_loads: Vec<&Value> = recorded
+            .iter()
+            .filter(|v| v["path"] == "/snapshot/load")
+            .collect();
+        assert_eq!(snap_loads.len(), 2);
+        for sl in snap_loads {
+            assert_eq!(sl["body"]["mem_backend"]["backend_type"], "File");
+            assert!(sl["body"]["mem_backend"]["backend_path"]
+                .as_str()
+                .unwrap()
+                .ends_with(ACTIVE_BASE_MEM_FILE));
+            assert_eq!(sl["body"]["track_dirty_pages"], true);
+            assert_eq!(sl["body"]["resume_vm"], true);
+        }
+    }
+
+    #[test]
+    fn failed_pause_and_save_cleans_staging_resumes_vm_and_preserves_active_base_mem() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("sandboxes");
+        let sandbox_id = SandboxId::new();
+        let sandbox_dir = root_dir.join(sandbox_id.to_string());
+        fs::create_dir_all(&sandbox_dir).unwrap();
+
+        let kernel = dir.path().join("vmlinux-x86_64");
+        let initrd = dir.path().join("initrd-x86_64.cpio.gz");
+        let base_image = dir.path().join("base.ext4");
+        fs::write(&kernel, b"kernel-v1").unwrap();
+        fs::write(&initrd, b"initrd-v1").unwrap();
+        let mut ext4 = vec![0_u8; 4096];
+        ext4[0x438] = 0x53;
+        ext4[0x439] = 0xEF;
+        fs::write(&base_image, &ext4).unwrap();
+
+        let fake_fc = dir.path().join("fake-fc-fail-snap");
+        let record_path = dir.path().join("api-calls.jsonl");
+        write_mock_snapshot_firecracker(&fake_fc, &record_path, true);
+
+        // Seed a valid initial checkpoint so we can restore into a VM with active-base.mem.
+        let checkpoints_root = sandbox_dir.join(CHECKPOINTS_DIR);
+        let (ckpt_id, ckpt_dir) = create_unique_checkpoint_dir(&checkpoints_root).unwrap();
+        fs::write(ckpt_dir.join(CHECKPOINT_STATE_FILE), b"state").unwrap();
+        fs::write(ckpt_dir.join(CHECKPOINT_MEM_FILE), vec![0_u8; 4096]).unwrap();
+        fs::write(ckpt_dir.join(CHECKPOINT_DISK_FILE), &ext4).unwrap();
+        fs::set_permissions(
+            ckpt_dir.join(CHECKPOINT_DISK_FILE),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let manifest = VmStateManifest {
+            version: VM_STATE_MANIFEST_VERSION,
+            state_path: format!("{CHECKPOINTS_DIR}/{ckpt_id}/{CHECKPOINT_STATE_FILE}"),
+            mem_path: format!("{CHECKPOINTS_DIR}/{ckpt_id}/{CHECKPOINT_MEM_FILE}"),
+            disk_path: format!("{CHECKPOINTS_DIR}/{ckpt_id}/{CHECKPOINT_DISK_FILE}"),
+            egress_ca_path: None,
+            egress_ca_sha256: None,
+            kernel_sha256: file_sha256_hex(&kernel).unwrap(),
+            initrd_sha256: file_sha256_hex(&initrd).unwrap(),
+            cmdline: "console=ttyS0".to_string(),
+            vcpus: 2,
+            memory_mib: 2048,
+            firecracker_version: "Firecracker v1.18.0".to_string(),
+            architecture: SandboxArchitecture::X86_64,
+        };
+        write_manifest_atomic(&sandbox_dir, &manifest).unwrap();
+
+        let spawner = FirecrackerSpawner::new(fake_fc, kernel, initrd)
+            .with_architecture(SandboxArchitecture::X86_64);
+        let restore_spec = ProcessSpec {
+            sandbox_id,
+            architecture: SandboxArchitecture::X86_64,
+            runtime: "default".to_string(),
+            disk_path: sandbox_dir.clone(),
+            source_image_path: base_image,
+            disk_boot_mode: DiskBootMode::RestoreFromState,
+            persist_processes: true,
+            resources: None,
+            network_attachment: NetworkAttachment::VsockFrames {
+                listener_path: sandbox_dir.join("vsock.sock_1025"),
+                port: 1025,
+            },
+            vm_net_fd: None,
+        };
+        let handle = spawner.start(&restore_spec).expect("restore");
+        spawner.discard_saved_state(&sandbox_dir).unwrap();
+        assert!(sandbox_dir.join(ACTIVE_BASE_MEM_FILE).is_file());
+
+        let err = spawner
+            .pause_and_save_and_stop(&handle, &sandbox_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("simulated diff snapshot failure"), "{err}");
+        assert!(!spawner.has_saved_state(&sandbox_dir));
+        assert!(
+            fs::read_dir(sandbox_dir.join(CHECKPOINTS_DIR))
+                .unwrap()
+                .next()
+                .is_none(),
+            "failed staging checkpoint dir must be cleaned up"
+        );
+        assert!(
+            sandbox_dir.join(ACTIVE_BASE_MEM_FILE).is_file(),
+            "failed pause must leave active-base.mem intact for the resumed VM"
+        );
+
+        spawner.stop(&handle).unwrap();
+        assert!(!sandbox_dir.join(ACTIVE_BASE_MEM_FILE).exists());
+
+        let recorded: Vec<Value> = fs::read_to_string(&record_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let vm_states: Vec<&str> = recorded
+            .iter()
+            .filter(|v| v["path"] == "/vm")
+            .map(|v| v["body"]["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(vm_states, vec!["Paused", "Resumed"]);
     }
 }

@@ -28,6 +28,7 @@ local-sandbox-oci = { path = "../local-sandbox-oci" }
 local-sandbox-scb = { path = "../local-sandbox-scb" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -36,4 +37,17 @@ uuid.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+base64.workspace = true
+flate2.workspace = true
+hickory-proto.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "time",
+] }
+tokio-rustls.workspace = true
