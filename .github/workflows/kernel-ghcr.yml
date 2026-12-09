@@ -22,9 +22,12 @@ env:
   KATA_SOURCE_COMMIT: "f9cbda4d235b345340bf461e4aaba8c89e841d8d"
   KATA_KERNEL_VERSION: "6.18.62"
   KATA_KERNEL_CONFIG_VERSION: "211"
-  KATA_TARBALL: "kata-static-4.4.0-arm64.tar.zst"
-  KATA_TARBALL_URL: "https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-static-4.4.0-arm64.tar.zst"
-  KATA_TARBALL_SHA256: "9dd4407d4b756858fe9ce33322a605f5a932743839a8ec47108e8513dcc3aaa3"
+  KATA_TARBALL_ARM64: "kata-static-4.4.0-arm64.tar.zst"
+  KATA_TARBALL_ARM64_URL: "https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-static-4.4.0-arm64.tar.zst"
+  KATA_TARBALL_ARM64_SHA256: "9dd4407d4b756858fe9ce33322a605f5a932743839a8ec47108e8513dcc3aaa3"
+  KATA_TARBALL_AMD64: "kata-static-4.4.0-amd64.tar.zst"
+  KATA_TARBALL_AMD64_URL: "https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-static-4.4.0-amd64.tar.zst"
+  KATA_TARBALL_AMD64_SHA256: "ccbc0cbc591089d0c57012b78da64b23ef43e0bac0f869dc7bfebe8588c33986"
   LINUX_TARBALL: "linux-6.18.62.tar.xz"
   LINUX_TARBALL_URL: "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.62.tar.xz"
   LINUX_TARBALL_SHA256: "490a7aedf1b355c565d3a6c05333ccccb5da82064eca46b590448a7099d7d651"
@@ -80,24 +83,46 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   kernel:
-    name: Extract and verify arm64 kernel
+    name: Extract and verify ${{ matrix.arch }} kernel
     needs: plan
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+          - arch: x86_64
     steps:
       - name: Install tools
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zstd file
-      - name: Download and verify Kata Containers arm64 tarball
+      - name: Download and verify Kata Containers ${{ matrix.arch }} tarball
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p work dist
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            tarball="$KATA_TARBALL_ARM64"
+            tarball_url="$KATA_TARBALL_ARM64_URL"
+            tarball_sha="$KATA_TARBALL_ARM64_SHA256"
+          else
+            tarball="$KATA_TARBALL_AMD64"
+            tarball_url="$KATA_TARBALL_AMD64_URL"
+            tarball_sha="$KATA_TARBALL_AMD64_SHA256"
+          fi
           curl -fsSL --retry 3 --retry-delay 5 \
-            "$KATA_TARBALL_URL" \
-            -o "work/$KATA_TARBALL"
-          echo "$KATA_TARBALL_SHA256  work/$KATA_TARBALL" | sha256sum -c -
-      - name: Extract and validate arm64 Linux kernel Image
+            "$tarball_url" \
+            -o "work/$tarball"
+          echo "$tarball_sha  work/$tarball" | sha256sum -c -
+          {
+            echo "KATA_TARBALL=$tarball"
+          } >> "$GITHUB_ENV"
+      - name: Extract and validate ${{ matrix.arch }} Linux kernel image
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           kernel_member="./opt/kata/share/kata-containers/vmlinux-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
@@ -108,7 +133,8 @@ jobs:
           kconfig="work/${config_member#./}"
 
           file "$vmlinux" | tee work/kernel-file.txt
-          python3 - "$vmlinux" <<'PY'
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            python3 - "$vmlinux" <<'PY'
           import sys
           with open(sys.argv[1], "rb") as f:
               header = f.read(64)
@@ -118,33 +144,72 @@ jobs:
                   f"(magic at 0x38: {header[0x38:0x3c]!r})"
               )
           PY
+            required_opts=(
+              CONFIG_PCI_HOST_GENERIC=y
+              CONFIG_VIRTIO_FS=y
+              CONFIG_VIRTIO_MMIO=y
+              CONFIG_VIRTIO_BLK=y
+              CONFIG_TUN=y
+              CONFIG_BINFMT_MISC=y
+              CONFIG_OVERLAY_FS=y
+              CONFIG_VIRTIO_VSOCKETS=y
+              CONFIG_EXT4_FS=y
+              CONFIG_NF_TABLES=y
+              CONFIG_DEVTMPFS=y
+              CONFIG_RD_GZIP=y
+              CONFIG_BLK_DEV_INITRD=y
+            )
+          else
+            python3 - "$vmlinux" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as f:
+              header = f.read(64)
+          if (
+              len(header) < 20
+              or header[0:4] != b"\x7fELF"
+              or header[4] != 2
+              or int.from_bytes(header[18:20], "little") != 62
+          ):
+              raise SystemExit(
+                  f"extracted kernel is not an uncompressed ELF 64-bit x86-64 vmlinux "
+                  f"(magic={header[0:4]!r}, class={header[4] if len(header) > 4 else None}, "
+                  f"machine={int.from_bytes(header[18:20], 'little') if len(header) >= 20 else None})"
+              )
+          PY
+            grep -q "ELF 64-bit" work/kernel-file.txt
+            grep -q "x86-64" work/kernel-file.txt
+            required_opts=(
+              CONFIG_VIRTIO_MMIO=y
+              CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
+              CONFIG_VIRTIO_VSOCKETS=y
+              CONFIG_TUN=y
+              CONFIG_VIRTIO_BLK=y
+              CONFIG_EXT4_FS=y
+              CONFIG_SERIAL_8250_CONSOLE=y
+              CONFIG_BLK_DEV_INITRD=y
+              CONFIG_RD_GZIP=y
+              CONFIG_DEVTMPFS=y
+              CONFIG_OVERLAY_FS=y
+            )
+          fi
 
-          for opt in \
-            CONFIG_PCI_HOST_GENERIC=y \
-            CONFIG_VIRTIO_FS=y \
-            CONFIG_BINFMT_MISC=y \
-            CONFIG_OVERLAY_FS=y \
-            CONFIG_VIRTIO_VSOCKETS=y \
-            CONFIG_EXT4_FS=y \
-            CONFIG_NF_TABLES=y \
-            CONFIG_DEVTMPFS=y \
-            CONFIG_RD_GZIP=y \
-            CONFIG_BLK_DEV_INITRD=y; do
+          for opt in "${required_opts[@]}"; do
             grep -qx "$opt" "$kconfig" || {
-              echo "::error::required kernel config missing in $kconfig: $opt"
+              echo "::error::required kernel config missing in $kconfig ($TARGET_ARCH): $opt"
               exit 1
             }
           done
 
-          cp "$vmlinux" dist/vmlinux-arm64
-          sha256sum dist/vmlinux-arm64 > dist/vmlinux-arm64.sha256
-          stat -c '%s' dist/vmlinux-arm64 > dist/vmlinux-arm64.size
+          cp "$vmlinux" "dist/vmlinux-${TARGET_ARCH}"
+          sha256sum "dist/vmlinux-${TARGET_ARCH}" > "dist/vmlinux-${TARGET_ARCH}.sha256"
+          stat -c '%s' "dist/vmlinux-${TARGET_ARCH}" > "dist/vmlinux-${TARGET_ARCH}.size"
 
-          zstd -19 --rm dist/vmlinux-arm64 -o dist/vmlinux-arm64.zst
-          sha256sum dist/vmlinux-arm64.zst > dist/vmlinux-arm64.zst.sha256
-          ls -lh dist/vmlinux-arm64.zst
+          zstd -19 --rm "dist/vmlinux-${TARGET_ARCH}" -o "dist/vmlinux-${TARGET_ARCH}.zst"
+          sha256sum "dist/vmlinux-${TARGET_ARCH}.zst" > "dist/vmlinux-${TARGET_ARCH}.zst.sha256"
+          stat -c '%s' "dist/vmlinux-${TARGET_ARCH}.zst" > "dist/vmlinux-${TARGET_ARCH}.zst.size"
+          ls -lh "dist/vmlinux-${TARGET_ARCH}.zst"
 
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-${TARGET_ARCH}"
           cp "$kconfig" "dist/${config_file}"
           test -s "dist/${config_file}"
           sha256sum "dist/${config_file}" | awk -v f="$config_file" '{print $1 "  " f}' \
@@ -152,14 +217,30 @@ jobs:
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-linux-arm64
+          name: kernel-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
   initrd:
-    name: Build static arm64 guest agent, mke2fs, and initrd
+    name: Build static ${{ matrix.arch }} guest agent, mke2fs, and initrd
     needs: plan
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+            zig_target: aarch64-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            ar_env: AR_aarch64_unknown_linux_musl
+            file_pattern: ARM aarch64
+          - arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+            zig_target: x86_64-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            ar_env: AR_x86_64_unknown_linux_musl
+            file_pattern: x86-64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -167,10 +248,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.rust_target }}
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Install pinned Zig cross-compiler for aarch64-linux-musl
+        with:
+          key: initrd-${{ matrix.arch }}
+      - name: Install pinned Zig cross-compiler for ${{ matrix.zig_target }}
+        env:
+          ZIG_TARGET: ${{ matrix.zig_target }}
         run: |
           set -euo pipefail
           mkdir -p tools
@@ -181,7 +266,7 @@ jobs:
           tar -xf tools/zig.tar.xz -C tools
           zig_bin="$(pwd)/tools/zig-x86_64-linux-${ZIG_VERSION}/zig"
 
-          cat > tools/zig-cc-aarch64-musl <<EOF
+          cat > tools/zig-cc-musl <<EOF
           #!/usr/bin/env bash
           args=()
           skip_next=0
@@ -196,7 +281,7 @@ jobs:
               *) args+=("\$arg") ;;
             esac
           done
-          exec "$zig_bin" cc -target aarch64-linux-musl "\${args[@]}"
+          exec "$zig_bin" cc -target ${ZIG_TARGET} "\${args[@]}"
           EOF
           cat > tools/zig-ar <<EOF
           #!/usr/bin/env bash
@@ -206,45 +291,57 @@ jobs:
           #!/usr/bin/env bash
           exec "$zig_bin" ranlib "\$@"
           EOF
-          chmod +x tools/zig-cc-aarch64-musl tools/zig-ar tools/zig-ranlib
-      - name: Build static aarch64-unknown-linux-musl guest agent
+          chmod +x tools/zig-cc-musl tools/zig-ar tools/zig-ranlib
+      - name: Build static ${{ matrix.rust_target }} guest agent
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CC_ENV: ${{ matrix.cc_env }}
+          AR_ENV: ${{ matrix.ar_env }}
+          FILE_PATTERN: ${{ matrix.file_pattern }}
         run: |
           set -euo pipefail
-          zig_cc="$(pwd)/tools/zig-cc-aarch64-musl"
+          zig_cc="$(pwd)/tools/zig-cc-musl"
           zig_ar="$(pwd)/tools/zig-ar"
-          CC_aarch64_unknown_linux_musl="$zig_cc" \
-          AR_aarch64_unknown_linux_musl="$zig_ar" \
-          RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld" \
-            cargo build --release --target aarch64-unknown-linux-musl -p local-sandbox-guest-agent
+          env \
+            "${CC_ENV}=${zig_cc}" \
+            "${AR_ENV}=${zig_ar}" \
+            RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld" \
+            cargo build --release --target "$RUST_TARGET" -p local-sandbox-guest-agent
 
-          agent_bin="target/aarch64-unknown-linux-musl/release/local-sandbox-guest-agent"
+          agent_bin="target/${RUST_TARGET}/release/local-sandbox-guest-agent"
           file_desc="$(file "$agent_bin")"
           echo "$file_desc"
-          echo "$file_desc" | grep -q "ARM aarch64"
+          echo "$file_desc" | grep -q "$FILE_PATTERN"
           echo "$file_desc" | grep -Eq "statically linked|static-pie linked"
 
           mkdir -p dist
-          sha256sum "$agent_bin" | cut -d' ' -f1 > dist/guest-agent.sha256
+          sha256sum "$agent_bin" | cut -d' ' -f1 > "dist/guest-agent-${TARGET_ARCH}.sha256"
 
+          notices_file="GUEST_AGENT_THIRD_PARTY_NOTICES-${TARGET_ARCH}.txt"
           python3 scripts/generate-third-party-notices.py \
             --packages local-sandbox-guest-agent \
-            --target aarch64-unknown-linux-musl \
-            --title "LOCAL-SANDBOX GUEST AGENT - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
-            --output dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt
-          test -s dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt
-          sha256sum dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt \
-            | awk '{print $1 "  GUEST_AGENT_THIRD_PARTY_NOTICES.txt"}' \
-            > dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt.sha256
+            --target "$RUST_TARGET" \
+            --title "LOCAL-SANDBOX GUEST AGENT (${TARGET_ARCH}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --output "dist/${notices_file}"
+          test -s "dist/${notices_file}"
+          sha256sum "dist/${notices_file}" \
+            | awk -v f="$notices_file" '{print $1 "  " f}' \
+            > "dist/${notices_file}.sha256"
 
           musl_copyright="tools/zig-x86_64-linux-${ZIG_VERSION}/lib/libc/musl/COPYRIGHT"
           cp "$musl_copyright" dist/musl-COPYRIGHT
           test -s dist/musl-COPYRIGHT
           sha256sum dist/musl-COPYRIGHT | awk '{print $1 "  musl-COPYRIGHT"}' \
             > dist/musl-COPYRIGHT.sha256
-      - name: Build static aarch64-linux-musl mke2fs from pinned e2fsprogs
+      - name: Build static ${{ matrix.zig_target }} mke2fs from pinned e2fsprogs
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          ZIG_TARGET: ${{ matrix.zig_target }}
+          FILE_PATTERN: ${{ matrix.file_pattern }}
         run: |
           set -euo pipefail
-          zig_cc="$(pwd)/tools/zig-cc-aarch64-musl"
+          zig_cc="$(pwd)/tools/zig-cc-musl"
           zig_ar="$(pwd)/tools/zig-ar"
           zig_ranlib="$(pwd)/tools/zig-ranlib"
 
@@ -262,7 +359,7 @@ jobs:
           CFLAGS="-O2" \
           LDFLAGS="-static" \
             ./configure \
-              --host=aarch64-linux-musl \
+              --host="$ZIG_TARGET" \
               --disable-nls \
               --disable-uuidd \
               --disable-fsck \
@@ -281,9 +378,9 @@ jobs:
           mke2fs_bin="work/e2fsprogs/misc/mke2fs"
           file_desc="$(file "$mke2fs_bin")"
           echo "$file_desc"
-          echo "$file_desc" | grep -q "ARM aarch64"
+          echo "$file_desc" | grep -q "$FILE_PATTERN"
           echo "$file_desc" | grep -Eq "statically linked|static-pie linked"
-          sha256sum "$mke2fs_bin" | cut -d' ' -f1 > dist/mke2fs.sha256
+          sha256sum "$mke2fs_bin" | cut -d' ' -f1 > "dist/mke2fs-${TARGET_ARCH}.sha256"
 
           cp work/e2fsprogs/NOTICE dist/e2fsprogs-NOTICE
           cp work/e2fsprogs/lib/uuid/COPYING dist/e2fsprogs-libuuid-COPYING
@@ -295,21 +392,21 @@ jobs:
             > dist/e2fsprogs-libuuid-COPYING.sha256
           cp "work/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" "dist/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
 
-          cat > dist/e2fsprogs-build-info.txt <<EOF
-          Component: e2fsprogs ${E2FSPROGS_VERSION} (static /bin/mke2fs in initrd)
+          cat > "dist/e2fsprogs-build-info-${TARGET_ARCH}.txt" <<EOF
+          Component: e2fsprogs ${E2FSPROGS_VERSION} (static /bin/mke2fs in initrd-${TARGET_ARCH}.cpio.gz)
           Source tarball: e2fsprogs-${E2FSPROGS_VERSION}.tar.xz
           Source URL: ${E2FSPROGS_URL}
           Source SHA-256: ${E2FSPROGS_SHA256}
-          Target: aarch64-linux-musl (static)
+          Target: ${ZIG_TARGET} (static)
           Cross-compiler: Zig ${ZIG_VERSION} (${ZIG_URL}, sha256=${ZIG_SHA256})
-          CC: zig cc -target aarch64-linux-musl
+          CC: zig cc -target ${ZIG_TARGET}
           AR: zig ar
           RANLIB: zig ranlib
           CFLAGS: -O2
           LDFLAGS: -static
           Configure flags:
             ./configure \\
-              --host=aarch64-linux-musl \\
+              --host=${ZIG_TARGET} \\
               --disable-nls \\
               --disable-uuidd \\
               --disable-fsck \\
@@ -325,24 +422,27 @@ jobs:
             make -j"\$(nproc)" libs
             make -j"\$(nproc)" -C misc mke2fs
           EOF
-      - name: Package and verify initrd.cpio.gz
+      - name: Package and verify initrd-${{ matrix.arch }}.cpio.gz
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
           ./scripts/build-initrd.sh \
-            --agent target/aarch64-unknown-linux-musl/release/local-sandbox-guest-agent \
+            --agent "target/${RUST_TARGET}/release/local-sandbox-guest-agent" \
             --mke2fs work/e2fsprogs/misc/mke2fs \
-            --output dist/initrd-arm64.cpio.gz \
-            --sha256-output dist/initrd-arm64.cpio.gz.sha256
+            --output "dist/initrd-${TARGET_ARCH}.cpio.gz" \
+            --sha256-output "dist/initrd-${TARGET_ARCH}.cpio.gz.sha256"
 
-          stat -c '%s' dist/initrd-arm64.cpio.gz > dist/initrd-arm64.cpio.gz.size
-          gzip -dc dist/initrd-arm64.cpio.gz | cpio -it > work/initrd-files.txt
+          stat -c '%s' "dist/initrd-${TARGET_ARCH}.cpio.gz" > "dist/initrd-${TARGET_ARCH}.cpio.gz.size"
+          gzip -dc "dist/initrd-${TARGET_ARCH}.cpio.gz" | cpio -it > work/initrd-files.txt
           cat work/initrd-files.txt
           grep -qx "init" work/initrd-files.txt
           grep -qx "bin/mke2fs" work/initrd-files.txt
       - name: Upload initrd artifact
         uses: actions/upload-artifact@v4
         with:
-          name: initrd-linux-arm64
+          name: initrd-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -404,7 +504,7 @@ jobs:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: "*-linux-arm64"
+          pattern: "*-linux-*"
           path: dist
           merge-multiple: true
       - name: Validate artifact authority
@@ -432,7 +532,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work/linux-licenses work/kata-repo source-dist
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
+          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
           kata_source_archive="kata-containers-${KATA_VERSION}.tar.xz"
           e2fsprogs_tarball="e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
           commit=$(git rev-parse HEAD)
@@ -472,11 +573,13 @@ jobs:
           git -C work/kata-repo archive --format=tar --prefix="kata-containers-${KATA_VERSION}/" "$KATA_SOURCE_COMMIT" \
             | xz -6 -T0 > "source-dist/${kata_source_archive}"
 
-          # 3. Verify and stage e2fsprogs tarball, kernel config, build recipes, and licenses.
+          # 3. Verify and stage e2fsprogs tarball, both arch kernel configs, build recipes, and licenses.
           echo "${E2FSPROGS_SHA256}  dist/${e2fsprogs_tarball}" | sha256sum -c -
           cp "dist/${e2fsprogs_tarball}" "source-dist/${e2fsprogs_tarball}"
-          cp "dist/${config_file}" "source-dist/${config_file}"
-          cp dist/e2fsprogs-build-info.txt source-dist/e2fsprogs-build-info.txt
+          cp "dist/${config_arm64}" "source-dist/${config_arm64}"
+          cp "dist/${config_x86_64}" "source-dist/${config_x86_64}"
+          cp dist/e2fsprogs-build-info-arm64.txt source-dist/e2fsprogs-build-info-arm64.txt
+          cp dist/e2fsprogs-build-info-x86_64.txt source-dist/e2fsprogs-build-info-x86_64.txt
           cp .github/workflows/kernel-ghcr.yml source-dist/kernel-ghcr.yml
           cp scripts/build-initrd.sh source-dist/build-initrd.sh
           cp dist/COPYING source-dist/COPYING
@@ -485,7 +588,8 @@ jobs:
           cp dist/e2fsprogs-NOTICE source-dist/e2fsprogs-NOTICE
           cp dist/e2fsprogs-libuuid-COPYING source-dist/e2fsprogs-libuuid-COPYING
           cp dist/musl-COPYRIGHT source-dist/musl-COPYRIGHT
-          cp dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt source-dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt
+          cp dist/GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt source-dist/GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt
+          cp dist/GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt source-dist/GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt
 
           # 4. Compute SHA256SUMS over all Corresponding Source files.
           (
@@ -494,8 +598,10 @@ jobs:
               "$LINUX_TARBALL" \
               "$kata_source_archive" \
               "$e2fsprogs_tarball" \
-              "$config_file" \
-              e2fsprogs-build-info.txt \
+              "$config_arm64" \
+              "$config_x86_64" \
+              e2fsprogs-build-info-arm64.txt \
+              e2fsprogs-build-info-x86_64.txt \
               kernel-ghcr.yml \
               build-initrd.sh \
               COPYING \
@@ -503,18 +609,27 @@ jobs:
               e2fsprogs-NOTICE \
               e2fsprogs-libuuid-COPYING \
               musl-COPYRIGHT \
-              GUEST_AGENT_THIRD_PARTY_NOTICES.txt \
+              GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt \
+              GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt \
               > SHA256SUMS
           )
 
           # 5. Build Corresponding Source MANIFEST.json.
-          kernel_zst_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.zst.sha256)
-          kernel_raw_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.sha256)
-          initrd_sha=$(cut -d' ' -f1 dist/initrd-arm64.cpio.gz.sha256)
-          agent_sha=$(tr -d '\n' < dist/guest-agent.sha256)
-          mke2fs_sha=$(tr -d '\n' < dist/mke2fs.sha256)
+          arm_zst_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.zst.sha256)
+          arm_raw_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.sha256)
+          arm_initrd_sha=$(cut -d' ' -f1 dist/initrd-arm64.cpio.gz.sha256)
+          arm_agent_sha=$(tr -d '\n' < dist/guest-agent-arm64.sha256)
+          arm_mke2fs_sha=$(tr -d '\n' < dist/mke2fs-arm64.sha256)
+          arm_config_sha=$(cut -d' ' -f1 "dist/${config_arm64}.sha256")
+
+          x86_zst_sha=$(cut -d' ' -f1 dist/vmlinux-x86_64.zst.sha256)
+          x86_raw_sha=$(cut -d' ' -f1 dist/vmlinux-x86_64.sha256)
+          x86_initrd_sha=$(cut -d' ' -f1 dist/initrd-x86_64.cpio.gz.sha256)
+          x86_agent_sha=$(tr -d '\n' < dist/guest-agent-x86_64.sha256)
+          x86_mke2fs_sha=$(tr -d '\n' < dist/mke2fs-x86_64.sha256)
+          x86_config_sha=$(cut -d' ' -f1 "dist/${config_x86_64}.sha256")
+
           kata_source_sha=$(sha256sum "source-dist/${kata_source_archive}" | cut -d' ' -f1)
-          config_sha=$(cut -d' ' -f1 "dist/${config_file}.sha256")
           sha256sums_sha=$(sha256sum source-dist/SHA256SUMS | cut -d' ' -f1)
 
           files_json=$(
@@ -549,11 +664,20 @@ jobs:
             --arg source_revision "$SOURCE_REVISION" \
             --arg commit "$commit" \
             --arg kernel_tag_reference "${OCI_REPOSITORY}:${BUILD_KEY}" \
-            --arg kernel_zst_sha "$kernel_zst_sha" \
-            --arg kernel_raw_sha "$kernel_raw_sha" \
-            --arg initrd_sha "$initrd_sha" \
-            --arg agent_sha "$agent_sha" \
-            --arg mke2fs_sha "$mke2fs_sha" \
+            --arg arm_zst_sha "$arm_zst_sha" \
+            --arg arm_raw_sha "$arm_raw_sha" \
+            --arg arm_initrd_sha "$arm_initrd_sha" \
+            --arg arm_agent_sha "$arm_agent_sha" \
+            --arg arm_mke2fs_sha "$arm_mke2fs_sha" \
+            --arg arm_config "$config_arm64" \
+            --arg arm_config_sha "$arm_config_sha" \
+            --arg x86_zst_sha "$x86_zst_sha" \
+            --arg x86_raw_sha "$x86_raw_sha" \
+            --arg x86_initrd_sha "$x86_initrd_sha" \
+            --arg x86_agent_sha "$x86_agent_sha" \
+            --arg x86_mke2fs_sha "$x86_mke2fs_sha" \
+            --arg x86_config "$config_x86_64" \
+            --arg x86_config_sha "$x86_config_sha" \
             --arg linux_version "$KATA_KERNEL_VERSION" \
             --arg linux_tarball "$LINUX_TARBALL" \
             --arg linux_url "$LINUX_TARBALL_URL" \
@@ -563,10 +687,10 @@ jobs:
             --arg kata_commit "$KATA_SOURCE_COMMIT" \
             --arg kata_archive "$kata_source_archive" \
             --arg kata_archive_sha256 "$kata_source_sha" \
-            --arg kata_tarball "$KATA_TARBALL" \
-            --arg kata_tarball_sha256 "$KATA_TARBALL_SHA256" \
-            --arg config_file "$config_file" \
-            --arg config_sha "$config_sha" \
+            --arg kata_tarball_arm64 "$KATA_TARBALL_ARM64" \
+            --arg kata_tarball_arm64_sha256 "$KATA_TARBALL_ARM64_SHA256" \
+            --arg kata_tarball_amd64 "$KATA_TARBALL_AMD64" \
+            --arg kata_tarball_amd64_sha256 "$KATA_TARBALL_AMD64_SHA256" \
             --arg e2fsprogs_version "$E2FSPROGS_VERSION" \
             --arg e2fsprogs_tarball "$e2fsprogs_tarball" \
             --arg e2fsprogs_url "$E2FSPROGS_URL" \
@@ -574,7 +698,7 @@ jobs:
             --arg sha256sums_sha "$sha256sums_sha" \
             --argjson files "$files_json" \
             '{
-              schema_version: 1,
+              schema_version: 2,
               repository: $repository,
               build_key: $build_key,
               source_revision: $source_revision,
@@ -582,11 +706,22 @@ jobs:
               kernel_artifact: {
                 repository: $kernel_repository,
                 tag_reference: $kernel_tag_reference,
-                vmlinux_zst_sha256: $kernel_zst_sha,
-                vmlinux_uncompressed_sha256: $kernel_raw_sha,
-                initrd_sha256: $initrd_sha,
-                guest_agent_sha256: $agent_sha,
-                mke2fs_sha256: $mke2fs_sha
+                arches: {
+                  arm64: {
+                    vmlinux_zst_sha256: $arm_zst_sha,
+                    vmlinux_uncompressed_sha256: $arm_raw_sha,
+                    initrd_sha256: $arm_initrd_sha,
+                    guest_agent_sha256: $arm_agent_sha,
+                    mke2fs_sha256: $arm_mke2fs_sha
+                  },
+                  x86_64: {
+                    vmlinux_zst_sha256: $x86_zst_sha,
+                    vmlinux_uncompressed_sha256: $x86_raw_sha,
+                    initrd_sha256: $x86_initrd_sha,
+                    guest_agent_sha256: $x86_agent_sha,
+                    mke2fs_sha256: $x86_mke2fs_sha
+                  }
+                }
               },
               upstream: {
                 linux: {
@@ -602,17 +737,30 @@ jobs:
                   commit: $kata_commit,
                   source_archive: $kata_archive,
                   source_archive_sha256: $kata_archive_sha256,
-                  kernel_config: $config_file,
-                  kernel_config_sha256: $config_sha,
-                  binary_tarball: $kata_tarball,
-                  binary_tarball_sha256: $kata_tarball_sha256
+                  arches: {
+                    arm64: {
+                      kernel_config: $arm_config,
+                      kernel_config_sha256: $arm_config_sha,
+                      binary_tarball: $kata_tarball_arm64,
+                      binary_tarball_sha256: $kata_tarball_arm64_sha256
+                    },
+                    x86_64: {
+                      kernel_config: $x86_config,
+                      kernel_config_sha256: $x86_config_sha,
+                      binary_tarball: $kata_tarball_amd64,
+                      binary_tarball_sha256: $kata_tarball_amd64_sha256
+                    }
+                  }
                 },
                 e2fsprogs: {
                   version: $e2fsprogs_version,
                   tarball: $e2fsprogs_tarball,
                   url: $e2fsprogs_url,
                   sha256: $e2fsprogs_sha256,
-                  build_info: "e2fsprogs-build-info.txt",
+                  build_info: {
+                    arm64: "e2fsprogs-build-info-arm64.txt",
+                    x86_64: "e2fsprogs-build-info-x86_64.txt"
+                  },
                   license: "GPL-2.0-only AND LGPL-2.0-only AND BSD-3-Clause AND MIT"
                 }
               },
@@ -627,7 +775,8 @@ jobs:
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
+          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
           kata_source_archive="kata-containers-${KATA_VERSION}.tar.xz"
           e2fsprogs_tarball="e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
 
@@ -641,8 +790,10 @@ jobs:
             "${LINUX_TARBALL}:application/x-xz" \
             "${kata_source_archive}:application/x-xz" \
             "${e2fsprogs_tarball}:application/x-xz" \
-            "${config_file}:text/plain" \
-            e2fsprogs-build-info.txt:text/plain \
+            "${config_arm64}:text/plain" \
+            "${config_x86_64}:text/plain" \
+            e2fsprogs-build-info-arm64.txt:text/plain \
+            e2fsprogs-build-info-x86_64.txt:text/plain \
             kernel-ghcr.yml:text/plain \
             build-initrd.sh:text/plain \
             COPYING:text/plain \
@@ -650,7 +801,8 @@ jobs:
             e2fsprogs-NOTICE:text/plain \
             e2fsprogs-libuuid-COPYING:text/plain \
             musl-COPYRIGHT:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES.txt:text/plain \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt:text/plain \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt:text/plain \
             SHA256SUMS:text/plain \
             MANIFEST.json:application/vnd.vercel.local-sandbox.kernel-source.manifest.v1
 
@@ -694,23 +846,27 @@ jobs:
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
+          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
 
           cat > dist/SOURCE.txt <<EOF
           CORRESPONDING SOURCE FOR LOCAL-SANDBOX KERNEL AND INITRD ARTIFACT
           ==================================================================
 
           This OCI artifact distributes GNU General Public License version 2 (GPLv2)
-          binaries alongside permissive open-source components:
+          binaries alongside permissive open-source components for arm64 and x86_64:
 
             - vmlinux-arm64.zst (Linux kernel ${KATA_KERNEL_VERSION}, GPL-2.0-only)
+            - vmlinux-x86_64.zst (Linux kernel ${KATA_KERNEL_VERSION}, GPL-2.0-only)
             - initrd-arm64.cpio.gz -> /bin/mke2fs (e2fsprogs ${E2FSPROGS_VERSION}, GPL-2.0-only)
+            - initrd-x86_64.cpio.gz -> /bin/mke2fs (e2fsprogs ${E2FSPROGS_VERSION}, GPL-2.0-only)
 
           Complete Corresponding Source (Linux ${KATA_KERNEL_VERSION} tarball, Kata Containers
           ${KATA_VERSION} commit ${KATA_SOURCE_COMMIT} patches/configs/build scripts,
-          extracted kernel config ${config_file}, e2fsprogs ${E2FSPROGS_VERSION} tarball,
-          exact configure/build flags, initrd packaging scripts, and SHA256SUMS) is
-          published alongside this artifact on the same GHCR registry at:
+          extracted kernel configs ${config_arm64} and ${config_x86_64}, e2fsprogs
+          ${E2FSPROGS_VERSION} tarball, exact configure/build flags for both architectures,
+          initrd packaging scripts, and SHA256SUMS) is published alongside this artifact
+          on the same GHCR registry at:
 
             ${SOURCE_DIGEST_REFERENCE}
 
@@ -737,43 +893,57 @@ jobs:
           This OCI artifact (${OCI_REPOSITORY}:${BUILD_KEY}) bundles the following
           components and their accompanying license texts:
 
-          1. Linux kernel ${KATA_KERNEL_VERSION} (vmlinux-arm64.zst)
-             - Upstream: Kata Containers ${KATA_VERSION} (${KATA_TARBALL})
-             - Kernel config: ${config_file} (bundled in this artifact)
+          1. Linux kernel ${KATA_KERNEL_VERSION} (vmlinux-arm64.zst, vmlinux-x86_64.zst)
+             - Upstream: Kata Containers ${KATA_VERSION} (${KATA_TARBALL_ARM64}, ${KATA_TARBALL_AMD64})
+             - Kernel configs: ${config_arm64}, ${config_x86_64} (bundled in this artifact)
              - License: GPL-2.0-only WITH Linux-syscall-note
              - License text: COPYING (bundled in this artifact)
              - Corresponding Source: ${SOURCE_DIGEST_REFERENCE} (see SOURCE.txt)
 
-          2. e2fsprogs ${E2FSPROGS_VERSION} (/bin/mke2fs and /bin/mkfs.ext4 in initrd-arm64.cpio.gz)
+          2. e2fsprogs ${E2FSPROGS_VERSION} (/bin/mke2fs and /bin/mkfs.ext4 in initrd-{arm64,x86_64}.cpio.gz)
              - License: GPL-2.0-only (mke2fs), with LGPL-2.0-only (libext2fs, libe2p),
                BSD-3-Clause (libuuid), and MIT-style (libet, libss) libraries
              - License & notice texts: COPYING, e2fsprogs-NOTICE, e2fsprogs-libuuid-COPYING
              - Corresponding Source: ${SOURCE_DIGEST_REFERENCE} (see SOURCE.txt)
 
-          3. local-sandbox-guest-agent (/init in initrd-arm64.cpio.gz)
+          3. local-sandbox-guest-agent (/init in initrd-{arm64,x86_64}.cpio.gz)
              - First-party license: MIT (Copyright (c) 2026 Vercel, Inc.; see LICENSE)
-             - Third-party Rust crates: permissive licenses (see GUEST_AGENT_THIRD_PARTY_NOTICES.txt)
+             - Third-party Rust crates: permissive licenses
+               (see GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt and GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt)
 
           4. musl C standard library (statically linked into /init and /bin/mke2fs via Zig ${ZIG_VERSION})
              - License: MIT (see musl-COPYRIGHT)
           EOF
 
-          kernel_zst_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.zst.sha256)
-          kernel_raw_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.sha256)
-          kernel_raw_size=$(tr -d '\n' < dist/vmlinux-arm64.size)
-          initrd_sha=$(cut -d' ' -f1 dist/initrd-arm64.cpio.gz.sha256)
-          initrd_size=$(tr -d '\n' < dist/initrd-arm64.cpio.gz.size)
-          agent_sha=$(tr -d '\n' < dist/guest-agent.sha256)
-          mke2fs_sha=$(tr -d '\n' < dist/mke2fs.sha256)
+          arm_zst_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.zst.sha256)
+          arm_zst_size=$(tr -d '\n' < dist/vmlinux-arm64.zst.size)
+          arm_raw_sha=$(cut -d' ' -f1 dist/vmlinux-arm64.sha256)
+          arm_raw_size=$(tr -d '\n' < dist/vmlinux-arm64.size)
+          arm_initrd_sha=$(cut -d' ' -f1 dist/initrd-arm64.cpio.gz.sha256)
+          arm_initrd_size=$(tr -d '\n' < dist/initrd-arm64.cpio.gz.size)
+          arm_agent_sha=$(tr -d '\n' < dist/guest-agent-arm64.sha256)
+          arm_mke2fs_sha=$(tr -d '\n' < dist/mke2fs-arm64.sha256)
+          arm_config_sha=$(cut -d' ' -f1 "dist/${config_arm64}.sha256")
+          arm_notices_sha=$(cut -d' ' -f1 dist/GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt.sha256)
+
+          x86_zst_sha=$(cut -d' ' -f1 dist/vmlinux-x86_64.zst.sha256)
+          x86_zst_size=$(tr -d '\n' < dist/vmlinux-x86_64.zst.size)
+          x86_raw_sha=$(cut -d' ' -f1 dist/vmlinux-x86_64.sha256)
+          x86_raw_size=$(tr -d '\n' < dist/vmlinux-x86_64.size)
+          x86_initrd_sha=$(cut -d' ' -f1 dist/initrd-x86_64.cpio.gz.sha256)
+          x86_initrd_size=$(tr -d '\n' < dist/initrd-x86_64.cpio.gz.size)
+          x86_agent_sha=$(tr -d '\n' < dist/guest-agent-x86_64.sha256)
+          x86_mke2fs_sha=$(tr -d '\n' < dist/mke2fs-x86_64.sha256)
+          x86_config_sha=$(cut -d' ' -f1 "dist/${config_x86_64}.sha256")
+          x86_notices_sha=$(cut -d' ' -f1 dist/GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt.sha256)
+
           copying_sha=$(sha256sum dist/COPYING | cut -d' ' -f1)
           license_sha=$(sha256sum dist/LICENSE | cut -d' ' -f1)
           licenses_txt_sha=$(sha256sum dist/LICENSES.txt | cut -d' ' -f1)
           source_txt_sha=$(sha256sum dist/SOURCE.txt | cut -d' ' -f1)
-          config_sha=$(cut -d' ' -f1 "dist/${config_file}.sha256")
           e2fsprogs_notice_sha=$(cut -d' ' -f1 dist/e2fsprogs-NOTICE.sha256)
           e2fsprogs_libuuid_sha=$(cut -d' ' -f1 dist/e2fsprogs-libuuid-COPYING.sha256)
           musl_copyright_sha=$(cut -d' ' -f1 dist/musl-COPYRIGHT.sha256)
-          guest_notices_sha=$(cut -d' ' -f1 dist/GUEST_AGENT_THIRD_PARTY_NOTICES.txt.sha256)
 
           jq -n \
             --arg repository "$OCI_REPOSITORY" \
@@ -782,20 +952,35 @@ jobs:
             --arg kata_version "$KATA_VERSION" \
             --arg kernel_version "$KATA_KERNEL_VERSION" \
             --arg kernel_config_version "$KATA_KERNEL_CONFIG_VERSION" \
-            --arg kata_tarball "$KATA_TARBALL" \
-            --arg kata_tarball_sha256 "$KATA_TARBALL_SHA256" \
+            --arg kata_tarball_arm64 "$KATA_TARBALL_ARM64" \
+            --arg kata_tarball_arm64_sha256 "$KATA_TARBALL_ARM64_SHA256" \
+            --arg kata_tarball_amd64 "$KATA_TARBALL_AMD64" \
+            --arg kata_tarball_amd64_sha256 "$KATA_TARBALL_AMD64_SHA256" \
             --arg e2fsprogs_version "$E2FSPROGS_VERSION" \
             --arg e2fsprogs_sha256 "$E2FSPROGS_SHA256" \
-            --arg kernel_zst_sha "$kernel_zst_sha" \
-            --arg kernel_raw_sha "$kernel_raw_sha" \
-            --argjson kernel_raw_size "$kernel_raw_size" \
-            --arg initrd_sha "$initrd_sha" \
-            --argjson initrd_size "$initrd_size" \
-            --arg agent_sha "$agent_sha" \
-            --arg mke2fs_sha "$mke2fs_sha" \
+            --arg arm_zst_sha "$arm_zst_sha" \
+            --argjson arm_zst_size "$arm_zst_size" \
+            --arg arm_raw_sha "$arm_raw_sha" \
+            --argjson arm_raw_size "$arm_raw_size" \
+            --arg arm_initrd_sha "$arm_initrd_sha" \
+            --argjson arm_initrd_size "$arm_initrd_size" \
+            --arg arm_agent_sha "$arm_agent_sha" \
+            --arg arm_mke2fs_sha "$arm_mke2fs_sha" \
+            --arg arm_config "$config_arm64" \
+            --arg arm_config_sha "$arm_config_sha" \
+            --arg arm_notices_sha "$arm_notices_sha" \
+            --arg x86_zst_sha "$x86_zst_sha" \
+            --argjson x86_zst_size "$x86_zst_size" \
+            --arg x86_raw_sha "$x86_raw_sha" \
+            --argjson x86_raw_size "$x86_raw_size" \
+            --arg x86_initrd_sha "$x86_initrd_sha" \
+            --argjson x86_initrd_size "$x86_initrd_size" \
+            --arg x86_agent_sha "$x86_agent_sha" \
+            --arg x86_mke2fs_sha "$x86_mke2fs_sha" \
+            --arg x86_config "$config_x86_64" \
+            --arg x86_config_sha "$x86_config_sha" \
+            --arg x86_notices_sha "$x86_notices_sha" \
             --arg source_ref "$SOURCE_DIGEST_REFERENCE" \
-            --arg config_file "$config_file" \
-            --arg config_sha "$config_sha" \
             --arg copying_sha "$copying_sha" \
             --arg license_sha "$license_sha" \
             --arg licenses_txt_sha "$licenses_txt_sha" \
@@ -803,9 +988,8 @@ jobs:
             --arg e2fsprogs_notice_sha "$e2fsprogs_notice_sha" \
             --arg e2fsprogs_libuuid_sha "$e2fsprogs_libuuid_sha" \
             --arg musl_copyright_sha "$musl_copyright_sha" \
-            --arg guest_notices_sha "$guest_notices_sha" \
             '{
-              schema_version: 1,
+              schema_version: 2,
               repository: $repository,
               build_key: $build_key,
               source_revision: $source_revision,
@@ -813,8 +997,16 @@ jobs:
                 kata_version: $kata_version,
                 kernel_version: $kernel_version,
                 kernel_config_version: $kernel_config_version,
-                kata_tarball: $kata_tarball,
-                kata_tarball_sha256: $kata_tarball_sha256,
+                kata_tarballs: {
+                  arm64: {
+                    file: $kata_tarball_arm64,
+                    sha256: $kata_tarball_arm64_sha256
+                  },
+                  x86_64: {
+                    file: $kata_tarball_amd64,
+                    sha256: $kata_tarball_amd64_sha256
+                  }
+                },
                 e2fsprogs_version: $e2fsprogs_version,
                 e2fsprogs_sha256: $e2fsprogs_sha256
               },
@@ -823,25 +1015,50 @@ jobs:
                   kernel: {
                     file: "vmlinux-arm64.zst",
                     compression: "zstd",
-                    sha256: $kernel_zst_sha,
-                    uncompressed_sha256: $kernel_raw_sha,
-                    uncompressed_size: $kernel_raw_size
+                    sha256: $arm_zst_sha,
+                    size: $arm_zst_size,
+                    uncompressed_sha256: $arm_raw_sha,
+                    uncompressed_size: $arm_raw_size
                   },
                   initrd: {
                     file: "initrd-arm64.cpio.gz",
                     compression: "gzip",
-                    sha256: $initrd_sha,
-                    size: $initrd_size,
-                    guest_agent_sha256: $agent_sha,
-                    mke2fs_sha256: $mke2fs_sha
+                    sha256: $arm_initrd_sha,
+                    size: $arm_initrd_size,
+                    guest_agent_sha256: $arm_agent_sha,
+                    mke2fs_sha256: $arm_mke2fs_sha
+                  }
+                },
+                "linux-x86_64": {
+                  kernel: {
+                    file: "vmlinux-x86_64.zst",
+                    compression: "zstd",
+                    sha256: $x86_zst_sha,
+                    size: $x86_zst_size,
+                    uncompressed_sha256: $x86_raw_sha,
+                    uncompressed_size: $x86_raw_size
+                  },
+                  initrd: {
+                    file: "initrd-x86_64.cpio.gz",
+                    compression: "gzip",
+                    sha256: $x86_initrd_sha,
+                    size: $x86_initrd_size,
+                    guest_agent_sha256: $x86_agent_sha,
+                    mke2fs_sha256: $x86_mke2fs_sha
                   }
                 }
               },
               corresponding_source: {
                 reference: $source_ref,
-                kernel_config: {
-                  file: $config_file,
-                  sha256: $config_sha
+                kernel_configs: {
+                  arm64: {
+                    file: $arm_config,
+                    sha256: $arm_config_sha
+                  },
+                  x86_64: {
+                    file: $x86_config,
+                    sha256: $x86_config_sha
+                  }
                 }
               },
               licenses: {
@@ -875,8 +1092,14 @@ jobs:
                   sha256: $musl_copyright_sha
                 },
                 guest_agent_third_party_notices: {
-                  file: "GUEST_AGENT_THIRD_PARTY_NOTICES.txt",
-                  sha256: $guest_notices_sha
+                  arm64: {
+                    file: "GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt",
+                    sha256: $arm_notices_sha
+                  },
+                  x86_64: {
+                    file: "GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt",
+                    sha256: $x86_notices_sha
+                  }
                 }
               }
             }' > dist/kernel-manifest.json
@@ -889,7 +1112,8 @@ jobs:
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
+          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
@@ -900,16 +1124,20 @@ jobs:
             --annotation "com.vercel.local-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
             vmlinux-arm64.zst:application/vnd.vercel.local-sandbox.kernel.image.v1+zstd \
             initrd-arm64.cpio.gz:application/vnd.vercel.local-sandbox.initrd.v1+gzip \
+            vmlinux-x86_64.zst:application/vnd.vercel.local-sandbox.kernel.image.v1+zstd \
+            initrd-x86_64.cpio.gz:application/vnd.vercel.local-sandbox.initrd.v1+gzip \
             kernel-manifest.json:application/vnd.vercel.local-sandbox.kernel.manifest.v1 \
             COPYING:text/plain \
             LICENSE:text/plain \
             LICENSES.txt:text/plain \
             SOURCE.txt:text/plain \
-            "${config_file}:text/plain" \
+            "${config_arm64}:text/plain" \
+            "${config_x86_64}:text/plain" \
             e2fsprogs-NOTICE:text/plain \
             e2fsprogs-libuuid-COPYING:text/plain \
             musl-COPYRIGHT:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES.txt:text/plain
+            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt:text/plain \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt:text/plain
           digest=$(oras manifest fetch --descriptor "$reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
           echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
@@ -944,23 +1172,28 @@ jobs:
               kernel-binary-link.json:application/vnd.vercel.local-sandbox.kernel-source.binary-link.v1+json
           )
       - name: Pull with workflow credentials and verify kernel, initrd, and compliance artifacts
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
         run: |
           set -euo pipefail
-          config_file="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}"
+          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
+          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
           mkdir verify
           oras pull "$DIGEST_REFERENCE" -o verify
 
-          expected_zst=$(jq -er '.artifacts["linux-arm64"].kernel.sha256 | select(test("^[0-9a-f]{64}$"))' verify/kernel-manifest.json)
-          actual_zst=$(sha256sum verify/vmlinux-arm64.zst | cut -d' ' -f1)
-          test "$actual_zst" = "$expected_zst"
+          for arch in arm64 x86_64; do
+            expected_zst=$(jq -er ".artifacts[\"linux-${arch}\"].kernel.sha256 | select(test(\"^[0-9a-f]{64}$\"))" verify/kernel-manifest.json)
+            actual_zst=$(sha256sum "verify/vmlinux-${arch}.zst" | cut -d' ' -f1)
+            test "$actual_zst" = "$expected_zst"
 
-          expected_raw=$(jq -er '.artifacts["linux-arm64"].kernel.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' verify/kernel-manifest.json)
-          actual_raw=$(zstd -dc verify/vmlinux-arm64.zst | sha256sum | cut -d' ' -f1)
-          test "$actual_raw" = "$expected_raw"
+            expected_raw=$(jq -er ".artifacts[\"linux-${arch}\"].kernel.uncompressed_sha256 | select(test(\"^[0-9a-f]{64}$\"))" verify/kernel-manifest.json)
+            actual_raw=$(zstd -dc "verify/vmlinux-${arch}.zst" | sha256sum | cut -d' ' -f1)
+            test "$actual_raw" = "$expected_raw"
 
-          expected_initrd=$(jq -er '.artifacts["linux-arm64"].initrd.sha256 | select(test("^[0-9a-f]{64}$"))' verify/kernel-manifest.json)
-          actual_initrd=$(sha256sum verify/initrd-arm64.cpio.gz | cut -d' ' -f1)
-          test "$actual_initrd" = "$expected_initrd"
+            expected_initrd=$(jq -er ".artifacts[\"linux-${arch}\"].initrd.sha256 | select(test(\"^[0-9a-f]{64}$\"))" verify/kernel-manifest.json)
+            actual_initrd=$(sha256sum "verify/initrd-${arch}.cpio.gz" | cut -d' ' -f1)
+            test "$actual_initrd" = "$expected_initrd"
+          done
 
           expected_source_ref=$(jq -er '.corresponding_source.reference' verify/kernel-manifest.json)
           test "$expected_source_ref" = "$SOURCE_DIGEST_REFERENCE"
@@ -977,7 +1210,8 @@ jobs:
             test "$actual" = "$expected"
           }
 
-          verify_sha '.corresponding_source.kernel_config.sha256' "$config_file"
+          verify_sha '.corresponding_source.kernel_configs.arm64.sha256' "$config_arm64"
+          verify_sha '.corresponding_source.kernel_configs.x86_64.sha256' "$config_x86_64"
           verify_sha '.licenses.copying.sha256' COPYING
           verify_sha '.licenses.license.sha256' LICENSE
           verify_sha '.licenses.licenses_summary.sha256' LICENSES.txt
@@ -985,16 +1219,60 @@ jobs:
           verify_sha '.licenses.e2fsprogs_notice.sha256' e2fsprogs-NOTICE
           verify_sha '.licenses.e2fsprogs_libuuid_copying.sha256' e2fsprogs-libuuid-COPYING
           verify_sha '.licenses.musl_copyright.sha256' musl-COPYRIGHT
-          verify_sha '.licenses.guest_agent_third_party_notices.sha256' GUEST_AGENT_THIRD_PARTY_NOTICES.txt
+          verify_sha '.licenses.guest_agent_third_party_notices.arm64.sha256' GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt
+          verify_sha '.licenses.guest_agent_third_party_notices.x86_64.sha256' GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt
 
-          echo "Published verified kernel+initrd artifact: $DIGEST_REFERENCE"
+          lock_snippet=$(jq \
+            --arg reference "$DIGEST_REFERENCE" \
+            --arg build_key "$BUILD_KEY" \
+            '{
+              kernel: {
+                reference: $reference,
+                build_key: $build_key,
+                arches: {
+                  arm64: {
+                    vmlinux_zst: {
+                      file: .artifacts["linux-arm64"].kernel.file,
+                      compressed_sha256: .artifacts["linux-arm64"].kernel.sha256,
+                      compressed_size: .artifacts["linux-arm64"].kernel.size,
+                      uncompressed_sha256: .artifacts["linux-arm64"].kernel.uncompressed_sha256,
+                      uncompressed_size: .artifacts["linux-arm64"].kernel.uncompressed_size
+                    },
+                    initrd_gz: {
+                      file: .artifacts["linux-arm64"].initrd.file,
+                      sha256: .artifacts["linux-arm64"].initrd.sha256,
+                      size: .artifacts["linux-arm64"].initrd.size
+                    }
+                  },
+                  x86_64: {
+                    vmlinux_zst: {
+                      file: .artifacts["linux-x86_64"].kernel.file,
+                      compressed_sha256: .artifacts["linux-x86_64"].kernel.sha256,
+                      compressed_size: .artifacts["linux-x86_64"].kernel.size,
+                      uncompressed_sha256: .artifacts["linux-x86_64"].kernel.uncompressed_sha256,
+                      uncompressed_size: .artifacts["linux-x86_64"].kernel.uncompressed_size
+                    },
+                    initrd_gz: {
+                      file: .artifacts["linux-x86_64"].initrd.file,
+                      sha256: .artifacts["linux-x86_64"].initrd.sha256,
+                      size: .artifacts["linux-x86_64"].initrd.size
+                    }
+                  }
+                }
+              }
+            }' verify/kernel-manifest.json)
+
+          echo "Published verified multi-arch kernel+initrd artifact: $DIGEST_REFERENCE"
           echo "Published verified Corresponding Source artifact: $SOURCE_DIGEST_REFERENCE"
           {
-            echo "### Published kernel + initrd and Corresponding Source OCI artifacts"
+            echo "### Published multi-arch kernel + initrd and Corresponding Source OCI artifacts"
             echo ""
             echo "- Kernel + initrd artifact: \`$DIGEST_REFERENCE\`"
             echo "- Corresponding Source artifact: \`$SOURCE_DIGEST_REFERENCE\`"
-            echo "- vmlinux-arm64.zst SHA-256: \`$actual_zst\`"
-            echo "- vmlinux-arm64 (uncompressed) SHA-256: \`$actual_raw\`"
-            echo "- initrd-arm64.cpio.gz SHA-256: \`$actual_initrd\`"
+            echo ""
+            echo "#### \`runtime-lock.json\` snippet (\`kernel\`)"
+            echo ""
+            echo '```json'
+            echo "$lock_snippet"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

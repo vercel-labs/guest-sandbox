@@ -47,7 +47,7 @@ enum Command {
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
     },
-    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `node24`).
+    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `node24`).
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,
@@ -70,6 +70,7 @@ enum Command {
 enum RuntimeComponentArg {
     Kernel,
     VzRunner,
+    Firecracker,
     Node24,
 }
 
@@ -78,6 +79,7 @@ impl From<RuntimeComponentArg> for RuntimeComponent {
         match arg {
             RuntimeComponentArg::Kernel => Self::Kernel,
             RuntimeComponentArg::VzRunner => Self::VzRunner,
+            RuntimeComponentArg::Firecracker => Self::Firecracker,
             RuntimeComponentArg::Node24 => Self::Node24,
         }
     }
@@ -241,7 +243,7 @@ async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::
     match command {
         RuntimeCommand::Pull { force, only } => {
             let components: Vec<RuntimeComponent> = if only.is_empty() {
-                RuntimeComponent::ALL.to_vec()
+                installer.default_components().to_vec()
             } else {
                 only.into_iter().map(RuntimeComponent::from).collect()
             };
@@ -665,7 +667,12 @@ async fn resolve_or_pull_runtime_file(
                 report.immutable_initrd_path
             }
         }
-        RuntimeComponent::VzRunner => report.immutable_vz_runner_path,
+        RuntimeComponent::VzRunner => report
+            .immutable_vz_runner_path
+            .context("vz-runner artifact is not pinned for this target")?,
+        RuntimeComponent::Firecracker => report
+            .immutable_firecracker_path
+            .context("firecracker artifact is not pinned for this target")?,
         RuntimeComponent::Node24 => report.default_image_path,
     };
     Ok(immutable)
@@ -934,6 +941,19 @@ mod tests {
             Args::try_parse_from(["local-sandbox", "grants", "set", "box-1", "--grants", "[]"])
                 .unwrap();
         assert!(matches!(grants_set.command, Command::Grants(_)));
+    }
+
+    #[test]
+    fn parses_runtime_pull_firecracker_cli_arg() {
+        let runtime_pull_fc =
+            Args::try_parse_from(["local-sandbox", "runtime", "pull", "--only", "firecracker"])
+                .unwrap();
+        assert!(matches!(
+            runtime_pull_fc.command,
+            Command::Runtime {
+                command: RuntimeCommand::Pull { only, .. }
+            } if only == vec![RuntimeComponentArg::Firecracker]
+        ));
     }
 
     #[test]

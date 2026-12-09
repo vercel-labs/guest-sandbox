@@ -13,6 +13,12 @@ use crate::{
     runner::{VzRunnerSession, VzShareSpec, VzVmConfig},
 };
 use local_sandbox_core::{SandboxError, SandboxResult};
+pub use local_sandbox_oci::{
+    compute_unpack_disk_size_mib, LayerCompression, OciImageConfig, OciLayerInput, UnpackOciReport,
+    UnpackVmRequest, UnpackVmRunner, DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL,
+    DEFAULT_UNPACK_MEMORY_MIB, DEFAULT_UNPACK_TIMEOUT, DEFAULT_UNPACK_VCPUS,
+    MAX_AUTO_UNPACK_DISK_SIZE_MIB,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -24,86 +30,12 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-/// Default sparse ext4 image size in mebibytes (30 GiB).
-pub const DEFAULT_UNPACK_DISK_SIZE_MIB: u64 = 30_720;
-/// Maximum sparse ext4 image size computed automatically from OCI layer sizes (128 GiB).
-pub const MAX_AUTO_UNPACK_DISK_SIZE_MIB: u64 = 131_072;
-
-/// Compute the sparse ext4 virtual disk size in mebibytes from the sum of
-/// compressed OCI layer sizes (minimum 30 GiB, maximum 128 GiB).
-#[must_use]
-pub fn compute_unpack_disk_size_mib(total_compressed_layer_bytes: u64) -> u64 {
-    total_compressed_layer_bytes
-        .saturating_mul(6)
-        .div_ceil(1024 * 1024)
-        .saturating_add(4096)
-        .clamp(DEFAULT_UNPACK_DISK_SIZE_MIB, MAX_AUTO_UNPACK_DISK_SIZE_MIB)
-}
-/// Default ext4 volume label written by `mke2fs`.
-pub const DEFAULT_UNPACK_LABEL: &str = "local-sandbox";
-/// Default timeout for an air-gapped OCI unpacker microVM run.
-pub const DEFAULT_UNPACK_TIMEOUT: Duration = Duration::from_mins(2);
-/// Default vCPU count for the unpacker microVM.
-pub const DEFAULT_UNPACK_VCPUS: u16 = 2;
-/// Default memory in MiB for the unpacker microVM.
-pub const DEFAULT_UNPACK_MEMORY_MIB: u64 = 512;
-
 const UNPACK_PLAN_FILENAME: &str = "unpack-plan.json";
 const UNPACK_LAYERS_SHARE_TAG: &str = "oci-layers";
 const UNPACK_RESULT_CONSOLE_PREFIX: &str = "LOCAL_SANDBOX_UNPACK_RESULT=";
 const MIN_UNPACK_DISK_SIZE_MIB: u64 = 16;
 /// Upper bound on console log reads (exceeds `local-sandbox-vz`'s 4 MiB `BoundedConsoleLog` cap).
 const MAX_CONSOLE_LOG_READ_BYTES: u64 = 5 * 1024 * 1024;
-
-/// Compression codec for an OCI layer tarball (matches `guest-agent::unpacker::LayerCompression`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerCompression {
-    /// Detect compression from file magic bytes (gzip/zstd), else uncompressed tar.
-    #[default]
-    Auto,
-    /// Uncompressed tar stream.
-    None,
-    /// Gzip-compressed tar stream.
-    Gzip,
-    /// Zstd-compressed tar stream.
-    Zstd,
-}
-
-/// One host OCI layer file to unpack into the ext4 image.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OciLayerInput {
-    /// Host path to the layer tarball.
-    pub path: PathBuf,
-    /// Compression codec (`LayerCompression::Auto` inspects magic bytes).
-    pub compression: LayerCompression,
-}
-
-impl OciLayerInput {
-    /// Construct a layer input using automatic compression detection.
-    #[must_use]
-    pub fn auto(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            compression: LayerCompression::Auto,
-        }
-    }
-}
-
-/// Optional OCI runtime defaults persisted to `/etc/local-sandbox/oci-config.json`
-/// inside the unpacked ext4 rootfs.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct OciImageConfig {
-    /// OCI `USER` specification (`user`, `uid`, `user:group`, `uid:gid`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    /// OCI `WORKDIR` path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_dir: Option<String>,
-    /// OCI `ENV` entries formatted as `KEY=VALUE`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<String>,
-}
 
 /// Request to materialize ordered OCI tar layers into a pure ext4 disk image.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -156,26 +88,64 @@ impl UnpackOciRequest {
             timeout: DEFAULT_UNPACK_TIMEOUT,
         }
     }
+
+    /// Construct a VZ-specific request from a hypervisor-agnostic [`UnpackVmRequest`].
+    #[must_use]
+    pub fn from_vm_request(
+        vz_runner_binary: PathBuf,
+        kernel_path: PathBuf,
+        initrd_path: PathBuf,
+        request: UnpackVmRequest,
+    ) -> Self {
+        Self {
+            vz_runner_binary,
+            kernel_path,
+            initrd_path,
+            layers: request.layers,
+            oci_config: request.oci_config,
+            output_disk: request.output_disk,
+            disk_size_mib: request.disk_size_mib,
+            label: request.label,
+            vcpus: request.vcpus,
+            memory_mib: request.memory_mib,
+            timeout: request.timeout,
+        }
+    }
 }
 
-/// Report returned after an air-gapped OCI-to-ext4 unpack succeeds.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct UnpackOciReport {
-    /// Path of the materialized ext4 image.
-    pub output_disk: PathBuf,
-    /// Apparent file size of the sparse ext4 image in bytes.
-    pub disk_size_bytes: u64,
-    /// Number of OCI layers applied.
-    pub layers_applied: usize,
-    /// Total tar entries extracted inside the guest.
-    pub entries_extracted: u64,
-    /// Number of PAX `SCHILY.xattr.*` attributes observed.
-    pub xattrs_seen: u64,
-    /// Total host wall-clock duration in milliseconds.
-    pub elapsed_ms: u64,
-    /// OCI runtime config persisted into `/etc/local-sandbox/oci-config.json`, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oci_config: Option<OciImageConfig>,
+/// `Virtualization.framework` [`UnpackVmRunner`] backed by `local-sandbox-vz` + virtio-fs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VzUnpackVmRunner {
+    vz_runner_binary: PathBuf,
+    kernel_path: PathBuf,
+    initrd_path: PathBuf,
+}
+
+impl VzUnpackVmRunner {
+    /// Create a VZ unpacker runner bound to the specified runner binary, kernel, and initrd.
+    #[must_use]
+    pub const fn new(
+        vz_runner_binary: PathBuf,
+        kernel_path: PathBuf,
+        initrd_path: PathBuf,
+    ) -> Self {
+        Self {
+            vz_runner_binary,
+            kernel_path,
+            initrd_path,
+        }
+    }
+}
+
+impl UnpackVmRunner for VzUnpackVmRunner {
+    fn unpack(&self, request: UnpackVmRequest) -> SandboxResult<UnpackOciReport> {
+        unpack_oci_layers(UnpackOciRequest::from_vm_request(
+            self.vz_runner_binary.clone(),
+            self.kernel_path.clone(),
+            self.initrd_path.clone(),
+            request,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

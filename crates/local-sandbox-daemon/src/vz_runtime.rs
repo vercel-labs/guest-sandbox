@@ -265,7 +265,8 @@ pub async fn ensure_daemon_runtime_and_image(
         };
         let runner = needed
             .contains(&RuntimeComponent::VzRunner)
-            .then_some(report.immutable_vz_runner_path);
+            .then_some(report.immutable_vz_runner_path)
+            .flatten();
         let kernel = (!has_kernel_override(explicit_kernel, ENV_KERNEL, DEFAULT_KERNEL_FILENAME))
             .then_some(report.immutable_kernel_path);
         let initrd = (!has_kernel_override(explicit_initrd, ENV_INITRD, DEFAULT_INITRD_FILENAME))
