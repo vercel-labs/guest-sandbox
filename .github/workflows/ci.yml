@@ -53,6 +53,7 @@ jobs:
           - local-sandbox-protocol
           - local-sandbox-guest-agent
           - local-sandbox-vz
+          - local-sandbox-linux
           - local-sandbox-daemon
           - local-sandbox-cli
     steps:
@@ -68,6 +69,44 @@ jobs:
           cache-targets: false
       - name: Test
         run: cargo test -p "${{ matrix.package }}" --all-targets --jobs 1
+
+  linux-kvm-probe:
+    name: Linux KVM probe / integration
+    needs: rust-lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - name: Probe /dev/kvm and run local-sandbox doctor
+        id: kvm-probe
+        run: |
+          echo "=== Kernel & CPU ==="
+          uname -a
+          ls -la /dev/kvm 2>&1 || true
+          id
+          echo "=== local-sandbox doctor ==="
+          cargo run -p local-sandbox-cli -- doctor --json || true
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
+            echo "KVM is readable and writable on this runner."
+          elif [ -e /dev/kvm ]; then
+            echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::/dev/kvm exists on ubuntu-24.04 but current runner user lacks rw access."
+          else
+            echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::/dev/kvm is not exposed on this ubuntu-24.04 runner tier (nested KVM unavailable); skipping live KVM integration test."
+          fi
+      - name: Run gated Linux KVM integration test
+        if: steps.kvm-probe.outputs.kvm_ready == 'true'
+        run: cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
 
   rust:
     name: Rust

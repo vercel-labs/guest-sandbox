@@ -25,6 +25,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 local-sandbox-core = { path = "../local-sandbox-core" }
+local-sandbox-linux = { path = "../local-sandbox-linux" }
 local-sandbox-oci = { path = "../local-sandbox-oci" }
 local-sandbox-vz = { path = "../local-sandbox-vz" }
 serde.workspace = true

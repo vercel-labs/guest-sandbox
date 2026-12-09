@@ -1220,6 +1220,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "local-sandbox-core",
+ "local-sandbox-linux",
  "local-sandbox-oci",
  "local-sandbox-vz",
  "rustix",
@@ -1262,6 +1263,7 @@ dependencies = [
  "fs2",
  "libc",
  "local-sandbox-core",
+ "local-sandbox-linux",
  "local-sandbox-net",
  "local-sandbox-oci",
  "local-sandbox-scb",
@@ -1301,6 +1303,24 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zstd",
+]
+
+[[package]]
+name = "local-sandbox-linux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "local-sandbox-core",
+ "local-sandbox-net",
+ "local-sandbox-oci",
+ "local-sandbox-scb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

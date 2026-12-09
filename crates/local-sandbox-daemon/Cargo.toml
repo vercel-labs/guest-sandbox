@@ -18,6 +18,7 @@ flate2.workspace = true
 fs2.workspace = true
 libc.workspace = true
 local-sandbox-core = { path = "../local-sandbox-core" }
+local-sandbox-linux = { path = "../local-sandbox-linux" }
 local-sandbox-oci = { path = "../local-sandbox-oci" }
 local-sandbox-scb = { path = "../local-sandbox-scb" }
 local-sandbox-vz = { path = "../local-sandbox-vz" }

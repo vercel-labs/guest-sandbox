@@ -1,11 +1,14 @@
 //! Standalone HTTP daemon serving the `/v2/sandboxes` API.
 
+mod linux_runtime;
 mod sandbox_sdk;
 mod scb;
 mod startup;
 mod vz_runtime;
 
+pub use linux_runtime::{prepare_linux_runtime, LinuxRuntimeArtifacts};
 pub use local_sandbox_core::{network_policy_to_dial_policy, redacted_policy_to_dial_policy};
+pub use local_sandbox_linux::ENV_VMM_BINARY;
 pub use local_sandbox_vz::{ENV_INITRD, ENV_KERNEL, ENV_VZ_RUNNER};
 pub use vz_runtime::{prepare_vz_runtime, VzRuntimeArtifacts};
 
@@ -19,12 +22,18 @@ use axum::{
     Json, Router,
 };
 use fs2::FileExt;
+#[cfg(target_os = "macos")]
+use local_sandbox_core::SandboxArchitecture;
 use local_sandbox_core::{
     normalize_sandbox_identity, CommandId, CommandInfo, CommandStatus, CommandWait,
-    CreateSandboxRequest, SandboxArchitecture, SandboxError, SandboxErrorCode, SandboxId,
-    SandboxInfo, SandboxProvider, SandboxResult, SandboxStatus, SANDBOX_SERVICE_GUEST_PORT,
+    CreateSandboxRequest, SandboxError, SandboxErrorCode, SandboxId, SandboxInfo, SandboxProvider,
+    SandboxResult, SandboxStatus, SANDBOX_SERVICE_GUEST_PORT,
 };
-use local_sandbox_vz::{check_legacy_vfkit_env, VzConfig, VzProvider};
+#[cfg(target_os = "linux")]
+use local_sandbox_linux::{LinuxConfig, LinuxProvider};
+use local_sandbox_vz::check_legacy_vfkit_env;
+#[cfg(target_os = "macos")]
+use local_sandbox_vz::{VzConfig, VzProvider};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -67,11 +76,13 @@ pub struct DaemonConfig {
     /// Path to the base pure-OCI ext4 disk image cloned and verified for this instance.
     /// When `None`, the pinned default `node24` ext4 image is used (and auto-pulled if absent).
     pub image: Option<PathBuf>,
-    /// Optional explicit path to a protocol-1 `local-sandbox-vz` Swift runner binary.
+    /// Optional explicit path to a protocol-1 `local-sandbox-vz` Swift runner binary (macOS).
     pub vz_runner: Option<PathBuf>,
-    /// Optional explicit path to the guest Linux kernel (`vmlinux-arm64`).
+    /// Optional explicit path to a Linux Firecracker VMM binary (Linux).
+    pub vmm_binary: Option<PathBuf>,
+    /// Optional explicit path to the guest Linux kernel (`vmlinux-<arch>`).
     pub kernel: Option<PathBuf>,
-    /// Optional explicit path to the guest initramfs (`initrd-arm64.cpio.gz`).
+    /// Optional explicit path to the guest initramfs (`initrd-<arch>.cpio.gz`).
     pub initrd: Option<PathBuf>,
     /// Disable automatic GHCR downloads of missing runtime/base-image artifacts.
     pub offline: bool,
@@ -325,8 +336,8 @@ impl DaemonState {
     }
 }
 
-/// Run a standalone `Virtualization.framework`-backed daemon until `shutdown`
-/// completes and all owned sandboxes have been stopped cleanly.
+/// Run a standalone VM-backed daemon (`VzProvider` on macOS, `LinuxProvider` on Linux)
+/// until `shutdown` completes and all owned sandboxes have been stopped cleanly.
 pub async fn run<F>(config: DaemonConfig, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -341,6 +352,13 @@ where
         .map(|path| {
             path.canonicalize()
                 .context("resolve local-sandbox-vz runner")
+        })
+        .transpose()?;
+    let vmm_binary = config
+        .vmm_binary
+        .map(|path| {
+            path.canonicalize()
+                .context("resolve firecracker VMM binary")
         })
         .transpose()?;
     let kernel = config
@@ -365,6 +383,7 @@ where
     let result = run_owned(
         explicit_image,
         vz_runner,
+        vmm_binary,
         kernel,
         initrd,
         config.offline,
@@ -514,6 +533,7 @@ fn remove_cancelled_startup(instance: &FsPath) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 async fn ensure_runtime_and_image_with_cancel(
     explicit_image: Option<&FsPath>,
     vz_runner: Option<&FsPath>,
@@ -539,6 +559,7 @@ async fn ensure_runtime_and_image_with_cancel(
     Ok(prep)
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 async fn check_vz_and_network(
     instance: &FsPath,
@@ -599,8 +620,151 @@ async fn check_vz_and_network(
     Ok((vz, runtime_artifacts, network_helper_json))
 }
 
+#[cfg(target_os = "linux")]
+async fn ensure_linux_runtime_and_image_with_cancel(
+    explicit_image: Option<&FsPath>,
+    vmm_binary: Option<&FsPath>,
+    kernel: Option<&FsPath>,
+    initrd: Option<&FsPath>,
+    offline: bool,
+    startup: &Startup,
+) -> anyhow::Result<linux_runtime::LinuxDaemonRuntimePrep> {
+    let runtime_pull_phase = startup.phase("ensure_runtime_artifacts")?;
+    let cancel_token = startup.cancellation();
+    let ensure_future = linux_runtime::ensure_linux_daemon_runtime_and_image(
+        explicit_image,
+        vmm_binary,
+        kernel,
+        initrd,
+        offline,
+    );
+    let prep = tokio::select! {
+        () = cancel_token.cancelled() => return Err(StartupCancelled.into()),
+        res = ensure_future => res?,
+    };
+    runtime_pull_phase.complete()?;
+    Ok(prep)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn check_linux_and_network(
+    instance: &FsPath,
+    pinned_image: PathBuf,
+    vmm_binary: Option<PathBuf>,
+    cached_vmm_binary: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    cached_kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    cached_initrd: Option<PathBuf>,
+    offline: bool,
+    startup: &Startup,
+) -> anyhow::Result<(LinuxConfig, linux_runtime::LinuxRuntimeArtifacts, Value)> {
+    let runtime_phase = startup.phase("check_linux_runtime")?;
+    let guests_dir = instance.join("guests");
+    let check_dir = guests_dir.clone();
+    let runtime_artifacts = tokio::task::spawn_blocking(move || {
+        linux_runtime::prepare_linux_runtime_with_cached_paths(
+            vmm_binary,
+            cached_vmm_binary,
+            kernel,
+            cached_kernel,
+            initrd,
+            cached_initrd,
+            &check_dir,
+        )
+    })
+    .await??;
+    startup.check_cancelled()?;
+    runtime_phase.complete()?;
+
+    let linux = LinuxConfig {
+        root_dir: guests_dir,
+        base_image_path: pinned_image,
+        vmm_binary: runtime_artifacts.vmm_binary.clone(),
+        kernel_path: runtime_artifacts.kernel.clone(),
+        initrd_path: runtime_artifacts.initrd.clone(),
+        offline,
+        initial_deny_all: true,
+        credential_broker: true,
+        command_deadlines: true,
+        host_service_tcp_ports: Vec::new(),
+        ..LinuxConfig::default()
+    };
+
+    let network_phase = startup.phase("check_networking")?;
+    startup.check_cancelled()?;
+    let network_helper_json = json!({
+        "source": "in_process_smoltcp",
+        "transport": "vsock_frames",
+    });
+    network_phase.complete()?;
+
+    Ok((linux, runtime_artifacts, network_helper_json))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_owned(
+    explicit_image: Option<PathBuf>,
+    vz_runner: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    offline: bool,
+    instance: PathBuf,
+    startup: Startup,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = vmm_binary;
+        run_owned_macos(
+            explicit_image,
+            vz_runner,
+            kernel,
+            initrd,
+            offline,
+            instance,
+            startup,
+        )
+        .await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = vz_runner;
+        run_owned_linux(
+            explicit_image,
+            vmm_binary,
+            kernel,
+            initrd,
+            offline,
+            instance,
+            startup,
+        )
+        .await
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (
+            explicit_image,
+            vz_runner,
+            vmm_binary,
+            kernel,
+            initrd,
+            offline,
+            instance,
+            startup,
+        );
+        anyhow::bail!(
+            "VM-backed local-sandbox daemon is only supported on macOS and Linux (current OS: {}); \
+             use `--in-memory` for API testing",
+            std::env::consts::OS
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn run_owned_macos(
     explicit_image: Option<PathBuf>,
     vz_runner: Option<PathBuf>,
     kernel: Option<PathBuf>,
@@ -678,6 +842,108 @@ async fn run_owned(
                 "source": runtime_artifacts.vz_runner_source,
                 "build": runtime_artifacts.vz_runner_build,
             },
+        }),
+    )?;
+    listener_phase.complete()?;
+    write_owner(&instance, "running", Some(&endpoint))?;
+    println!(
+        "{}",
+        json!({
+            "event": "local-sandbox-daemon-ready",
+            "endpoint": endpoint,
+            "config": config_path,
+            "imageDigest": image_digest,
+            "pid": std::process::id(),
+        })
+    );
+    serve_owned(
+        listener,
+        state,
+        token,
+        Some(instance),
+        startup.cancellation().cancelled_owned(),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_owned_linux(
+    explicit_image: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    offline: bool,
+    instance: PathBuf,
+    startup: Startup,
+) -> anyhow::Result<()> {
+    let prep = ensure_linux_runtime_and_image_with_cancel(
+        explicit_image.as_deref(),
+        vmm_binary.as_deref(),
+        kernel.as_deref(),
+        initrd.as_deref(),
+        offline,
+        &startup,
+    )
+    .await?;
+    let image = prep.image_path;
+    let expected_image_sha256 = prep.expected_image_sha256;
+
+    let image_startup = startup.clone();
+    let image_instance = instance.clone();
+    let (pinned_image, image_digest) = tokio::task::spawn_blocking(move || {
+        startup::prepare_image_with_expected(
+            &image,
+            &image_instance,
+            expected_image_sha256.as_deref(),
+            &image_startup,
+        )
+    })
+    .await??;
+    verify_instance_identity(&instance, &image_digest)?;
+
+    let (linux, runtime_artifacts, network_helper_json) = check_linux_and_network(
+        &instance,
+        pinned_image,
+        vmm_binary,
+        prep.cached_vmm_binary,
+        kernel,
+        prep.cached_kernel,
+        initrd,
+        prep.cached_initrd,
+        offline,
+        &startup,
+    )
+    .await?;
+
+    let listener_phase = startup.phase("start_listener")?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind daemon HTTP listener")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let state = DaemonState::new(LinuxProvider::open(linux).context("open linux kvm provider")?)
+        .with_metadata(DaemonMetadata {
+            image_digest: Some(image_digest.clone()),
+        });
+    let config_path = instance.join("runtime.json");
+    replace_private(
+        &config_path,
+        &json!({
+            "endpoint": endpoint,
+            "token": token,
+            "instanceDir": instance,
+            "imageDigest": image_digest,
+            "networkHelper": network_helper_json,
+            "firecracker": {
+                "source": runtime_artifacts.vmm_binary_source,
+                "version": runtime_artifacts.firecracker_version,
+            },
+            "reflink": runtime_artifacts.doctor_report.reflink_status,
         }),
     )?;
     listener_phase.complete()?;

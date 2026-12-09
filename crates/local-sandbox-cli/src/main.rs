@@ -1,5 +1,6 @@
 //! local-sandbox command-line interface.
 
+mod doctor;
 mod grants;
 mod image_bundle;
 mod runtime_image;
@@ -12,14 +13,27 @@ use local_sandbox_core::{
     ReadFileRequest, SandboxArchitecture, SandboxId, SandboxInfo, SandboxProvider, SandboxStatus,
     WriteFilesRequest,
 };
+#[cfg(target_os = "linux")]
+use local_sandbox_linux::{
+    check_linux_host_readiness, default_sandboxes_dir, host_native_architecture,
+    probe_firecracker_version, unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig,
+    LinuxImageResolver, LinuxProvider, UnpackOciRequest as LinuxUnpackOciRequest,
+    DEFAULT_VMM_BINARY_FILENAME,
+};
+use local_sandbox_linux::{default_initrd_filename, default_kernel_filename, ENV_VMM_BINARY};
 use local_sandbox_oci::{OciClientConfig, RuntimeComponent, RuntimeInstallPaths, RuntimeInstaller};
+#[cfg(any(target_os = "macos", test))]
+use local_sandbox_vz::DEFAULT_VZ_RUNNER_FILENAME;
 use local_sandbox_vz::{
-    check_legacy_vfkit_env, default_base_image_path, default_images_dir, default_runtime_dir,
-    is_default_image_alias, query_vz_capabilities, unpack_oci_layers, validate_ext4_disk_image,
-    OciImageConfig, OciLayerInput, UnpackOciRequest, VzConfig, VzImageResolver, VzProvider,
-    DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_INITRD_FILENAME, DEFAULT_KERNEL_FILENAME,
-    DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL, DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE,
-    ENV_INITRD, ENV_KERNEL, ENV_VZ_RUNNER,
+    check_legacy_vfkit_env, default_images_dir, default_runtime_dir, is_default_image_alias,
+    validate_ext4_disk_image, OciImageConfig, OciLayerInput, DEFAULT_BASE_IMAGE_FILENAME,
+    DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL,
+    ENV_VZ_RUNNER,
+};
+#[cfg(target_os = "macos")]
+use local_sandbox_vz::{
+    default_base_image_path, query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
+    UnpackOciRequest as VzUnpackOciRequest, VzConfig, VzImageResolver, VzProvider,
 };
 use std::{
     path::PathBuf,
@@ -41,11 +55,16 @@ struct Args {
 enum Command {
     /// Print CLI and contract health.
     Health,
-    /// Query native macOS `Virtualization.framework` capabilities from `local-sandbox-vz`.
+    /// Check host virtualization, storage, and runtime cache readiness (macOS and Linux).
+    Doctor(doctor::DoctorArgs),
+    /// Query host virtualization capabilities (`Virtualization.framework` on macOS, KVM Firecracker on Linux).
     Capabilities {
-        /// Optional explicit path to the `local-sandbox-vz` Swift runner binary.
+        /// Optional explicit path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
+        /// Optional explicit path to the Firecracker VMM binary (Linux).
+        #[arg(long, env = ENV_VMM_BINARY)]
+        vmm_binary: Option<PathBuf>,
     },
     /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `node24`).
     Runtime {
@@ -125,53 +144,62 @@ enum ImageCommand {
         /// Optional OCI `ENV` entries (`KEY=VALUE`, repeatable).
         #[arg(long = "env")]
         envs: Vec<String>,
-        /// Path to the guest Linux kernel (`vmlinux-arm64`).
+        /// Path to the guest Linux kernel (`vmlinux-<arch>`).
         #[arg(long, env = ENV_KERNEL)]
         kernel: Option<PathBuf>,
-        /// Path to the guest initramfs (`initrd-arm64.cpio.gz`).
+        /// Path to the guest initramfs (`initrd-<arch>.cpio.gz`).
         #[arg(long, env = ENV_INITRD)]
         initrd: Option<PathBuf>,
-        /// Path to the `local-sandbox-vz` Swift runner binary.
+        /// Path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
+        /// Path to the Firecracker VMM binary (Linux).
+        #[arg(long, env = ENV_VMM_BINARY)]
+        vmm_binary: Option<PathBuf>,
         /// Timeout in seconds for the air-gapped unpacker microVM.
         #[arg(long, default_value_t = 120)]
         timeout_secs: u64,
     },
-    /// Validate an ext4 disk image superblock and optionally run a live VZ boot smoke check.
+    /// Validate an ext4 disk image superblock and optionally run a live VM boot smoke check.
     Check {
         /// Path to the pure ext4 disk image to validate. Defaults to `~/.cache/local-sandbox/images/default.ext4`.
         #[arg(long)]
         image: Option<PathBuf>,
-        /// Also boot a live `VzProvider` sandbox to verify command execution and file I/O.
+        /// Also boot a live sandbox to verify command execution and file I/O.
         #[arg(long)]
         boot: bool,
-        /// Path to the guest Linux kernel (`vmlinux-arm64`), used with `--boot`.
+        /// Path to the guest Linux kernel (`vmlinux-<arch>`), used with `--boot`.
         #[arg(long, env = ENV_KERNEL)]
         kernel: Option<PathBuf>,
-        /// Path to the guest initramfs (`initrd-arm64.cpio.gz`), used with `--boot`.
+        /// Path to the guest initramfs (`initrd-<arch>.cpio.gz`), used with `--boot`.
         #[arg(long, env = ENV_INITRD)]
         initrd: Option<PathBuf>,
-        /// Path to the `local-sandbox-vz` Swift runner binary, used with `--boot`.
+        /// Path to the `local-sandbox-vz` Swift runner binary (macOS), used with `--boot`.
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
+        /// Path to the Firecracker VMM binary (Linux), used with `--boot`.
+        #[arg(long, env = ENV_VMM_BINARY)]
+        vmm_binary: Option<PathBuf>,
     },
     /// Pull and unpack an OCI image into the local disk cache (`~/.cache/local-sandbox/images/oci/`).
     Pull {
         /// OCI image reference (for example `alpine:3.21` or `ghcr.io/org/img:tag`).
         image: String,
-        /// Target architecture (`arm64` or `amd64`). Defaults to `arm64` (falling back to `amd64` with Rosetta).
+        /// Target architecture (`arm64` or `amd64`). Defaults to the host native architecture.
         #[arg(long)]
         arch: Option<String>,
-        /// Path to the guest Linux kernel (`vmlinux-arm64`).
+        /// Path to the guest Linux kernel (`vmlinux-<arch>`).
         #[arg(long, env = ENV_KERNEL)]
         kernel: Option<PathBuf>,
-        /// Path to the guest initramfs (`initrd-arm64.cpio.gz`).
+        /// Path to the guest initramfs (`initrd-<arch>.cpio.gz`).
         #[arg(long, env = ENV_INITRD)]
         initrd: Option<PathBuf>,
-        /// Path to the `local-sandbox-vz` Swift runner binary.
+        /// Path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
+        /// Path to the Firecracker VMM binary (Linux).
+        #[arg(long, env = ENV_VMM_BINARY)]
+        vmm_binary: Option<PathBuf>,
     },
     /// List cached OCI ext4 images under `~/.cache/local-sandbox/images/oci/`.
     Ls {
@@ -214,19 +242,13 @@ async fn main() -> anyhow::Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
-        Command::Capabilities { vz_runner } => {
+        Command::Doctor(doctor_args) => doctor::run(&doctor_args)?,
+        Command::Capabilities {
+            vz_runner,
+            vmm_binary,
+        } => {
             check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            let runner = resolve_or_pull_runtime_file(
-                vz_runner,
-                DEFAULT_VZ_RUNNER_FILENAME,
-                "--vz-runner",
-                RuntimeComponent::VzRunner,
-                offline,
-            )
-            .await?;
-            let caps = query_vz_capabilities(&runner)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            println!("{}", serde_json::to_string_pretty(&caps)?);
+            run_capabilities_command(vz_runner, vmm_binary, offline).await?;
         }
         Command::Runtime { command } => run_runtime_command(command, offline).await?,
         Command::Image { command } => run_image_command(command, offline).await?,
@@ -235,6 +257,78 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+async fn run_capabilities_command(
+    vz_runner: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
+    offline: bool,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = vmm_binary;
+        let runner = resolve_or_pull_runtime_file(
+            vz_runner,
+            DEFAULT_VZ_RUNNER_FILENAME,
+            "--vz-runner",
+            RuntimeComponent::VzRunner,
+            offline,
+        )
+        .await?;
+        let caps =
+            query_vz_capabilities(&runner).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        println!("{}", serde_json::to_string_pretty(&caps)?);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = vz_runner;
+        let doctor_report = check_linux_host_readiness(&default_sandboxes_dir());
+        let vmm_path = if let Ok(path) = resolve_or_pull_runtime_file(
+            vmm_binary,
+            DEFAULT_VMM_BINARY_FILENAME,
+            "--vmm-binary",
+            RuntimeComponent::Firecracker,
+            offline,
+        )
+        .await
+        {
+            Some(path)
+        } else {
+            let cached = local_sandbox_linux::default_vmm_binary_path();
+            cached.is_file().then_some(cached)
+        };
+        let firecracker_version = vmm_path
+            .as_deref()
+            .and_then(|p| probe_firecracker_version(p).ok());
+        let provider = LinuxProvider::new(LinuxConfig::default());
+        let caps = provider
+            .capabilities()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": caps.provider,
+                "architectures": caps.architectures,
+                "features": caps.features,
+                "kvm": doctor_report.kvm_status,
+                "reflink": doctor_report.reflink_status,
+                "isWsl": doctor_report.is_wsl,
+                "vmmBinary": vmm_path,
+                "firecrackerVersion": firecracker_version,
+            }))?
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (vz_runner, vmm_binary, offline);
+        bail!(
+            "local-sandbox capabilities is supported on macOS and Linux (current OS: {})",
+            std::env::consts::OS
+        );
+    }
 }
 
 async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::Result<()> {
@@ -263,6 +357,7 @@ async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Result<()> {
     check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     match command {
@@ -277,51 +372,117 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             kernel,
             initrd,
             vz_runner,
+            vmm_binary,
             timeout_secs,
         } => {
             validate_env_entries(&envs)?;
-            let runner = resolve_or_pull_runtime_file(
-                vz_runner,
-                DEFAULT_VZ_RUNNER_FILENAME,
-                "--vz-runner",
-                RuntimeComponent::VzRunner,
-                offline,
-            )
-            .await?;
-            let kernel = resolve_or_pull_runtime_file(
-                kernel,
-                DEFAULT_KERNEL_FILENAME,
-                "--kernel",
-                RuntimeComponent::Kernel,
-                offline,
-            )
-            .await?;
-            let initrd = resolve_or_pull_runtime_file(
-                initrd,
-                DEFAULT_INITRD_FILENAME,
-                "--initrd",
-                RuntimeComponent::Kernel,
-                offline,
-            )
-            .await?;
             let oci_config = build_oci_config(user, workdir, envs);
+            let layer_inputs: Vec<OciLayerInput> =
+                layers.into_iter().map(OciLayerInput::auto).collect();
+            let timeout = Duration::from_secs(timeout_secs);
 
-            let mut request = UnpackOciRequest::new(
-                runner,
-                kernel,
-                initrd,
-                layers.into_iter().map(OciLayerInput::auto).collect(),
-                output,
-            );
-            request.disk_size_mib = disk_size_mib;
-            request.label = Some(label);
-            request.oci_config = oci_config;
-            request.timeout = Duration::from_secs(timeout_secs);
+            #[cfg(target_os = "macos")]
+            let report = {
+                let _ = vmm_binary;
+                let runner = resolve_or_pull_runtime_file(
+                    vz_runner,
+                    DEFAULT_VZ_RUNNER_FILENAME,
+                    "--vz-runner",
+                    RuntimeComponent::VzRunner,
+                    offline,
+                )
+                .await?;
+                let kernel = resolve_or_pull_runtime_file(
+                    kernel,
+                    default_kernel_filename(),
+                    "--kernel",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
+                let initrd = resolve_or_pull_runtime_file(
+                    initrd,
+                    default_initrd_filename(),
+                    "--initrd",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
 
-            let report = tokio::task::spawn_blocking(move || unpack_oci_layers(request))
-                .await
-                .context("join OCI unpacker task")?
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                let mut request =
+                    VzUnpackOciRequest::new(runner, kernel, initrd, layer_inputs, output);
+                request.disk_size_mib = disk_size_mib;
+                request.label = Some(label);
+                request.oci_config = oci_config;
+                request.timeout = timeout;
+
+                tokio::task::spawn_blocking(move || vz_unpack_oci_layers(request))
+                    .await
+                    .context("join OCI unpacker task")?
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            };
+
+            #[cfg(target_os = "linux")]
+            let report = {
+                let _ = vz_runner;
+                let vmm = resolve_or_pull_runtime_file(
+                    vmm_binary,
+                    DEFAULT_VMM_BINARY_FILENAME,
+                    "--vmm-binary",
+                    RuntimeComponent::Firecracker,
+                    offline,
+                )
+                .await?;
+                let kernel = resolve_or_pull_runtime_file(
+                    kernel,
+                    default_kernel_filename(),
+                    "--kernel",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
+                let initrd = resolve_or_pull_runtime_file(
+                    initrd,
+                    default_initrd_filename(),
+                    "--initrd",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
+
+                let mut request =
+                    LinuxUnpackOciRequest::new(vmm, kernel, initrd, layer_inputs, output);
+                request.disk_size_mib = disk_size_mib;
+                request.label = Some(label);
+                request.oci_config = oci_config;
+                request.timeout = timeout;
+
+                tokio::task::spawn_blocking(move || linux_unpack_oci_layers(request))
+                    .await
+                    .context("join Firecracker OCI unpacker task")?
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            };
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let report: local_sandbox_oci::UnpackOciReport = {
+                let _ = (
+                    layer_inputs,
+                    output,
+                    disk_size_mib,
+                    label,
+                    oci_config,
+                    kernel,
+                    initrd,
+                    vz_runner,
+                    vmm_binary,
+                    timeout,
+                );
+                bail!(
+                    "OCI image unpack requires macOS or Linux (current OS: {})",
+                    std::env::consts::OS
+                );
+            };
+
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ImageCommand::Check {
@@ -330,8 +491,10 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             kernel,
             initrd,
             vz_runner,
+            vmm_binary,
         } => {
-            run_image_check_command(image, boot, kernel, initrd, vz_runner, offline).await?;
+            run_image_check_command(image, boot, kernel, initrd, vz_runner, vmm_binary, offline)
+                .await?;
         }
         ImageCommand::Pull {
             image,
@@ -339,18 +502,35 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             kernel,
             initrd,
             vz_runner,
+            vmm_binary,
         } => {
-            run_image_pull_command(image, arch, kernel, initrd, vz_runner, offline).await?;
+            run_image_pull_command(image, arch, kernel, initrd, vz_runner, vmm_binary, offline)
+                .await?;
         }
         ImageCommand::Ls { json } => run_image_ls_command(json, offline)?,
         ImageCommand::Rm { target } => {
-            let resolver = VzImageResolver::from_config(&VzConfig {
+            #[cfg(target_os = "macos")]
+            let report = VzImageResolver::from_config(&VzConfig {
                 offline,
                 ..VzConfig::default()
-            });
-            let report = resolver
-                .remove_image(&target)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            })
+            .remove_image(&target)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+            #[cfg(target_os = "linux")]
+            let report = LinuxImageResolver::from_config(&LinuxConfig {
+                offline,
+                ..LinuxConfig::default()
+            })
+            .remove_image(&target)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let report: local_sandbox_oci::RemovedImageReport = {
+                let _ = target;
+                bail!("image rm requires macOS or Linux");
+            };
+
             println!(
                 "removed tags={} digests={} freed={}",
                 report.removed_tags.len(),
@@ -362,18 +542,23 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_image_pull_command(
     image: String,
     arch: Option<String>,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     vz_runner: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
     offline: bool,
 ) -> anyhow::Result<()> {
     let requested_arch = parse_cli_architecture(arch.as_deref())?;
+    let native_arch = local_sandbox_linux::host_native_architecture();
     if is_default_image_alias(&image) {
-        if requested_arch == Some(SandboxArchitecture::X86_64) {
-            bail!("default node24 runtime image only supports arm64");
+        if let Some(req) = requested_arch {
+            if req != native_arch {
+                bail!("default node24 runtime image only supports {native_arch:?} on this host");
+            }
         }
         let installer = cli_runtime_installer()?;
         let report = installer
@@ -386,52 +571,107 @@ async fn run_image_pull_command(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "image": "vercel/sandbox/node:24",
-                "architecture": SandboxArchitecture::Arm64,
+                "architecture": native_arch,
                 "diskPath": report.default_image_path,
                 "defaultCwd": serde_json::Value::Null,
             }))?
         );
         return Ok(());
     }
-    let runner = resolve_or_pull_runtime_file(
-        vz_runner,
-        DEFAULT_VZ_RUNNER_FILENAME,
-        "--vz-runner",
-        RuntimeComponent::VzRunner,
-        offline,
-    )
-    .await?;
-    let kernel = resolve_or_pull_runtime_file(
-        kernel,
-        DEFAULT_KERNEL_FILENAME,
-        "--kernel",
-        RuntimeComponent::Kernel,
-        offline,
-    )
-    .await?;
-    let initrd = resolve_or_pull_runtime_file(
-        initrd,
-        DEFAULT_INITRD_FILENAME,
-        "--initrd",
-        RuntimeComponent::Kernel,
-        offline,
-    )
-    .await?;
-    let allow_amd64 = query_vz_capabilities(&runner).is_ok_and(|c| c.rosetta_available);
-    let resolver = VzImageResolver::new(
-        default_images_dir(),
-        default_base_image_path(),
-        runner,
-        kernel,
-        initrd,
-        offline,
-        allow_amd64,
-        OciClientConfig::default(),
-    );
-    let pulled = resolver
-        .pull_image(&image, requested_arch)
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    #[cfg(target_os = "macos")]
+    let pulled = {
+        let _ = vmm_binary;
+        let runner = resolve_or_pull_runtime_file(
+            vz_runner,
+            DEFAULT_VZ_RUNNER_FILENAME,
+            "--vz-runner",
+            RuntimeComponent::VzRunner,
+            offline,
+        )
+        .await?;
+        let kernel = resolve_or_pull_runtime_file(
+            kernel,
+            default_kernel_filename(),
+            "--kernel",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let initrd = resolve_or_pull_runtime_file(
+            initrd,
+            default_initrd_filename(),
+            "--initrd",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let allow_amd64 = query_vz_capabilities(&runner).is_ok_and(|c| c.rosetta_available);
+        let resolver = VzImageResolver::new(
+            default_images_dir(),
+            default_base_image_path(),
+            runner,
+            kernel,
+            initrd,
+            offline,
+            allow_amd64,
+            OciClientConfig::default(),
+        );
+        resolver
+            .pull_image(&image, requested_arch)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    };
+
+    #[cfg(target_os = "linux")]
+    let pulled = {
+        let _ = vz_runner;
+        let vmm = resolve_or_pull_runtime_file(
+            vmm_binary,
+            DEFAULT_VMM_BINARY_FILENAME,
+            "--vmm-binary",
+            RuntimeComponent::Firecracker,
+            offline,
+        )
+        .await?;
+        let kernel = resolve_or_pull_runtime_file(
+            kernel,
+            default_kernel_filename(),
+            "--kernel",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let initrd = resolve_or_pull_runtime_file(
+            initrd,
+            default_initrd_filename(),
+            "--initrd",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let resolver = LinuxImageResolver::new(
+            default_images_dir(),
+            local_sandbox_linux::default_base_image_path(),
+            vmm,
+            kernel,
+            initrd,
+            host_native_architecture(),
+            offline,
+            OciClientConfig::default(),
+        );
+        resolver
+            .pull_image(&image, requested_arch)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let pulled: local_sandbox_core::runtime::ResolvedSandboxImage = {
+        let _ = (image, kernel, initrd, vz_runner, vmm_binary, offline);
+        bail!("image pull requires macOS or Linux");
+    };
+
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -445,13 +685,27 @@ async fn run_image_pull_command(
 }
 
 fn run_image_ls_command(json: bool, offline: bool) -> anyhow::Result<()> {
-    let resolver = VzImageResolver::from_config(&VzConfig {
+    #[cfg(target_os = "macos")]
+    let entries = VzImageResolver::from_config(&VzConfig {
         offline,
         ..VzConfig::default()
-    });
-    let entries = resolver
-        .list_images()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    })
+    .list_images()
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    #[cfg(target_os = "linux")]
+    let entries = LinuxImageResolver::from_config(&LinuxConfig {
+        offline,
+        ..LinuxConfig::default()
+    })
+    .list_images()
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let entries: Vec<local_sandbox_oci::CachedImageEntry> = {
+        let _ = offline;
+        bail!("image ls requires macOS or Linux");
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&entries)?);
         return Ok(());
@@ -531,6 +785,7 @@ async fn run_image_check_command(
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     vz_runner: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
     offline: bool,
 ) -> anyhow::Result<()> {
     let image_path = if let Some(path) = image {
@@ -553,31 +808,69 @@ async fn run_image_check_command(
     validate_ext4_disk_image(&image_path).map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     if boot {
-        let runner = resolve_or_pull_runtime_file(
-            vz_runner,
-            DEFAULT_VZ_RUNNER_FILENAME,
-            "--vz-runner",
-            RuntimeComponent::VzRunner,
-            offline,
-        )
-        .await?;
-        let kernel = resolve_or_pull_runtime_file(
-            kernel,
-            DEFAULT_KERNEL_FILENAME,
-            "--kernel",
-            RuntimeComponent::Kernel,
-            offline,
-        )
-        .await?;
-        let initrd = resolve_or_pull_runtime_file(
-            initrd,
-            DEFAULT_INITRD_FILENAME,
-            "--initrd",
-            RuntimeComponent::Kernel,
-            offline,
-        )
-        .await?;
-        run_boot_smoke_check(&image_path, runner, kernel, initrd).await?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = vmm_binary;
+            let runner = resolve_or_pull_runtime_file(
+                vz_runner,
+                DEFAULT_VZ_RUNNER_FILENAME,
+                "--vz-runner",
+                RuntimeComponent::VzRunner,
+                offline,
+            )
+            .await?;
+            let kernel = resolve_or_pull_runtime_file(
+                kernel,
+                default_kernel_filename(),
+                "--kernel",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            let initrd = resolve_or_pull_runtime_file(
+                initrd,
+                default_initrd_filename(),
+                "--initrd",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            run_boot_smoke_check_macos(&image_path, runner, kernel, initrd).await?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = vz_runner;
+            let vmm = resolve_or_pull_runtime_file(
+                vmm_binary,
+                DEFAULT_VMM_BINARY_FILENAME,
+                "--vmm-binary",
+                RuntimeComponent::Firecracker,
+                offline,
+            )
+            .await?;
+            let kernel = resolve_or_pull_runtime_file(
+                kernel,
+                default_kernel_filename(),
+                "--kernel",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            let initrd = resolve_or_pull_runtime_file(
+                initrd,
+                default_initrd_filename(),
+                "--initrd",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            run_boot_smoke_check_linux(&image_path, vmm, kernel, initrd).await?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (kernel, initrd, vz_runner, vmm_binary);
+            bail!("image boot check requires Apple Silicon macOS or Linux with KVM");
+        }
     }
 
     println!(
@@ -661,7 +954,7 @@ async fn resolve_or_pull_runtime_file(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let immutable = match component {
         RuntimeComponent::Kernel => {
-            if filename == DEFAULT_KERNEL_FILENAME {
+            if filename == default_kernel_filename() {
                 report.immutable_kernel_path
             } else {
                 report.immutable_initrd_path
@@ -713,13 +1006,14 @@ fn resolve_runtime_file(
     )
 }
 
-async fn run_boot_smoke_check(
+#[cfg(target_os = "macos")]
+async fn run_boot_smoke_check_macos(
     image: &std::path::Path,
     vz_runner: PathBuf,
     kernel: PathBuf,
     initrd: PathBuf,
 ) -> anyhow::Result<()> {
-    if std::env::consts::OS != "macos" || std::env::consts::ARCH != "aarch64" {
+    if std::env::consts::ARCH != "aarch64" {
         bail!("image boot check requires Apple Silicon macOS");
     }
 
@@ -760,8 +1054,52 @@ async fn run_boot_smoke_check(
     }
 }
 
-async fn run_sandbox_smoke_probes(
-    provider: &VzProvider,
+#[cfg(target_os = "linux")]
+async fn run_boot_smoke_check_linux(
+    image: &std::path::Path,
+    vmm_binary: PathBuf,
+    kernel: PathBuf,
+    initrd: PathBuf,
+) -> anyhow::Result<()> {
+    let temp_root = tempfile::Builder::new()
+        .prefix("local-sandbox-image-check-")
+        .tempdir()
+        .context("create temporary image check directory")?;
+    let provider = LinuxProvider::open(LinuxConfig {
+        root_dir: temp_root.path().to_path_buf(),
+        vmm_binary,
+        kernel_path: kernel,
+        initrd_path: initrd,
+        base_image_path: image.to_path_buf(),
+        ..LinuxConfig::default()
+    })
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    .context("open LinuxProvider for image check")?;
+
+    let sandbox = provider
+        .create_sandbox(CreateSandboxRequest {
+            architecture: Some(host_native_architecture()),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("boot Firecracker sandbox for image check")?;
+
+    let check_result = run_sandbox_smoke_probes(&provider, sandbox.id).await;
+    let delete_result = provider
+        .delete_sandbox(sandbox.id)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()));
+    match (check_result, delete_result) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(check_err), _) => Err(check_err),
+        (Ok(()), Err(delete_err)) => Err(delete_err.context("delete image check sandbox")),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_sandbox_smoke_probes<P: SandboxProvider>(
+    provider: &P,
     sandbox_id: SandboxId,
 ) -> anyhow::Result<()> {
     let cmd = provider
@@ -953,6 +1291,62 @@ mod tests {
             Command::Runtime {
                 command: RuntimeCommand::Pull { only, .. }
             } if only == vec![RuntimeComponentArg::Firecracker]
+        ));
+    }
+
+    #[test]
+    fn parses_doctor_and_linux_vmm_binary_cli_args() {
+        let doc = Args::try_parse_from([
+            "local-sandbox",
+            "doctor",
+            "--json",
+            "--data-dir",
+            "/tmp/sbx",
+        ])
+        .unwrap();
+        assert!(matches!(
+            doc.command,
+            Command::Doctor(doctor::DoctorArgs {
+                json: true,
+                data_dir: Some(ref dir),
+            }) if dir == std::path::Path::new("/tmp/sbx")
+        ));
+
+        let caps = Args::try_parse_from([
+            "local-sandbox",
+            "capabilities",
+            "--vmm-binary",
+            "/usr/local/bin/firecracker",
+        ])
+        .unwrap();
+        assert!(matches!(
+            caps.command,
+            Command::Capabilities {
+                vmm_binary: Some(ref p),
+                ..
+            } if p == std::path::Path::new("/usr/local/bin/firecracker")
+        ));
+
+        let unpack = Args::try_parse_from([
+            "local-sandbox",
+            "image",
+            "unpack",
+            "--layer",
+            "/tmp/base.tar.gz",
+            "--output",
+            "/tmp/out.ext4",
+            "--vmm-binary",
+            "/usr/local/bin/firecracker",
+        ])
+        .unwrap();
+        assert!(matches!(
+            unpack.command,
+            Command::Image {
+                command: ImageCommand::Unpack {
+                    vmm_binary: Some(ref p),
+                    ..
+                }
+            } if p == std::path::Path::new("/usr/local/bin/firecracker")
         ));
     }
 
