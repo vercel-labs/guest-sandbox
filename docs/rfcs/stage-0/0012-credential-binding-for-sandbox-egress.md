@@ -181,7 +181,7 @@ SCB governs **credential authorization**, while `NetworkPolicy` continues to
 govern **outer network access**:
 
 - `local-sandbox-net` still performs selective TLS interception—only hosts
-  bound to active grants (or `NetworkPolicy` inspection rules) enter Stage B
+  bound to active or tombstoned grants (or `NetworkPolicy` inspection rules) enter Stage B
   MITM, leaving unrelated allowed hosts on Stage A TCP/SNI passthrough so
   certificate-pinned clients keep working. Sending a meaningless placeholder to
   a Stage A passthrough host discloses zero secret bytes.
