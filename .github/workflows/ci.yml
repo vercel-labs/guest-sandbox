@@ -97,12 +97,23 @@ jobs:
           ls -la /dev/kvm 2>&1 || true
           id
           if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            if getent group kvm >/dev/null 2>&1; then
+              echo "Adding ${USER} to the kvm group..."
+              sudo usermod -aG kvm "${USER}" || true
+            fi
             echo "Granting ${USER} rw access to /dev/kvm via setfacl..."
             sudo setfacl -m "u:${USER}:rw" /dev/kvm || true
             ls -la /dev/kvm 2>&1 || true
           fi
-          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+          if [ -e /dev/kvm ] && sg kvm -c 'test -r /dev/kvm && test -w /dev/kvm' 2>/dev/null; then
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
+            echo "kvm_use_sg=true" >> "$GITHUB_OUTPUT"
+            echo "KVM is readable and writable via kvm group on this runner."
+            echo "=== local-sandbox doctor ==="
+            sg kvm -c 'cargo run -p local-sandbox-cli -- doctor --json'
+          elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
+            echo "kvm_use_sg=false" >> "$GITHUB_OUTPUT"
             echo "KVM is readable and writable on this runner."
             echo "=== local-sandbox doctor ==="
             cargo run -p local-sandbox-cli -- doctor --json
@@ -125,8 +136,18 @@ jobs:
       - name: Run live Firecracker KVM E2E qualification suite
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         run: |
-          cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
-          cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture
+          if [ "${{ steps.kvm-probe.outputs.kvm_use_sg }}" = "true" ]; then
+            sg kvm -c 'cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
+          else
+            cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
+            cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture
+          fi
+      - name: Inspect /dev/kvm permissions on failure
+        if: failure() && steps.kvm-probe.outputs.kvm_ready == 'true'
+        run: |
+          ls -la /dev/kvm 2>&1 || true
+          getfacl /dev/kvm 2>&1 || true
+          id
 
   rust:
     name: Rust
