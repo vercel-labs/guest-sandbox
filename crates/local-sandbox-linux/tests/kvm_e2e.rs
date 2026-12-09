@@ -207,23 +207,66 @@ async fn start_host_http_echo_server() -> (u16, tokio::task::JoinHandle<()>) {
 }
 
 /// Perform a simple HTTP/1.1 GET against `http://host:port<path>` and return the response body.
-async fn http_get_body(base_url: &str, path: &str) -> Result<String, String> {
+async fn http_get_body(
+    base_url: &str,
+    path: &str,
+    attempt_timeout: Duration,
+) -> Result<String, String> {
     let host_port = base_url
         .strip_prefix("http://")
         .ok_or_else(|| format!("expected http:// route URL, got {base_url}"))?;
-    let mut stream = TcpStream::connect(host_port)
+    let mut stream = tokio::time::timeout(attempt_timeout, TcpStream::connect(host_port))
         .await
+        .map_err(|_| {
+            format!(
+                "connect {host_port} timed out after {}ms",
+                attempt_timeout.as_millis()
+            )
+        })?
         .map_err(|e| format!("connect {host_port}: {e}"))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
+    tokio::time::timeout(attempt_timeout, stream.write_all(req.as_bytes()))
         .await
+        .map_err(|_| {
+            format!(
+                "write {host_port} timed out after {}ms",
+                attempt_timeout.as_millis()
+            )
+        })?
         .map_err(|e| format!("write {host_port}: {e}"))?;
     let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .await
-        .map_err(|e| format!("read {host_port}: {e}"))?;
+    let read_deadline = Instant::now() + attempt_timeout;
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let left = read_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "read {host_port} timed out after {}ms (received {} bytes: {:?})",
+                attempt_timeout.as_millis(),
+                resp.len(),
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => resp.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "read {host_port}: {e} (after {} bytes: {:?})",
+                    resp.len(),
+                    String::from_utf8_lossy(&resp)
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "read {host_port} timed out after {}ms (received {} bytes: {:?})",
+                    attempt_timeout.as_millis(),
+                    resp.len(),
+                    String::from_utf8_lossy(&resp)
+                ));
+            }
+        }
+    }
     let text = String::from_utf8_lossy(&resp).into_owned();
     let (headers, body) = text
         .split_once("\r\n\r\n")
@@ -234,24 +277,39 @@ async fn http_get_body(base_url: &str, path: &str) -> Result<String, String> {
     Ok(body.to_string())
 }
 
-async fn wait_for_http_json(base_url: &str, path: &str, timeout: Duration) -> Value {
+async fn wait_for_http_json(
+    base_url: &str,
+    path: &str,
+    timeout: Duration,
+    sandbox_dir: &Path,
+) -> Value {
     let deadline = Instant::now() + timeout;
+    let mut attempt = 0_u32;
     loop {
+        attempt += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let attempt_timeout = remaining.min(Duration::from_secs(5));
-        let last_err =
-            match tokio::time::timeout(attempt_timeout, http_get_body(base_url, path)).await {
-                Ok(Ok(body)) => match serde_json::from_str::<Value>(&body) {
+        let attempt_timeout = remaining.min(Duration::from_secs(3));
+        let last_err = if attempt_timeout.is_zero() {
+            "overall deadline reached".to_string()
+        } else {
+            match http_get_body(base_url, path, attempt_timeout).await {
+                Ok(body) => match serde_json::from_str::<Value>(&body) {
                     Ok(parsed) => return parsed,
                     Err(err) => format!("invalid JSON body ({err}): {body:?}"),
                 },
-                Ok(Err(err)) => err,
-                Err(_) => format!("HTTP GET timed out after {}ms", attempt_timeout.as_millis()),
-            };
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for HTTP JSON at {base_url}{path}: {last_err}"
-        );
+                Err(err) => err,
+            }
+        };
+        eprintln!("wait_for_http_json attempt={attempt} {base_url}{path} -> {last_err}");
+        if Instant::now() >= deadline {
+            let console = fs::read_to_string(sandbox_dir.join("console.log"))
+                .unwrap_or_else(|e| format!("<unreadable console.log: {e}>"));
+            let tail: Vec<&str> = console.lines().rev().take(60).collect();
+            let tail_joined = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+            panic!(
+                "timed out waiting for HTTP JSON at {base_url}{path}: {last_err}\n--- guest console.log (last 60 lines) ---\n{tail_joined}"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -616,7 +674,9 @@ srv.listen(8080, "127.0.0.1", () => {
         .clone();
     eprintln!("Exposed guest port 8080 via host route: {route_url}");
 
-    let initial_state = wait_for_http_json(&route_url, "/state", Duration::from_secs(15)).await;
+    let sandbox_dir = sandboxes_root.join(sandbox.id.to_string());
+    let initial_state =
+        wait_for_http_json(&route_url, "/state", Duration::from_secs(15), &sandbox_dir).await;
     eprintln!("Initial guest HTTP response: {initial_state}");
     let bg_pid = initial_state["pid"]
         .as_u64()
@@ -662,7 +722,6 @@ srv.listen(8080, "127.0.0.1", () => {
     // -------------------------------------------------------------------------
     // 4. Multi-pause `persistent: "processes"` (2 full pause -> resume cycles!)
     // -------------------------------------------------------------------------
-    let sandbox_dir = sandboxes_root.join(sandbox.id.to_string());
     let expected_logical_min = 2048_u64 * 1024 * 1024;
 
     // --- 1st pause (cold-boot sparse Diff snapshot) ---
@@ -724,6 +783,7 @@ node -e "fetch('http://host.containers.internal:{host_echo_port}/ping-resume-1')
         &route_url_1,
         "/bump?note=after-resume-1",
         Duration::from_secs(15),
+        &sandbox_dir,
     )
     .await;
     eprintln!("Post-1st-resume bumped guest state: {bumped_state}");
@@ -791,7 +851,13 @@ node -e "fetch('http://host.containers.internal:{host_echo_port}/ping-resume-2')
     );
 
     // Verify post-1st-restore in-memory RAM mutation survived 2nd pause SEEK_DATA overlay!
-    let final_state = wait_for_http_json(&route_url_2, "/state", Duration::from_secs(15)).await;
+    let final_state = wait_for_http_json(
+        &route_url_2,
+        "/state",
+        Duration::from_secs(15),
+        &sandbox_dir,
+    )
+    .await;
     eprintln!("Post-2nd-resume guest state: {final_state}");
     assert_eq!(final_state["pid"], bg_pid);
     assert_eq!(final_state["hits"], 3);
