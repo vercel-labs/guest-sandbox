@@ -194,6 +194,11 @@ export interface DaemonCapabilities {
       protocols?: string[];
       guestPort?: number;
     };
+    scb?: {
+      specVersion?: string;
+      endpoint?: string;
+      capabilities?: string[];
+    };
   };
   [key: string]: unknown;
 }

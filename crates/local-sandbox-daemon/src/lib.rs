@@ -831,6 +831,11 @@ async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, D
                 "sessionEndpoint": "/v2/sandboxes/sessions/{sessionId}/services",
                 "protocols": ["http"],
                 "guestPort": SANDBOX_SERVICE_GUEST_PORT,
+            },
+            "scb": {
+                "specVersion": local_sandbox_scb::SPEC_VERSION,
+                "endpoint": "/v1/local/sandboxes/{id}/grants",
+                "capabilities": local_sandbox_scb::SUPPORTED_CAPABILITIES,
             }
         }
     })))
@@ -1310,6 +1315,11 @@ mod tests {
                     "sessionEndpoint": "/v2/sandboxes/sessions/{sessionId}/services",
                     "protocols": ["http"],
                     "guestPort": SANDBOX_SERVICE_GUEST_PORT,
+                },
+                "scb": {
+                    "specVersion": local_sandbox_scb::SPEC_VERSION,
+                    "endpoint": "/v1/local/sandboxes/{id}/grants",
+                    "capabilities": local_sandbox_scb::SUPPORTED_CAPABILITIES,
                 }
             })
         );
