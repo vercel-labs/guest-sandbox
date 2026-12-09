@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, OwnedMutexGuard, RwLock},
 };
 
@@ -1204,12 +1204,56 @@ fn handle_set_clock(seconds: i64, nanos: u32) -> AgentResponse {
     }
 }
 
+/// Relay bytes between an accepted agent stream and a local guest TCP socket.
+///
+/// Unlike `tokio::io::copy_bidirectional`, this returns as soon as the guest
+/// TCP peer finishes writing (`tcp -> stream` reaches EOF and flushes):
+/// Firecracker's vsock UDS mux ignores write-only half-close
+/// (`VSOCK_FLAGS_SHUTDOWN_SEND`) and only closes the host UDS once both `RCV`
+/// and `SEND` shutdown flags are set. Returning immediately drops `stream` so
+/// host clients waiting for EOF (such as HTTP/1.1 `Connection: close`) do not
+/// deadlock.
+///
+/// If the host closes or half-closes first (`stream -> tcp` hits EOF), we
+/// propagate `SHUT_WR` to `tcp` and finish draining `tcp -> stream`.
+async fn relay_connect_stream<S>(stream: S, tcp: tokio::net::TcpStream)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut vsock_read, mut vsock_write) = tokio::io::split(stream);
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+
+    let mut vsock_to_tcp = std::pin::pin!(async {
+        let result = tokio::io::copy(&mut vsock_read, &mut tcp_write).await;
+        let _ = tcp_write.shutdown().await;
+        result
+    });
+    let mut tcp_to_vsock = std::pin::pin!(async {
+        let result = tokio::io::copy(&mut tcp_read, &mut vsock_write).await;
+        let _ = vsock_write.flush().await;
+        let _ = vsock_write.shutdown().await;
+        result
+    });
+
+    tokio::select! {
+        _ = &mut tcp_to_vsock => {
+            // Guest TCP server finished writing; drop `stream` on return so
+            // Firecracker receives full `SHUT_RDWR` and delivers EOF to host.
+        }
+        _ = &mut vsock_to_tcp => {
+            // Host closed or half-closed first; `tcp_write.shutdown()` already
+            // delivered EOF to the guest server, so finish draining its reply.
+            let _ = tcp_to_vsock.await;
+        }
+    }
+}
+
 async fn handle_connect<S>(mut stream: S, port: u16)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     eprintln!("local-sandbox-guest-agent: Connect start port={port}");
-    let mut tcp = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+    let tcp = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
         Ok(tcp) => tcp,
         Err(error) => {
             eprintln!("local-sandbox-guest-agent: Connect failed port={port} error={error}");
@@ -1233,7 +1277,7 @@ where
         return;
     }
     eprintln!("local-sandbox-guest-agent: ConnectOk port={port}");
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+    relay_connect_stream(stream, tcp).await;
     eprintln!("local-sandbox-guest-agent: Connect pipe closed port={port}");
 }
 
@@ -2631,5 +2675,150 @@ mod tests {
             }
         })
         .await;
+    }
+
+    fn test_runtime() -> AgentRuntime {
+        AgentRuntime {
+            commands: Arc::new(RwLock::new(HashMap::new())),
+            identity: AgentIdentity {
+                instance_id: "test-agent".to_string(),
+                started_at_unix_ms: 42,
+                protocol_version: AGENT_PROTOCOL_VERSION,
+            },
+        }
+    }
+
+    /// Wrapper emulating Firecracker's vsock UDS mux, which ignores write-only
+    /// half-close (`poll_shutdown`) and only delivers EOF to the host peer once
+    /// the entire stream is dropped (`SHUT_RDWR` / `close`).
+    struct NoHalfCloseStream<S>(S);
+
+    impl<S: AsyncRead + Unpin> AsyncRead for NoHalfCloseStream<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for NoHalfCloseStream<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_closes_stream_on_guest_server_eof_without_half_close_support() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0_u8; 64];
+            let n = sock.read(&mut req).await.unwrap();
+            assert!(std::str::from_utf8(&req[..n])
+                .unwrap()
+                .starts_with("GET /state"));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            drop(sock);
+        });
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let runtime = test_runtime();
+        let agent_task = tokio::spawn(async move {
+            handle_connection(NoHalfCloseStream(server), runtime).await;
+        });
+
+        write_frame(&mut client, &AgentRequest::Connect { port })
+            .await
+            .unwrap();
+        let response: AgentResponse = read_frame(&mut client).await.unwrap();
+        assert_eq!(response, AgentResponse::ConnectOk);
+
+        // Client sends HTTP/1.1 Connection: close WITHOUT calling shutdown(SHUT_WR),
+        // then reads until EOF — this deadlocked under Firecracker with copy_bidirectional.
+        client
+            .write_all(b"GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("read_to_end must receive EOF without deadlocking")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).ends_with("\r\n\r\nok"),
+            "unexpected HTTP response: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        server_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), agent_task)
+            .await
+            .expect("agent task should finish cleanly")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_preserves_response_when_client_half_closes_first() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            sock.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"ping-then-eof");
+            sock.write_all(b"pong-after-eof").await.unwrap();
+            drop(sock);
+        });
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let runtime = test_runtime();
+        let agent_task = tokio::spawn(async move {
+            handle_connection(server, runtime).await;
+        });
+
+        write_frame(&mut client, &AgentRequest::Connect { port })
+            .await
+            .unwrap();
+        let response: AgentResponse = read_frame(&mut client).await.unwrap();
+        assert_eq!(response, AgentResponse::ConnectOk);
+
+        client.write_all(b"ping-then-eof").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("client must receive full response after half-close")
+            .unwrap();
+        assert_eq!(resp, b"pong-after-eof");
+
+        server_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), agent_task)
+            .await
+            .expect("agent task should finish cleanly")
+            .unwrap();
     }
 }

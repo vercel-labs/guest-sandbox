@@ -207,4 +207,15 @@ impl AsyncWrite for AsyncVsockStream {
     }
 }
 
+impl Drop for AsyncVsockStream {
+    fn drop(&mut self) {
+        // Firecracker's vsock UDS mux only closes the host socket once both RCV
+        // and SEND shutdown flags are set; issuing `SHUT_RDWR` on drop ensures
+        // Firecracker drains pending TX bytes and delivers clean EOF to the host.
+        unsafe {
+            libc::shutdown(self.inner.get_ref().as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+}
+
 impl Unpin for AsyncVsockStream {}
