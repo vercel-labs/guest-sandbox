@@ -38,6 +38,16 @@ pub struct BootConfig {
     pub layers_tag: String,
     /// Manifest filename relative to the mounted layers directory in unpacker mode.
     pub unpack_plan: String,
+    /// Optional host `AF_VSOCK` port carrying L2 Ethernet frames for `eth0`
+    /// (`local_sandbox.net=vsock:<port>`).
+    pub net_vsock_port: Option<u32>,
+    /// Optional host `AF_VSOCK` port serving OCI unpacker RPCs
+    /// (`local_sandbox.unpack_transport=vsock:<port>`).
+    pub unpack_vsock_port: Option<u32>,
+    /// Whether `pid1::power_off()` should invoke `LINUX_REBOOT_CMD_RESTART`
+    /// before falling back to `LINUX_REBOOT_CMD_POWER_OFF`
+    /// (`local_sandbox.poweroff=reboot`, required for clean Firecracker `x86_64` exit).
+    pub poweroff_via_reboot: bool,
 }
 
 impl Default for BootConfig {
@@ -49,6 +59,9 @@ impl Default for BootConfig {
             rootfs: DEFAULT_ROOTFS_DEVICE.to_string(),
             layers_tag: DEFAULT_LAYERS_TAG.to_string(),
             unpack_plan: DEFAULT_UNPACK_PLAN.to_string(),
+            net_vsock_port: None,
+            unpack_vsock_port: None,
+            poweroff_via_reboot: false,
         }
     }
 }
@@ -96,6 +109,21 @@ impl BootConfig {
                 "local_sandbox.unpack_plan" if is_valid_plan_filename(value) => {
                     config.unpack_plan = value.to_string();
                 }
+                "local_sandbox.net" => {
+                    if let Some(port) = parse_vsock_port(value) {
+                        config.net_vsock_port = Some(port);
+                    }
+                }
+                "local_sandbox.unpack_transport" => {
+                    if let Some(port) = parse_vsock_port(value) {
+                        config.unpack_vsock_port = Some(port);
+                    }
+                }
+                "local_sandbox.poweroff" => match value {
+                    "reboot" => config.poweroff_via_reboot = true,
+                    "poweroff" | "power_off" => config.poweroff_via_reboot = false,
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -163,6 +191,16 @@ fn is_valid_plan_filename(value: &str) -> bool {
         && value != ".."
 }
 
+/// Parse a `vsock:<port>` transport specifier, rejecting port `0` or malformed values.
+fn parse_vsock_port(value: &str) -> Option<u32> {
+    let port_str = value.strip_prefix("vsock:")?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u32 = port_str.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +209,9 @@ mod tests {
     fn parses_defaults_when_empty() {
         let cfg = BootConfig::parse("");
         assert_eq!(cfg, BootConfig::default());
+        assert_eq!(cfg.net_vsock_port, None);
+        assert_eq!(cfg.unpack_vsock_port, None);
+        assert!(!cfg.poweroff_via_reboot);
     }
 
     #[test]
@@ -186,6 +227,77 @@ mod tests {
         assert_eq!(cfg.rootfs, "/dev/vdb");
         assert_eq!(cfg.layers_tag, "my-layers");
         assert_eq!(cfg.unpack_plan, "plan.json");
+        assert_eq!(cfg.net_vsock_port, None);
+        assert_eq!(cfg.unpack_vsock_port, None);
+        assert!(!cfg.poweroff_via_reboot);
+    }
+
+    #[test]
+    fn parses_firecracker_normal_and_unpack_cmdline_params() {
+        let normal = BootConfig::parse(
+            "console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off \
+             local_sandbox.rosetta=0 local_sandbox.net=vsock:1025 local_sandbox.poweroff=reboot",
+        );
+        assert_eq!(normal.mode, BootMode::Normal);
+        assert!(!normal.rosetta);
+        assert_eq!(normal.net_vsock_port, Some(1025));
+        assert_eq!(normal.unpack_vsock_port, None);
+        assert!(normal.poweroff_via_reboot);
+
+        let unpack = BootConfig::parse(
+            "console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off \
+             local_sandbox.mode=unpack local_sandbox.unpack_transport=vsock:1026 \
+             local_sandbox.rosetta=0 local_sandbox.poweroff=reboot",
+        );
+        assert_eq!(unpack.mode, BootMode::Unpack);
+        assert_eq!(unpack.net_vsock_port, None);
+        assert_eq!(unpack.unpack_vsock_port, Some(1026));
+        assert!(unpack.poweroff_via_reboot);
+
+        let aarch64 = BootConfig::parse(
+            "console=ttyAMA0 panic=1 local_sandbox.rosetta=0 local_sandbox.net=vsock:1025",
+        );
+        assert_eq!(aarch64.net_vsock_port, Some(1025));
+        assert!(!aarch64.poweroff_via_reboot);
+    }
+
+    #[test]
+    fn allows_poweroff_override_and_rejects_invalid_vsock_and_poweroff_values() {
+        for bad in [
+            "vsock:0",
+            "vsock:000",
+            "vsock:",
+            "vsock:-1",
+            "vsock:+1025",
+            "vsock:abc",
+            "vsock:4294967296",
+            "tcp:1025",
+            "1025",
+            "virtio",
+        ] {
+            let cfg = BootConfig::parse(&format!(
+                "local_sandbox.net={bad} local_sandbox.unpack_transport={bad}"
+            ));
+            assert_eq!(cfg.net_vsock_port, None, "accepted bad net value {bad:?}");
+            assert_eq!(
+                cfg.unpack_vsock_port, None,
+                "accepted bad unpack_transport value {bad:?}"
+            );
+        }
+
+        let unknown_poweroff = BootConfig::parse("local_sandbox.poweroff=halt");
+        assert!(!unknown_poweroff.poweroff_via_reboot);
+
+        let overridden =
+            BootConfig::parse("local_sandbox.poweroff=reboot local_sandbox.poweroff=poweroff");
+        assert!(!overridden.poweroff_via_reboot);
+
+        let max_port = BootConfig::parse(&format!(
+            "local_sandbox.net=vsock:{} local_sandbox.unpack_transport=vsock:1",
+            u32::MAX
+        ));
+        assert_eq!(max_port.net_vsock_port, Some(u32::MAX));
+        assert_eq!(max_port.unpack_vsock_port, Some(1));
     }
 
     #[test]
