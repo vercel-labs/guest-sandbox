@@ -1309,16 +1309,24 @@ dependencies = [
 name = "local-sandbox-linux"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "hickory-proto",
  "libc",
  "local-sandbox-core",
  "local-sandbox-net",
  "local-sandbox-oci",
  "local-sandbox-scb",
+ "rcgen",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]

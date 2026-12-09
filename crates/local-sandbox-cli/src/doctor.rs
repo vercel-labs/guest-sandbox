@@ -124,7 +124,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
                 kvm: Some(linux.kvm_status),
                 is_wsl: Some(linux.is_wsl),
                 rosetta_available: None,
-                save_restore_supported: None,
+                save_restore_supported: Some(ready),
             },
             StorageCheck {
                 data_dir: linux.data_dir,

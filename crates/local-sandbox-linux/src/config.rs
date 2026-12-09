@@ -146,9 +146,7 @@ impl LinuxConfig {
             route_host: self.route_host.clone(),
             base_image_path: self.base_image_path.clone(),
             base_image_architecture,
-            // Phase 1 ships disk snapshots (`SandboxFeature::Snapshots`) and defers
-            // live memory save/restore (`SandboxFeature::ProcessPersistence`) to Phase 2.
-            process_persistence: false,
+            process_persistence: true,
             supports_service_registration: true,
             network_backend_name: "smoltcp".to_string(),
         }
@@ -794,7 +792,7 @@ mod tests {
         assert_eq!(runtime.provider_name, "kvm-firecracker");
         assert_eq!(runtime.network_backend_name, "smoltcp");
         assert!(runtime.supports_service_registration);
-        assert!(!runtime.process_persistence);
+        assert!(runtime.process_persistence);
     }
 
     #[test]
