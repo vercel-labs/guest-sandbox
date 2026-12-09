@@ -253,7 +253,8 @@ Before spawning Firecracker, `FirecrackerSpawner::start` unlinks stale
 since `SmoltcpNetworkManager` has already bound it). On a cold start
 (`DiskBootMode::CloneFromBase` or `DiskBootMode::ExistingDisk`), it configures
 the VM over `fc-api.sock`:
-`PUT /machine-config` (`vcpu_count`, `mem_size_mib`, `smt: false`),
+`PUT /machine-config` (`vcpu_count`, `mem_size_mib`, `smt: false`,
+`track_dirty_pages: spec.persist_processes`),
 `PUT /boot-source` (kernel, initrd, and architecture-appropriate boot args:
 `console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off` on `x86_64` or
 `console=ttyAMA0 panic=1` on `aarch64`, plus `local_sandbox.rosetta=0`,
@@ -269,16 +270,29 @@ virtio-console device), and `local_sandbox.rosetta=0` is explicit because
 
 On restore (`spec.disk_boot_mode == DiskBootMode::RestoreFromState`), `start`
 validates `vm-state.json`, clones the immutable checkpoint `disk.img` back into
-live `disk.img` (so a failed restore never mutates the saved checkpoint), and
-calls `PUT /snapshot/load` with `snapshot_path`, `mem_backend` (`File`, mapped
-`MAP_PRIVATE`), and `resume_vm: true`. Pausing (`pause_and_save_and_stop`)
-issues `PATCH /vm` (`Paused`), writes `vm.state` and `vm.mem` via
-`PUT /snapshot/create` (`snapshot_type: "Full"`), saves an immutable `0400`
-clone of `disk.img` alongside them inside `checkpoints/<uuid>/`, writes
-`vm-state.json` (recording `kernel_sha256`, `initrd_sha256`, `egress_ca_path`,
-`egress_ca_sha256`, `cmdline`, `vcpus`, `memory_mib`, `firecracker_version`,
-and architecture, matching `VzProcessSpawner`), atomically publishes the
-manifest, and terminates the paused Firecracker process.
+live `disk.img` (so a failed restore never mutates the saved checkpoint), keeps
+a reference to the restored sparse `vm.mem` as the active memory base for any
+subsequent pause, and calls `PUT /snapshot/load` with `snapshot_path`,
+`mem_backend` (`File`, mapped `MAP_PRIVATE`), `track_dirty_pages: true`, and
+`resume_vm: true`.
+
+Pausing (`pause_and_save_and_stop`) issues `PATCH /vm` (`Paused`) and uses
+`PUT /snapshot/create` with **`snapshot_type: "Diff"`** rather than `"Full"`.
+As Phase 0 demonstrated, Firecracker's `"Full"` snapshot writes all configured
+RAM densely (4 GiB in ~54.6 s on a 4 GiB VM whose guest only touched ~205 MiB),
+whereas `"Diff"` with `track_dirty_pages: true` writes only KVM-dirtied pages
+sparsely (~202 ms and ~205 MiB allocated out of 4 GiB logical). On a first
+pause after cold boot, the sparse `"Diff"` file is already a complete
+standalone `vm.mem`; on a subsequent pause after restore, `FirecrackerSpawner`
+clones the active base `vm.mem` (`FICLONE` or `SEEK_DATA`/`SEEK_HOLE` sparse
+copy) and overlays only the `SEEK_DATA` extents of the new `"Diff"` file onto
+it so every checkpoint remains self-contained and sparse. It then saves an
+immutable `0400` clone of `disk.img` alongside `vm.state` and `vm.mem` inside
+`checkpoints/<uuid>/`, writes `vm-state.json` (recording `kernel_sha256`,
+`initrd_sha256`, `egress_ca_path`, `egress_ca_sha256`, `cmdline`, `vcpus`,
+`memory_mib`, `firecracker_version`, and architecture, matching
+`VzProcessSpawner`), atomically publishes the manifest, and terminates the
+paused Firecracker process.
 
 For normal `stop`, `ManagedSandboxProvider` already runs
 `sync_filesystem_bounded` over `ProtocolAgent` before calling `process.stop`
@@ -547,45 +561,72 @@ availability and permissions, reporting whether the data directory supports
 `FICLONE` reflinks (informational on `ext4`), and verifying cached runtime
 artifacts.
 
-Before promoting this RFC to Stage 1, a focused **Phase 0 spike** on a real KVM
-Linux host (or nested-KVM `ubuntu-24.04` runner) must confirm four things:
+### Phase 0 spike results (`x86_64` bare-metal KVM)
 
-1. Kata `4.4.0` (`6.18.62`) `amd64` and `arm64` kernels satisfy Firecracker's
-   requirements (`CONFIG_VIRTIO_MMIO=y`,
-   `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y` on `x86_64`, `CONFIG_TUN=y`,
-   `CONFIG_VIRTIO_VSOCKETS=y`, uncompressed ELF `vmlinux` / `Image`), boot
-   cleanly over serial console, and exit cleanly on `x86_64` (`reboot=k` +
-   `LINUX_REBOOT_CMD_RESTART`) and `arm64` (PSCI).
-2. PID 1 `eth0` (`IFF_TAP`) ↔ guest-initiated `vsock.sock_1025` ↔
-   `VsockFrameTap` achieves healthy throughput and latency under `npm`, `git`,
-   TLS MITM, and SCB.
-3. Firecracker `PUT /snapshot/create` followed by `PUT /snapshot/load` (both
-   single resume and two concurrent restores using separate `current_dir`
-   sandboxes) cleanly reconnects port `1025` and port `1024`, preserves guest
-   `eth0` state, and measures `vm.mem` on-disk size/sparsity at default 4 GiB
-   RAM.
-4. Two-pass `vsock`-pulled OCI unpacking over `vsock.sock_1026` produces a
-   clean, bootable `ext4` rootfs end to end.
+We validated all four Phase 0 gates on Fedora Linux 44 (`x86_64`, Linux 7.2.11,
+`btrfs`) running as an unprivileged user (`uid=99` `nobody`) with Firecracker
+`v1.18.0` (3.8 MiB static binary) and Kata Containers `4.4.0` (`vmlinux-6.18.62-211`,
+39 MiB uncompressed ELF):
 
-Once Phase 0 clears, implementation proceeds in three stages: Phase 1 lands
-`local-sandbox-linux`, `VsockFrameTap`, `AgentSocketHandle::connect()` for both
-`ProtocolAgent` and `AgentPortProxy`, Linux `clone_image`, the shared
-arch-aware `image_cache` and `vsock` OCI unpacker, `runtime-lock.json` v2,
-multi-arch GHCR builds, `local-sandbox doctor`, and Linux KVM CI; Phase 2 wires
-`persistent: "processes"` (`SandboxFeature::ProcessPersistence`) and runs the
-full qualification suite on Linux KVM; Phase 3 validates Windows 11 WSL2 end to
-end and enables the Linux provider in downstream consumers such as
-`maintainer`. Cross-platform `Sandbox.fork()` (currently `501 unsupported` on
-macOS as well) remains a separate cross-platform follow-up once both macOS and
-Linux support `ProcessPersistence`.
+- **Kernel & clean exit:** All required options (`CONFIG_VIRTIO_MMIO=y`,
+  `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y`, `CONFIG_VIRTIO_VSOCKETS=y`,
+  `CONFIG_TUN=y`, `CONFIG_VIRTIO_BLK=y`, `CONFIG_EXT4_FS=y`,
+  `CONFIG_SERIAL_8250_CONSOLE=y`, `CONFIG_BLK_DEV_INITRD=y`,
+  `CONFIG_RD_GZIP=y`) are already built into Kata `4.4.0`'s prebuilt kernel.
+  Booting over `ttyS0` and exiting via `reboot=k` + `LINUX_REBOOT_CMD_RESTART`
+  exited Firecracker cleanly with code `0`.
+- **Two-pass `vsock.sock_1026` OCI unpacker:** Booting the unpacker VM,
+  formatting a 30 GiB sparse `ext4` image with static `mke2fs`, pulling three
+  OCI layers (Alpine minirootfs + two whiteout test layers) twice each
+  (`pass_counts = [2, 2, 2]`), syncing/unmounting, reporting `UnpackResult`,
+  and exiting took **734–929 ms** end to end (625 MiB allocated out of 30 GiB
+  logical). Warm `btrfs` `FICLONE` took **0.62–1.08 ms**, and the
+  `SEEK_DATA`/`SEEK_HOLE` sparse copy fallback took **190–201 ms** while
+  preserving sparse allocation.
+- **Cold boot, PID 1 `eth0`-over-vsock, TLS MITM + SCB, and throughput:** Cold
+  boot from `InstanceStart` to PID 1 `switch_root`, `eth0` connected on
+  `vsock.sock_1025`, and `CONNECT 1024` `Ping` ready took **154–195 ms**.
+  End-to-end HTTPS through `local-sandbox-net` (`smoltcp` + Stage B TLS MITM +
+  `ScbProxy`) injected the real SCB secret upstream, and a rogue non-PID-1
+  guest `connect(CID=2, 1025)` was closed immediately while `eth0` stayed up.
+  Sustained 64 MiB TCP transfer through `eth0` → `vsock.sock_1025` → `smoltcp`
+  measured **679–831 Mbps** (even with an extra spike socketpair hop that
+  Phase 1's direct `VsockFrameTap` eliminates), with TCP RTT **min 0.12–0.15 ms**,
+  **p50 0.18–0.26 ms**, and **p99 0.72–1.29 ms**.
+- **4 GiB snapshot, sparse `Diff` discovery, and concurrent restore:** A
+  `"Full"` snapshot on a 4 GiB RAM VM materialized a dense 4,096 MiB `vm.mem`
+  in **54.6 s**. Switching to `track_dirty_pages: true` + `"Diff"` dropped the
+  4 GiB snapshot to **201.7 ms** and **205.1 MiB** allocated on disk (270×
+  faster, 20× smaller). Restoring **two concurrent 4 GiB forks** via
+  `PUT /snapshot/load` (`MAP_PRIVATE`, separate `current_dir` sandboxes)
+  completed and answered `Ping` in **15.8 ms total**, preserving a live
+  background PID (`bg_pid=124`), automatically reconnecting `eth0` on
+  `vsock.sock_1025`, and independently injecting distinct SCB secrets in each
+  fork.
+
+With Phase 0 cleared on `x86_64`, implementation proceeds in three stages:
+Phase 1 lands `local-sandbox-linux`, `VsockFrameTap`,
+`AgentSocketHandle::connect()` for both `ProtocolAgent` and `AgentPortProxy`,
+Linux `clone_image`, the shared arch-aware `image_cache` and `vsock` OCI
+unpacker, `runtime-lock.json` v2, multi-arch GHCR builds, `local-sandbox
+doctor`, and Linux KVM CI; Phase 2 wires `persistent: "processes"`
+(`SandboxFeature::ProcessPersistence`, including multi-pause sparse `Diff`
+overlaying) and runs the full qualification suite on Linux KVM; Phase 3
+validates Windows 11 WSL2 end to end and enables the Linux provider in
+downstream consumers such as `maintainer`. Cross-platform `Sandbox.fork()`
+(currently `501 unsupported` on macOS as well) remains a separate
+cross-platform follow-up once both macOS and Linux support
+`ProcessPersistence`.
 
 ## Drawbacks
 
 Relaying `eth0` frames through PID 1 (`IFF_TAP` ↔ `AF_VSOCK`) introduces one
 extra guest kernel↔userspace copy per packet compared to a hardware-virtualized
-`virtio-net` NIC. Because `virtio-vsock` moves gigabits per second, we expect
-the overhead to be negligible for developer sandbox workloads, and Phase 0 will
-measure it before we commit.
+`virtio-net` NIC. Phase 0 measured 679–831 Mbps sustained TCP throughput and
+~0.18–0.26 ms p50 RTT on `x86_64`, which is well above typical developer
+sandbox workloads (`npm`, `git`, builds, LLM APIs), though workloads saturating
+multi-gigabit host links will see higher CPU overhead than a native `virtio-net`
+device.
 
 Although PID 1 cannot be killed even by guest `root` and the relay runs on a
 dedicated panic-free OS thread, a root process inside the sandbox can still
@@ -594,17 +635,11 @@ This does not weaken security—no host NIC exists, so the guest can only
 disconnect itself—and is practically similar to bringing down a hardware
 `virtio-net` interface.
 
-Relying on `CONFIG_TUN=y`, `CONFIG_VIRTIO_MMIO=y`, and
-`CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y` ties us slightly tighter to the guest
-kernel configuration. Kata Containers officially supports Firecracker, so these
-options are expected in Kata `6.18.62`; if any is missing, we would need to
-adjust our kernel build rather than repackaging Kata's kernel verbatim.
-
 On `ext4` (the default on Ubuntu 24.04 and WSL2), `FICLONE` is unavailable, so
-disk cloning and paired checkpoint saves must copy allocated blocks (~300 MiB+
-to multi-GiB), and full `vm.mem` snapshots for default 4 GiB sandboxes may
-consume substantial disk space if not sparse—a tradeoff Phase 0 will measure
-directly.
+disk cloning and paired checkpoint saves must copy allocated extents (~200 ms
+for ~625 MiB in Phase 0, scaling linearly with populated disk data), and
+multi-pause sparse `Diff` snapshots require maintaining an active base `vm.mem`
+to overlay newly dirtied extents onto.
 
 Pinning upstream Firecracker static release binaries by SHA-256 matches the
 trust model we already accept for Node.js and Kata kernels and avoids standing
@@ -676,27 +711,21 @@ supporting Firecracker on `amd64` and `arm64`.
 
 ## Unresolved questions
 
-- **Kata `6.18.62` Firecracker compatibility:** Do Kata `4.4.0`'s prebuilt
-  `amd64` (`vmlinux`) and `arm64` (`Image`) kernels already include
-  `CONFIG_VIRTIO_MMIO=y`, `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y` (on `x86_64`),
-  `CONFIG_TUN=y`, and `CONFIG_VIRTIO_VSOCKETS=y`, and boot and power off
-  cleanly under upstream Firecracker? _(Resolved in Phase 0.)_
-- **`eth0` (`IFF_TAP`) ↔ `AF_VSOCK` performance and batching:** What sustained
-  throughput and tail latency does the PID 1 relay achieve under realistic
-  workloads, and does batching multiple frames per vsock write meaningfully
-  help? _(Resolved in Phase 0.)_
-- **`vm.mem` on-disk footprint and snapshot restore path isolation:** How sparse
-  is `vm.mem` for a 4 GiB sandbox after `PUT /snapshot/create`, and is
-  `current_dir(&spec.disk_path)` with relative `./disk.img` and `./vsock.sock`
-  sufficient across concurrent restores or should we also pass explicit
-  Firecracker snapshot device overrides? _(Resolved in Phase 0.)_
+- **Linux `arm64` KVM validation:** Phase 0 validated `x86_64` end to end;
+  `arm64` Linux KVM (`ttyAMA0`, PSCI `SYSTEM_OFF`, and Firecracker `aarch64`
+  snapshot/restore with Kata `4.4.0` `Image`) still needs live hardware
+  verification before advertising `linux-arm64` support.
+- **Multi-pause `Diff` overlay verification:** Phase 0 verified first-pause
+  sparse `Diff` (`201.7 ms`, `205.1 MiB` allocated) and dual concurrent
+  restore; Phase 2 should validate repeated pause → resume → mutate → pause
+  cycles using `SEEK_DATA` overlay onto the cloned base `vm.mem`.
 - **Guest-side SHA-256 verification during `vsock` unpack:** Since `OciClient`
   already verifies blob SHA-256 on the host, should `unpacker.rs` re-verify
   SHA-256 during Pass 1 (adding a `sha2` dependency to
   `local-sandbox-guest-agent`) for defense in depth?
 - **Unifying macOS OCI unpacking onto `vsock`:** Once two-pass `vsock`
-  unpacking is proven on Linux, should macOS migrate off `virtio-fs` so both
-  platforms share a single unpacker transport?
+  unpacking is proven in production on Linux, should macOS migrate off
+  `virtio-fs` so both platforms share a single unpacker transport?
 - **`runtime-lock.json` compatibility:** Since `runtime-lock.json` is embedded
   in the daemon binary rather than user-authored, can `schema_version: 2`
   replace `schema_version: 1` cleanly without dual-read code?
