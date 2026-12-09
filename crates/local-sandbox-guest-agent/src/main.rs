@@ -26,6 +26,7 @@ mod pid1;
 mod reaper;
 mod trust;
 mod unpacker;
+mod vsock_net;
 #[cfg(target_os = "linux")]
 mod vsock_raw;
 

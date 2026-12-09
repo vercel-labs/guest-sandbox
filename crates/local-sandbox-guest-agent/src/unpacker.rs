@@ -68,6 +68,12 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 const PAX_XATTR_PREFIX: &str = "SCHILY.xattr.";
+const MAX_UNPACK_PLAN_BYTES: u64 = 4 * 1024 * 1024;
+const VSOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const VSOCK_PLAN_RCV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const VSOCK_LAYER_RCV_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+const VSOCK_REPORT_RCV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const VSOCK_SND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Compression codec for an OCI layer tarball.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -179,6 +185,12 @@ struct DeferredDirMeta {
 pub fn parse_unpack_plan(json: &str) -> Result<UnpackPlan> {
     let plan: UnpackPlan =
         serde_json::from_str(json).context("failed to parse unpack-plan.json")?;
+    validate_unpack_plan(&plan)?;
+    Ok(plan)
+}
+
+/// Validate an [`UnpackPlan`] loaded from either virtio-fs or vsock.
+pub fn validate_unpack_plan(plan: &UnpackPlan) -> Result<()> {
     if plan.schema_version != 1 {
         bail!(
             "unsupported unpack-plan.json schema_version {} (expected 1)",
@@ -211,7 +223,7 @@ pub fn parse_unpack_plan(json: &str) -> Result<UnpackPlan> {
             bail!("result_path must not be root");
         }
     }
-    Ok(plan)
+    Ok(())
 }
 
 fn is_valid_ext4_label(label: &str) -> bool {
@@ -232,17 +244,65 @@ pub fn run_unpacker(
     plan_filename: &str,
     target_dir: &Path,
 ) -> Result<UnpackResult> {
+    let plan_path = layers_dir.join(plan_filename);
+    let plan_raw = fs::read_to_string(&plan_path)
+        .with_context(|| format!("failed to read unpack plan {}", plan_path.display()))?;
+    let plan = parse_unpack_plan(&plan_raw)?;
+
+    format_mount_and_unpack(device, &plan, target_dir, |root| {
+        apply_plan_to_dir(&plan, layers_dir, root)
+    })
+}
+
+/// Format `device` as ext4 via `/bin/mke2fs`, mount at `target_dir`, pull the
+/// unpack plan and two-pass OCI layer streams over `(VMADDR_CID_HOST, vsock_port)`,
+/// write metadata markers, and run `sync()` + `umount()` + `sync()` strictly
+/// before returning `Ok(result)`.
+#[cfg(target_os = "linux")]
+pub fn run_unpacker_vsock(
+    device: &str,
+    vsock_port: u32,
+    target_dir: &Path,
+) -> Result<UnpackResult> {
+    let mut plan_stream =
+        connect_unpack_vsock(vsock_port, VSOCK_PLAN_RCV_TIMEOUT, VSOCK_SND_TIMEOUT)
+            .context("failed connecting to host unpacker vsock for get_plan")?;
+    let plan = fetch_unpack_plan_from_stream(&mut plan_stream)?;
+    drop(plan_stream);
+
+    format_mount_and_unpack(device, &plan, target_dir, |root| {
+        apply_plan_with_stream_opener(&plan, root, |index| {
+            open_vsock_layer_stream(vsock_port, index)
+        })
+    })
+}
+
+/// Report the final [`UnpackResult`] (success or structured error) over a fresh
+/// short-lived `(VMADDR_CID_HOST, vsock_port)` connection, waiting briefly for
+/// a host ack or EOF before returning.
+#[cfg(target_os = "linux")]
+pub fn report_unpack_result_vsock(vsock_port: u32, result: &UnpackResult) -> Result<()> {
+    let mut stream = connect_unpack_vsock(vsock_port, VSOCK_REPORT_RCV_TIMEOUT, VSOCK_SND_TIMEOUT)
+        .context("failed connecting to host unpacker vsock for report_result")?;
+    send_report_result_on_stream(&mut stream, result)
+}
+
+#[cfg(target_os = "linux")]
+fn format_mount_and_unpack<F>(
+    device: &str,
+    plan: &UnpackPlan,
+    target_dir: &Path,
+    apply_fn: F,
+) -> Result<UnpackResult>
+where
+    F: FnOnce(&Path) -> Result<UnpackResult>,
+{
     if !Path::new(INITRAMFS_MKE2FS_PATH).is_file() {
         bail!(
             "missing required formatter binary {INITRAMFS_MKE2FS_PATH} in initramfs; \
              rebuild initrd with --mke2fs"
         );
     }
-
-    let plan_path = layers_dir.join(plan_filename);
-    let plan_raw = fs::read_to_string(&plan_path)
-        .with_context(|| format!("failed to read unpack plan {}", plan_path.display()))?;
-    let plan = parse_unpack_plan(&plan_raw)?;
 
     let mut cmd = std::process::Command::new(INITRAMFS_MKE2FS_PATH);
     cmd.args(["-t", "ext4", "-F", "-q"]);
@@ -261,7 +321,7 @@ pub fn run_unpacker(
         .with_context(|| format!("failed to create {}", target_dir.display()))?;
     mount_ext4(device, target_dir)?;
 
-    let unpack_outcome = apply_plan_to_dir(&plan, layers_dir, target_dir);
+    let unpack_outcome = apply_fn(target_dir);
 
     unsafe {
         libc::sync();
@@ -274,6 +334,159 @@ pub fn run_unpacker(
     let result = unpack_outcome?;
     umount_res?;
     Ok(result)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum VsockUnpackRequest<'a> {
+    GetPlan,
+    ReadLayer { index: usize },
+    ReportResult { result: &'a UnpackResult },
+}
+
+fn encode_vsock_unpack_request(req: &VsockUnpackRequest<'_>) -> Result<Vec<u8>> {
+    let mut encoded = serde_json::to_vec(req).context("failed serializing vsock unpack request")?;
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
+fn fetch_unpack_plan_from_stream<S: Read + Write>(stream: &mut S) -> Result<UnpackPlan> {
+    let req = encode_vsock_unpack_request(&VsockUnpackRequest::GetPlan)?;
+    stream
+        .write_all(&req)
+        .context("failed writing get_plan request")?;
+    stream.flush().context("failed flushing get_plan request")?;
+
+    let mut limited = stream.take(MAX_UNPACK_PLAN_BYTES);
+    let plan = serde_json::Deserializer::from_reader(&mut limited)
+        .into_iter::<UnpackPlan>()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty response from vsock get_plan"))?
+        .context("failed parsing unpack plan from vsock get_plan")?;
+    validate_unpack_plan(&plan)?;
+    Ok(plan)
+}
+
+fn send_read_layer_request<W: Write>(writer: &mut W, index: usize) -> Result<()> {
+    let req = encode_vsock_unpack_request(&VsockUnpackRequest::ReadLayer { index })?;
+    writer
+        .write_all(&req)
+        .with_context(|| format!("failed writing read_layer request for layer {index}"))?;
+    writer
+        .flush()
+        .with_context(|| format!("failed flushing read_layer request for layer {index}"))?;
+    Ok(())
+}
+
+fn send_report_result_on_stream<S: Read + Write>(
+    stream: &mut S,
+    result: &UnpackResult,
+) -> Result<()> {
+    let req = encode_vsock_unpack_request(&VsockUnpackRequest::ReportResult { result })?;
+    stream
+        .write_all(&req)
+        .context("failed writing report_result request")?;
+    stream
+        .flush()
+        .context("failed flushing report_result request")?;
+
+    // Wait briefly for host ack line or EOF (bounded by SO_RCVTIMEO on vsock).
+    let mut ack_buf = [0_u8; 256];
+    let mut total_read = 0_usize;
+    while total_read < ack_buf.len() {
+        match stream.read(&mut ack_buf[total_read..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &ack_buf[total_read..total_read + n];
+                total_read += n;
+                if slice.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                return Err(err).context("failed reading report_result acknowledgement");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn connect_unpack_vsock(
+    port: u32,
+    rcv_timeout: std::time::Duration,
+    snd_timeout: std::time::Duration,
+) -> Result<File> {
+    let deadline = std::time::Instant::now() + VSOCK_CONNECT_TIMEOUT;
+    let fd = loop {
+        match crate::vsock_raw::connect_vsock(crate::vsock_raw::VMADDR_CID_HOST, port) {
+            Ok(fd) => break fd,
+            Err(err) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "timed out connecting to host vsock ({}, {port})",
+                            crate::vsock_raw::VMADDR_CID_HOST
+                        )
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
+    set_socket_timeout(&fd, libc::SO_RCVTIMEO, rcv_timeout)?;
+    set_socket_timeout(&fd, libc::SO_SNDTIMEO, snd_timeout)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(target_os = "linux")]
+fn set_socket_timeout(
+    fd: &OwnedFd,
+    optname: libc::c_int,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as _,
+        tv_usec: i64::from(timeout.subsec_micros()) as _,
+    };
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::timeval>())
+        .expect("timeval size must fit socklen_t");
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            optname,
+            (&raw const tv).cast::<libc::c_void>(),
+            len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_vsock_layer_stream(vsock_port: u32, index: usize) -> Result<File> {
+    let mut stream = connect_unpack_vsock(vsock_port, VSOCK_LAYER_RCV_TIMEOUT, VSOCK_SND_TIMEOUT)
+        .with_context(|| {
+        format!("failed connecting to host unpacker vsock for layer {index}")
+    })?;
+    send_read_layer_request(&mut stream, index)?;
+    Ok(stream)
 }
 
 #[cfg(target_os = "linux")]
@@ -325,6 +538,67 @@ pub fn apply_plan_to_dir(
         stats.xattrs_seen += layer_stats.xattrs_seen;
     }
 
+    finalize_unpacked_root(plan, target_root, &stats)
+}
+
+/// Apply all layers in `plan` into `target_root` by opening a fresh compressed
+/// stream twice per layer (Pass 1 whiteouts, Pass 2 entry extraction), then
+/// write `oci_config` and the completion marker.
+pub fn apply_plan_with_stream_opener<R, F>(
+    plan: &UnpackPlan,
+    target_root: &Path,
+    mut open_layer_stream: F,
+) -> Result<UnpackResult>
+where
+    R: Read,
+    F: FnMut(usize) -> Result<R>,
+{
+    let mut stats = UnpackStats::default();
+    for (index, layer) in plan.layers.iter().enumerate() {
+        let layer_path = Path::new(layer.path());
+        let compression = layer.compression();
+
+        let pass1_stream = open_layer_stream(index).with_context(|| {
+            format!("failed opening layer {index} ({}) for pass 1", layer.path())
+        })?;
+        let whiteouts =
+            run_with_stream_layer_reader(pass1_stream, layer_path, compression, |reader| {
+                apply_layer_whiteouts(reader, target_root)
+            })
+            .with_context(|| {
+                format!(
+                    "failed applying whiteouts for layer {index} ({})",
+                    layer.path()
+                )
+            })?;
+
+        let pass2_stream = open_layer_stream(index).with_context(|| {
+            format!("failed opening layer {index} ({}) for pass 2", layer.path())
+        })?;
+        let layer_stats =
+            run_with_stream_layer_reader(pass2_stream, layer_path, compression, |reader| {
+                extract_layer_entries(reader, target_root)
+            })
+            .with_context(|| {
+                format!(
+                    "failed extracting entries for layer {index} ({})",
+                    layer.path()
+                )
+            })?;
+
+        stats.layers_applied += 1;
+        stats.entries_extracted += layer_stats.entries_extracted + whiteouts;
+        stats.xattrs_seen += layer_stats.xattrs_seen;
+    }
+
+    finalize_unpacked_root(plan, target_root, &stats)
+}
+
+fn finalize_unpacked_root(
+    plan: &UnpackPlan,
+    target_root: &Path,
+    stats: &UnpackStats,
+) -> Result<UnpackResult> {
     if let Some(ref oci_config) = plan.oci_config {
         write_json_inside_root(
             target_root,
@@ -379,7 +653,15 @@ where
 {
     let file = File::open(layer_path)
         .with_context(|| format!("failed to open layer {}", layer_path.display()))?;
-    let reader = BufReader::new(file);
+    run_with_decoded_reader(file, codec, &mut op)
+}
+
+fn run_with_decoded_reader<R, T, F>(raw_reader: R, codec: LayerCompression, mut op: F) -> Result<T>
+where
+    R: Read,
+    F: FnMut(&mut dyn Read) -> Result<T>,
+{
+    let reader = BufReader::new(raw_reader);
     match codec {
         LayerCompression::None | LayerCompression::Auto => {
             let mut r = reader;
@@ -397,6 +679,40 @@ where
     }
 }
 
+/// Peek up to 4 leading magic bytes from a non-seekable reader (handling short
+/// reads and `EINTR`), detect compression, and chain the peeked bytes back in
+/// front of `stream` before decoding.
+fn peek_magic_prefix<R: Read>(reader: &mut R) -> io::Result<([u8; 4], usize)> {
+    let mut magic = [0_u8; 4];
+    let mut filled = 0_usize;
+    while filled < magic.len() {
+        match reader.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((magic, filled))
+}
+
+fn run_with_stream_layer_reader<R, T, F>(
+    mut stream: R,
+    layer_path: &Path,
+    requested: LayerCompression,
+    mut op: F,
+) -> Result<T>
+where
+    R: Read,
+    F: FnMut(&mut dyn Read) -> Result<T>,
+{
+    let (magic, filled) = peek_magic_prefix(&mut stream)
+        .context("failed peeking compression magic from layer stream")?;
+    let codec = detect_compression_from_magic(&magic[..filled], layer_path, requested);
+    let chained = io::Cursor::new(magic[..filled].to_vec()).chain(stream);
+    run_with_decoded_reader(chained, codec, &mut op)
+}
+
 /// Two-pass OCI tar extraction from an in-memory uncompressed tar buffer.
 #[cfg(test)]
 pub fn extract_oci_tar_layer_bytes(tar_bytes: &[u8], target_root: &Path) -> Result<UnpackStats> {
@@ -404,6 +720,35 @@ pub fn extract_oci_tar_layer_bytes(tar_bytes: &[u8], target_root: &Path) -> Resu
     let mut stats = extract_layer_entries(tar_bytes, target_root)?;
     stats.entries_extracted += whiteouts;
     Ok(stats)
+}
+
+/// Detect the effective compression codec from leading magic bytes, falling
+/// back to the layer filename extension when `requested` is [`LayerCompression::Auto`].
+#[must_use]
+pub fn detect_compression_from_magic(
+    magic: &[u8],
+    path: &Path,
+    requested: LayerCompression,
+) -> LayerCompression {
+    if requested != LayerCompression::Auto {
+        return requested;
+    }
+
+    if magic.len() >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        return LayerCompression::Gzip;
+    }
+    if magic.len() >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        return LayerCompression::Zstd;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz") {
+            return LayerCompression::Gzip;
+        }
+        if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("tzst") {
+            return LayerCompression::Zstd;
+        }
+    }
+    LayerCompression::None
 }
 
 fn detect_compression(
@@ -417,25 +762,9 @@ fn detect_compression(
         return Ok(requested);
     }
 
-    let mut magic = [0_u8; 4];
-    let n = file.read(&mut magic)?;
+    let (magic, n) = peek_magic_prefix(file)?;
     file.seek(SeekFrom::Start(0))?;
-
-    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-        return Ok(LayerCompression::Gzip);
-    }
-    if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        return Ok(LayerCompression::Zstd);
-    }
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz") {
-            return Ok(LayerCompression::Gzip);
-        }
-        if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("tzst") {
-            return Ok(LayerCompression::Zstd);
-        }
-    }
-    Ok(LayerCompression::None)
+    Ok(detect_compression_from_magic(&magic[..n], path, requested))
 }
 
 /// Pass 1 of OCI layer extraction: apply all `.wh..wh..opq` and `.wh.<name>`
@@ -1690,5 +2019,309 @@ mod tests {
         assert!(
             parse_unpack_plan(r#"{"schema_version": 1, "layers": ["../escape.tar"]}"#).is_err()
         );
+    }
+
+    #[test]
+    fn encodes_vsock_unpack_rpc_requests_as_newline_json() {
+        let get_plan = encode_vsock_unpack_request(&VsockUnpackRequest::GetPlan).unwrap();
+        assert_eq!(
+            get_plan,
+            br#"{"op":"get_plan"}"#.iter().copied().chain([b'\n']).collect::<Vec<_>>()
+        );
+
+        let read_layer =
+            encode_vsock_unpack_request(&VsockUnpackRequest::ReadLayer { index: 3 }).unwrap();
+        assert_eq!(
+            String::from_utf8(read_layer).unwrap(),
+            "{\"op\":\"read_layer\",\"index\":3}\n"
+        );
+
+        let result = UnpackResult {
+            schema_version: 1,
+            status: "ok".to_string(),
+            layers_applied: 2,
+            entries_extracted: 42,
+            xattrs_seen: 1,
+            error: None,
+        };
+        let report =
+            encode_vsock_unpack_request(&VsockUnpackRequest::ReportResult { result: &result })
+                .unwrap();
+        let report_str = String::from_utf8(report).unwrap();
+        assert!(report_str.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(report_str.trim()).unwrap();
+        assert_eq!(parsed["op"], "report_result");
+        assert_eq!(parsed["result"]["status"], "ok");
+        assert_eq!(parsed["result"]["layers_applied"], 2);
+        assert_eq!(parsed["result"]["entries_extracted"], 42);
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap();
+        out
+    }
+
+    fn zstd_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn detects_compression_from_magic_and_extension_with_chunked_peek() {
+        struct OneByteReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        // Magic detection takes precedence in Auto mode; explicit overrides Auto.
+        assert_eq!(
+            detect_compression_from_magic(
+                &[0x1f, 0x8b, 0x08, 0x00],
+                Path::new("blob"),
+                LayerCompression::Auto
+            ),
+            LayerCompression::Gzip
+        );
+        assert_eq!(
+            detect_compression_from_magic(
+                &[0x28, 0xb5, 0x2f, 0xfd],
+                Path::new("blob"),
+                LayerCompression::Auto
+            ),
+            LayerCompression::Zstd
+        );
+        assert_eq!(
+            detect_compression_from_magic(
+                b"ustar",
+                Path::new("layer.tar.gz"),
+                LayerCompression::Auto
+            ),
+            LayerCompression::Gzip
+        );
+        assert_eq!(
+            detect_compression_from_magic(
+                b"ustar",
+                Path::new("layer.tar.zst"),
+                LayerCompression::Auto
+            ),
+            LayerCompression::Zstd
+        );
+        assert_eq!(
+            detect_compression_from_magic(b"ustar", Path::new("layer.tar"), LayerCompression::Auto),
+            LayerCompression::None
+        );
+        assert_eq!(
+            detect_compression_from_magic(&[0x1f, 0x8b], Path::new("blob"), LayerCompression::None),
+            LayerCompression::None
+        );
+
+        let mut short = OneByteReader {
+            data: b"hi",
+            pos: 0,
+        };
+        let (magic, filled) = peek_magic_prefix(&mut short).unwrap();
+        assert_eq!(filled, 2);
+        assert_eq!(&magic[..filled], b"hi");
+
+        let raw_tar = tar_bytes_with(|b| append_file(b, "hello.txt", b"world", 0o644));
+        let gz_bytes = gzip_bytes(&raw_tar);
+        let zst_bytes = zstd_bytes(&raw_tar);
+
+        for (blob, name, mode) in [
+            (raw_tar.as_slice(), "layer-raw", LayerCompression::Auto),
+            (
+                gz_bytes.as_slice(),
+                "layer-gz-no-ext",
+                LayerCompression::Auto,
+            ),
+            (
+                zst_bytes.as_slice(),
+                "layer-zst-no-ext",
+                LayerCompression::Auto,
+            ),
+            (gz_bytes.as_slice(), "explicit.bin", LayerCompression::Gzip),
+            (zst_bytes.as_slice(), "explicit.bin", LayerCompression::Zstd),
+            (raw_tar.as_slice(), "explicit.bin", LayerCompression::None),
+        ] {
+            let target = tempfile::tempdir().unwrap();
+            let reader = OneByteReader { data: blob, pos: 0 };
+            run_with_stream_layer_reader(reader, Path::new(name), mode, |r| {
+                extract_layer_entries(r, target.path())
+            })
+            .unwrap();
+            assert_eq!(
+                fs::read(target.path().join("hello.txt")).unwrap(),
+                b"world",
+                "failed decoding {name} ({mode:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn vsock_plan_fetch_validates_identically_to_file_plan() {
+        use std::os::unix::net::UnixStream;
+
+        // 1. Valid single-line JSON without host closing write half immediately.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&server);
+            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+            assert_eq!(line, "{\"op\":\"get_plan\"}\n");
+            server
+                .write_all(
+                    b"{\"schema_version\":1,\"label\":\"fc-test\",\"layers\":[\"00-base.tar.gz\"]}\n",
+                )
+                .unwrap();
+            server.flush().unwrap();
+            // Hold `server` open briefly to prove client doesn't block waiting for EOF.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        let plan = fetch_unpack_plan_from_stream(&mut client).unwrap();
+        assert_eq!(plan.schema_version, 1);
+        assert_eq!(plan.label.as_deref(), Some("fc-test"));
+        assert_eq!(plan.layers.len(), 1);
+        server_thread.join().unwrap();
+
+        // 2. Invalid plans must be rejected identically to parse_unpack_plan.
+        for bad_json in [
+            r#"{"schema_version":2,"layers":["a.tar"]}"#,
+            r#"{"schema_version":1,"label":"bad label!","layers":["a.tar"]}"#,
+            r#"{"schema_version":1,"layers":["../escape.tar"]}"#,
+            r#"{"schema_version":1,"layers":["/abs/layer.tar"]}"#,
+            r#"{"schema_version":1,"layers":["a.tar"],"result_path":"/"}"#,
+            "",
+        ] {
+            let (mut c, mut s) = UnixStream::pair().unwrap();
+            let payload = bad_json.as_bytes().to_vec();
+            let t = std::thread::spawn(move || {
+                let mut line = String::new();
+                let mut reader = BufReader::new(&s);
+                let _ = std::io::BufRead::read_line(&mut reader, &mut line);
+                let _ = s.write_all(&payload);
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            });
+            assert!(
+                fetch_unpack_plan_from_stream(&mut c).is_err(),
+                "expected error for bad plan {bad_json:?}"
+            );
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn vsock_two_pass_streaming_unpack_and_result_reporting_end_to_end() {
+        use std::{
+            io::BufRead,
+            os::unix::net::{UnixListener, UnixStream},
+            sync::{Arc, Mutex},
+        };
+
+        let layer0_gz = gzip_bytes(&tar_bytes_with(|b| {
+            append_dir(b, "etc/d", 0o755);
+            append_file(b, "etc/d/old.txt", b"old", 0o644);
+            append_file(b, "etc/remove.txt", b"bye", 0o644);
+        }));
+        let layer1_zst = zstd_bytes(&tar_bytes_with(|b| {
+            append_dir(b, "etc/d", 0o755);
+            append_file(b, "etc/d/new.txt", b"new", 0o644);
+            append_file(b, "etc/d/.wh..wh..opq", b"", 0o644);
+            append_file(b, "etc/.wh.remove.txt", b"", 0o644);
+        }));
+        let layer2_tar = tar_bytes_with(|b| append_file(b, "etc/final.txt", b"done", 0o644));
+
+        let layers = Arc::new(vec![layer0_gz, layer1_zst, layer2_tar]);
+        let pass_counts = Arc::new(Mutex::new(vec![0_usize; 3]));
+        let reported = Arc::new(Mutex::new(None::<UnpackResult>));
+
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock_path = sock_dir.path().join("unpack.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv_layers = Arc::clone(&layers);
+        let srv_counts = Arc::clone(&pass_counts);
+        let srv_reported = Arc::clone(&reported);
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                match req["op"].as_str().unwrap() {
+                    "get_plan" => {
+                        let plan_json = r#"{"schema_version":1,"label":"vsock-test","layers":["sha256-layer0",{"path":"sha256-layer1","compression":"auto"},{"path":"02-final.tar","compression":"none"}],"oci_config":{"working_dir":"/workspace"}}"#;
+                        stream.write_all(plan_json.as_bytes()).unwrap();
+                        stream.write_all(b"\n").unwrap();
+                    }
+                    "read_layer" => {
+                        let idx = usize::try_from(req["index"].as_u64().unwrap()).unwrap();
+                        srv_counts.lock().unwrap()[idx] += 1;
+                        stream.write_all(&srv_layers[idx]).unwrap();
+                    }
+                    "report_result" => {
+                        let res: UnpackResult =
+                            serde_json::from_value(req["result"].clone()).unwrap();
+                        *srv_reported.lock().unwrap() = Some(res);
+                        stream.write_all(b"{\"ok\":true}\n").unwrap();
+                    }
+                    other => panic!("unexpected op {other:?}"),
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let target = tempfile::tempdir().unwrap();
+        let mut plan_conn = UnixStream::connect(&sock_path).unwrap();
+        let plan = fetch_unpack_plan_from_stream(&mut plan_conn).unwrap();
+        drop(plan_conn);
+
+        let result = apply_plan_with_stream_opener(&plan, target.path(), |index| {
+            let mut conn = UnixStream::connect(&sock_path)?;
+            send_read_layer_request(&mut conn, index)?;
+            Ok(conn)
+        })
+        .unwrap();
+
+        let mut report_conn = UnixStream::connect(&sock_path).unwrap();
+        send_report_result_on_stream(&mut report_conn, &result).unwrap();
+        drop(report_conn);
+
+        server.join().unwrap();
+
+        assert_eq!(*pass_counts.lock().unwrap(), vec![2, 2, 2]);
+        assert_eq!(reported.lock().unwrap().as_ref(), Some(&result));
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.layers_applied, 3);
+        assert!(!target.path().join("etc/d/old.txt").exists());
+        assert!(!target.path().join("etc/remove.txt").exists());
+        assert_eq!(
+            fs::read(target.path().join("etc/d/new.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(target.path().join("etc/final.txt")).unwrap(),
+            b"done"
+        );
+        assert!(target.path().join(TARGET_OCI_CONFIG_REL_PATH).is_file());
+        assert!(target
+            .path()
+            .join("etc/local-sandbox/unpack-result.json")
+            .is_file());
     }
 }

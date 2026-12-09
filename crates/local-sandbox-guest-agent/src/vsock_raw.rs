@@ -1,4 +1,4 @@
-//! Raw `AF_VSOCK` listener used inside Linux microVM guests.
+//! Raw `AF_VSOCK` listener and client helpers used inside Linux microVM guests.
 
 use std::{
     io,
@@ -10,6 +10,9 @@ use tokio::io::{unix::AsyncFd, AsyncRead, AsyncWrite, ReadBuf};
 
 const AF_VSOCK: i32 = libc::AF_VSOCK;
 
+/// Well-known `AF_VSOCK` CID for the hypervisor host (`VMADDR_CID_HOST`).
+pub const VMADDR_CID_HOST: u32 = 2;
+
 #[repr(C)]
 #[allow(clippy::struct_field_names)]
 struct SockaddrVm {
@@ -20,27 +23,52 @@ struct SockaddrVm {
     svm_zero: [u8; 4],
 }
 
+fn make_sockaddr_vm(cid: u32, port: u32) -> SockaddrVm {
+    SockaddrVm {
+        svm_family: libc::sa_family_t::try_from(AF_VSOCK).expect("AF_VSOCK must fit sa_family_t"),
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: cid,
+        svm_zero: [0; 4],
+    }
+}
+
+/// Open a blocking `SOCK_STREAM | SOCK_CLOEXEC` `AF_VSOCK` connection to `(cid, port)`.
+pub fn connect_vsock(cid: u32, port: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let addr = make_sockaddr_vm(cid, port);
+    let rc = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            libc::socklen_t::try_from(std::mem::size_of::<SockaddrVm>())
+                .expect("sockaddr_vm size must fit socklen_t"),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
 /// Blocking `AF_VSOCK` listener.
 pub struct RawVsockListener {
     fd: OwnedFd,
 }
 
 impl RawVsockListener {
-    /// Bind a raw vsock listener.
+    /// Bind a raw vsock listener with `SOCK_CLOEXEC`.
     pub fn bind(cid: u32, port: u32) -> io::Result<Self> {
-        let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+        let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let addr = SockaddrVm {
-            svm_family: libc::sa_family_t::try_from(AF_VSOCK)
-                .expect("AF_VSOCK must fit sa_family_t"),
-            svm_reserved1: 0,
-            svm_port: port,
-            svm_cid: cid,
-            svm_zero: [0; 4],
-        };
+        let addr = make_sockaddr_vm(cid, port);
         if unsafe {
             libc::bind(
                 owned.as_raw_fd(),
@@ -58,16 +86,17 @@ impl RawVsockListener {
         Ok(Self { fd: owned })
     }
 
-    /// Accept one incoming connection.
+    /// Accept one incoming connection with `SOCK_CLOEXEC`.
     pub fn accept(&self) -> io::Result<(OwnedFd, u32)> {
         let mut peer: SockaddrVm = unsafe { std::mem::zeroed() };
         let mut len = libc::socklen_t::try_from(std::mem::size_of::<SockaddrVm>())
             .expect("sockaddr_vm size must fit socklen_t");
         let conn = unsafe {
-            libc::accept(
+            libc::accept4(
                 self.fd.as_raw_fd(),
                 (&raw mut peer).cast::<libc::sockaddr>(),
                 &raw mut len,
+                libc::SOCK_CLOEXEC,
             )
         };
         if conn < 0 {

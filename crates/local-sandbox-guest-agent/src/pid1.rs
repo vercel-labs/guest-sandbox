@@ -119,17 +119,21 @@ pub fn is_pid1() -> bool {
     cfg!(target_os = "linux") && std::process::id() == 1
 }
 
+#[cfg(target_os = "linux")]
+static POWEROFF_VIA_REBOOT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Synchronous PID 1 bootstrap executed BEFORE starting the multi-threaded Tokio runtime.
 ///
 /// - In initramfs unpacker mode (`local_sandbox.mode=unpack`), formats `/dev/vda`,
-///   unpacks OCI layers from virtio-fs, syncs, unmounts, and powers off (never returns).
+///   unpacks OCI layers from virtio-fs or vsock, syncs, unmounts, and powers off (never returns).
 /// - In initramfs normal mode, mounts `/dev/vda` + `/run` tmpfs, copies itself
 ///   into `/run/local-sandbox/guest-agent`, calls `switch_root`, and `exec`s
 ///   itself as PID 1 (never returns).
 /// - Post-`switch_root`, mounts virtual filesystems, initializes cgroup v2, sets
-///   OOM protection, `RLIMIT_NOFILE`, sysctls, raw `RTNETLINK` networking,
-///   hostname, `/etc/resolv.conf`, `/etc/hosts`, optional Rosetta `binfmt_misc`,
-///   and guarded `node-openssl.cnf`.
+///   OOM protection, `RLIMIT_NOFILE`, sysctls, optional `eth0` vsock TAP relay +
+///   raw `RTNETLINK` networking, hostname, `/etc/resolv.conf`, `/etc/hosts`,
+///   optional Rosetta `binfmt_misc`, and guarded `node-openssl.cnf`.
 #[cfg(target_os = "linux")]
 pub fn bootstrap_before_runtime() {
     if !is_pid1() {
@@ -146,6 +150,10 @@ pub fn bootstrap_before_runtime() {
     );
 
     let boot = crate::cmdline::BootConfig::from_proc_cmdline();
+    POWEROFF_VIA_REBOOT.store(
+        boot.poweroff_via_reboot,
+        std::sync::atomic::Ordering::Release,
+    );
     let already_switched =
         std::env::args().any(|arg| arg == SWITCHED_ARG) || Path::new(SWITCHED_MARKER_PATH).exists();
 
@@ -215,24 +223,28 @@ fn run_unpacker_initramfs(boot: &crate::cmdline::BootConfig) -> ! {
 
         wait_for_device(Path::new(&boot.rootfs), std::time::Duration::from_secs(5))?;
 
-        let layers_dir = Path::new("/mnt/layers");
-        mount_idempotent(
-            &boot.layers_tag,
-            layers_dir,
-            "virtiofs",
-            libc::MS_RDONLY,
-            None,
-        )?;
+        if let Some(vsock_port) = boot.unpack_vsock_port {
+            crate::unpacker::run_unpacker_vsock(&boot.rootfs, vsock_port, Path::new("/mnt/target"))
+        } else {
+            let layers_dir = Path::new("/mnt/layers");
+            mount_idempotent(
+                &boot.layers_tag,
+                layers_dir,
+                "virtiofs",
+                libc::MS_RDONLY,
+                None,
+            )?;
 
-        let result = crate::unpacker::run_unpacker(
-            &boot.rootfs,
-            layers_dir,
-            &boot.unpack_plan,
-            Path::new("/mnt/target"),
-        );
+            let result = crate::unpacker::run_unpacker(
+                &boot.rootfs,
+                layers_dir,
+                &boot.unpack_plan,
+                Path::new("/mnt/target"),
+            );
 
-        let _ = umount_path(layers_dir, libc::MNT_DETACH);
-        result
+            let _ = umount_path(layers_dir, libc::MNT_DETACH);
+            result
+        }
     })();
 
     let report = match outcome {
@@ -249,6 +261,13 @@ fn run_unpacker_initramfs(boot: &crate::cmdline::BootConfig) -> ! {
             }
         }
     };
+    if let Some(vsock_port) = boot.unpack_vsock_port {
+        if let Err(error) = crate::unpacker::report_unpack_result_vsock(vsock_port, &report) {
+            eprintln!(
+                "local-sandbox-unpacker: warning: reporting unpack result over vsock failed: {error:#}"
+            );
+        }
+    }
     if let Ok(json) = serde_json::to_string(&report) {
         eprintln!("{UNPACK_RESULT_CONSOLE_PREFIX}{json}");
     }
@@ -474,17 +493,8 @@ fn init_post_switch_root(boot: &crate::cmdline::BootConfig) {
     raise_nofile_limit(1_048_576);
     apply_sysctls();
 
-    // 4. Networking (raw RTNETLINK), resolv.conf, hostname, /etc/hosts.
-    if let Err(error) = crate::netlink::configure_guest_network() {
-        eprintln!("local-sandbox-guest-agent: warning: network setup failed: {error}");
-    }
-    if let Err(error) = write_resolv_conf(Path::new("/etc/resolv.conf"), "192.168.64.254") {
-        eprintln!("local-sandbox-guest-agent: warning: writing /etc/resolv.conf failed: {error}");
-    }
-    set_hostname(&boot.hostname);
-    if let Err(error) = write_etc_hosts(Path::new("/etc/hosts"), &boot.hostname) {
-        eprintln!("local-sandbox-guest-agent: warning: writing /etc/hosts failed: {error}");
-    }
+    // 4. Networking (optional eth0 vsock TAP + raw RTNETLINK), resolv.conf, hostname, /etc/hosts.
+    configure_guest_networking(boot);
 
     // 5. Optional Rosetta binfmt_misc registration.
     if boot.rosetta {
@@ -494,6 +504,41 @@ fn init_post_switch_root(boot: &crate::cmdline::BootConfig) {
     // 6. Guarded OpenSSL config for images that include OpenSSL or Node.
     let oci_env = crate::oci_config::load_oci_env();
     crate::trust::maybe_install_node_openssl_conf(&oci_env);
+}
+
+#[cfg(target_os = "linux")]
+fn configure_guest_networking(boot: &crate::cmdline::BootConfig) {
+    let eth0_tap = if let Some(net_port) = boot.net_vsock_port {
+        match crate::vsock_net::open_eth0_tap() {
+            Ok(tap_fd) => Some((tap_fd, net_port)),
+            Err(error) => {
+                eprintln!(
+                    "local-sandbox-guest-agent: warning: opening /dev/net/tun for eth0 failed: {error}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = crate::netlink::configure_guest_network() {
+        eprintln!("local-sandbox-guest-agent: warning: network setup failed: {error}");
+    }
+    if let Some((tap_fd, net_port)) = eth0_tap {
+        let ready_rx = crate::vsock_net::spawn_eth0_vsock_relay(tap_fd, net_port);
+        if let Err(error) = ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            eprintln!(
+                "local-sandbox-guest-agent: warning: waiting for eth0 vsock relay on port {net_port} failed: {error}"
+            );
+        }
+    }
+    if let Err(error) = write_resolv_conf(Path::new("/etc/resolv.conf"), "192.168.64.254") {
+        eprintln!("local-sandbox-guest-agent: warning: writing /etc/resolv.conf failed: {error}");
+    }
+    set_hostname(&boot.hostname);
+    if let Err(error) = write_etc_hosts(Path::new("/etc/hosts"), &boot.hostname) {
+        eprintln!("local-sandbox-guest-agent: warning: writing /etc/hosts failed: {error}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -751,8 +796,10 @@ fn reap_all_during_shutdown() -> bool {
     }
 }
 
-/// Sync all filesystems and power off via `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
-/// Never returns (returning from `main` as PID 1 panics the Linux kernel).
+/// Sync all filesystems and power off via `reboot(LINUX_REBOOT_CMD_POWER_OFF)`
+/// (or `LINUX_REBOOT_CMD_RESTART` first when `local_sandbox.poweroff=reboot` is
+/// configured for clean Firecracker `x86_64` exit). Never returns (returning
+/// from `main` as PID 1 panics the Linux kernel).
 #[cfg(target_os = "linux")]
 pub fn power_off() -> ! {
     use std::io::Write;
@@ -760,6 +807,9 @@ pub fn power_off() -> ! {
     let _ = std::io::stderr().flush();
     unsafe {
         libc::sync();
+        if POWEROFF_VIA_REBOOT.load(std::sync::atomic::Ordering::Acquire) {
+            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+        }
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
     loop {
