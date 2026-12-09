@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -43,12 +45,57 @@ const AGENT_WORKER_RESPONSE_BUFFER: Duration = Duration::from_secs(5);
 #[cfg(any(unix, test))]
 const MAX_ACTIVE_PROXY_PIPES_PER_SANDBOX: usize = 64;
 const MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX: usize = 1;
+#[cfg(unix)]
+const MAX_VSOCK_MUX_RESPONSE_BYTES: usize = 64;
 const DEFAULT_GUEST_NODE_OPTIONS: &str = "--openssl-config=/etc/local-sandbox/node-openssl.cnf";
+
+/// Wire framing negotiated on the host Unix socket before guest-agent RPC or proxy frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AgentSocketProtocol {
+    /// Raw framed protocol directly over the Unix domain socket (macOS VZ runner).
+    #[default]
+    Direct,
+    /// Firecracker hybrid vsock mux (`CONNECT <port>\n` -> `OK <host_port>\n`).
+    VsockMux {
+        /// Guest vsock listening port (for example `1024`).
+        port: u32,
+    },
+}
+
+/// Host Unix socket path and wire handshake protocol for reaching a sandbox's guest agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSocketEndpoint {
+    /// Host Unix domain socket path.
+    pub path: PathBuf,
+    /// Protocol used to establish a guest-agent stream over `path`.
+    pub protocol: AgentSocketProtocol,
+}
+
+impl AgentSocketEndpoint {
+    /// Create a direct Unix socket endpoint (no framing handshake).
+    #[must_use]
+    pub const fn direct(path: PathBuf) -> Self {
+        Self {
+            path,
+            protocol: AgentSocketProtocol::Direct,
+        }
+    }
+
+    /// Create a Firecracker hybrid vsock mux endpoint targeting `port`.
+    #[must_use]
+    pub const fn vsock_mux(path: PathBuf, port: u32) -> Self {
+        Self {
+            path,
+            protocol: AgentSocketProtocol::VsockMux { port },
+        }
+    }
+}
 
 /// Handle to one sandbox's guest-agent Unix domain socket and admission limits.
 #[derive(Clone)]
 pub struct AgentSocketHandle {
     socket_path: PathBuf,
+    protocol: AgentSocketProtocol,
     active_transports: Arc<Semaphore>,
     expected_identity: Arc<Mutex<Option<AgentIdentity>>>,
     #[cfg(any(unix, test))]
@@ -81,11 +128,24 @@ impl ProxyPipePermit {
 }
 
 impl AgentSocketHandle {
-    /// Create a new handle wrapping `socket_path`.
+    /// Create a new handle wrapping `socket_path` using [`AgentSocketProtocol::Direct`].
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_protocol(socket_path, AgentSocketProtocol::Direct)
+    }
+
+    /// Create a new handle from an [`AgentSocketEndpoint`].
+    #[must_use]
+    pub fn with_endpoint(endpoint: AgentSocketEndpoint) -> Self {
+        Self::with_protocol(endpoint.path, endpoint.protocol)
+    }
+
+    /// Create a new handle wrapping `socket_path` with an explicit [`AgentSocketProtocol`].
+    #[must_use]
+    pub fn with_protocol(socket_path: PathBuf, protocol: AgentSocketProtocol) -> Self {
         Self {
             socket_path,
+            protocol,
             active_transports: Arc::new(Semaphore::new(MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX)),
             expected_identity: Arc::new(Mutex::new(None)),
             #[cfg(any(unix, test))]
@@ -99,6 +159,89 @@ impl AgentSocketHandle {
     #[must_use]
     pub fn socket_path(&self) -> &PathBuf {
         &self.socket_path
+    }
+
+    /// Return the configured wire handshake protocol for this socket.
+    #[must_use]
+    pub const fn protocol(&self) -> AgentSocketProtocol {
+        self.protocol
+    }
+
+    /// Return the socket path and wire handshake protocol as an [`AgentSocketEndpoint`].
+    #[must_use]
+    pub fn endpoint(&self) -> AgentSocketEndpoint {
+        AgentSocketEndpoint {
+            path: self.socket_path.clone(),
+            protocol: self.protocol,
+        }
+    }
+
+    /// Open a guest-agent Unix stream, performing the Firecracker hybrid vsock mux
+    /// handshake (`CONNECT <port>\n` -> `OK <host_port>\n`) when configured.
+    ///
+    /// In `VsockMux` mode, the reply line is read byte-by-byte (capped at 64 bytes) so
+    /// subsequent binary protocol frames or proxied TCP bytes are never over-read into a
+    /// dropped buffer.
+    #[cfg(unix)]
+    pub async fn connect(&self) -> std::io::Result<UnixStream> {
+        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        match self.protocol {
+            AgentSocketProtocol::Direct => Ok(stream),
+            AgentSocketProtocol::VsockMux { port } => {
+                let request = format!("CONNECT {port}\n");
+                stream.write_all(request.as_bytes()).await?;
+
+                let mut line = [0u8; MAX_VSOCK_MUX_RESPONSE_BYTES];
+                let mut len = 0usize;
+                loop {
+                    if len == line.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "vsock mux handshake response exceeded {MAX_VSOCK_MUX_RESPONSE_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    let mut byte = [0u8; 1];
+                    let n = stream.read(&mut byte).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "vsock mux handshake closed before reply for port {port} (received {len} bytes)"
+                            ),
+                        ));
+                    }
+                    line[len] = byte[0];
+                    len += 1;
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+
+                let reply = std::str::from_utf8(&line[..len]).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "vsock mux handshake response was not valid UTF-8",
+                    )
+                })?;
+                let trimmed = reply.strip_suffix('\n').unwrap_or(reply);
+                let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                let Some(host_port) = trimmed.strip_prefix("OK ") else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        format!("vsock mux handshake rejected port {port}: {trimmed}"),
+                    ));
+                };
+                if host_port.is_empty() || host_port.parse::<u32>().is_err() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("vsock mux handshake returned invalid host port: {trimmed}"),
+                    ));
+                }
+                Ok(stream)
+            }
+        }
     }
 
     /// Acquire the serialized transport permit for talking to the guest agent.
@@ -330,7 +473,7 @@ pub trait SandboxAgent: Send + Sync {
     /// Register an in-memory or non-socketed sandbox with the agent.
     fn register(&self, sandbox_id: SandboxId) -> SandboxResult<()>;
 
-    /// Register a Unix-socket protocol client for `sandbox_id`.
+    /// Register a Unix-socket protocol client for `sandbox_id` using [`AgentSocketProtocol::Direct`].
     fn register_protocol_client(
         &self,
         sandbox_id: SandboxId,
@@ -340,6 +483,21 @@ pub trait SandboxAgent: Send + Sync {
         Err(SandboxError::provider(
             "protocol agent socket path missing for in-memory sandbox",
         ))
+    }
+
+    /// Register a Unix-socket protocol client for `sandbox_id` with an explicit endpoint and
+    /// wire handshake protocol.
+    fn register_protocol_endpoint(
+        &self,
+        sandbox_id: SandboxId,
+        endpoint: AgentSocketEndpoint,
+    ) -> SandboxResult<AgentSocketHandle> {
+        match endpoint.protocol {
+            AgentSocketProtocol::Direct => self.register_protocol_client(sandbox_id, endpoint.path),
+            AgentSocketProtocol::VsockMux { .. } => Err(SandboxError::unsupported(
+                "vsock mux guest-agent transport is unsupported by this agent backend",
+            )),
+        }
     }
 
     /// Remove all client and command state for `sandbox_id`.
@@ -540,6 +698,15 @@ impl SandboxAgent for DefaultAgent {
     ) -> SandboxResult<AgentSocketHandle> {
         self.protocol
             .register_protocol_client(sandbox_id, socket_path)
+    }
+
+    fn register_protocol_endpoint(
+        &self,
+        sandbox_id: SandboxId,
+        endpoint: AgentSocketEndpoint,
+    ) -> SandboxResult<AgentSocketHandle> {
+        self.protocol
+            .register_protocol_endpoint(sandbox_id, endpoint)
     }
 
     fn unregister(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
@@ -743,16 +910,24 @@ impl SandboxAgent for ProtocolAgent {
         sandbox_id: SandboxId,
         socket_path: PathBuf,
     ) -> SandboxResult<AgentSocketHandle> {
+        self.register_protocol_endpoint(sandbox_id, AgentSocketEndpoint::direct(socket_path))
+    }
+
+    fn register_protocol_endpoint(
+        &self,
+        sandbox_id: SandboxId,
+        endpoint: AgentSocketEndpoint,
+    ) -> SandboxResult<AgentSocketHandle> {
         #[cfg(not(unix))]
         {
-            let _ = (sandbox_id, socket_path);
+            let _ = (sandbox_id, endpoint);
             Err(SandboxError::unsupported(
                 "unix domain socket guest-agent transport is unsupported on this platform",
             ))
         }
         #[cfg(unix)]
         {
-            let socket = AgentSocketHandle::new(socket_path);
+            let socket = AgentSocketHandle::with_endpoint(endpoint);
             let identity = wait_until_ready(socket.clone())?;
             socket.set_expected_identity(identity)?;
             let mut clients = self.lock_clients()?;
@@ -1999,27 +2174,24 @@ async fn send_agent_request_once_with_admission_timeout(
             AgentSocketHandle::transport_limit()
         );
     }
-    let mut stream = tokio::time::timeout(
-        AGENT_CONTROL_IO_TIMEOUT,
-        UnixStream::connect(socket.socket_path()),
-    )
-    .await
-    .map_err(|_| {
-        AgentControlError::new(
-            AgentControlFailure::Connect,
-            request_kind,
-            false,
-            format!("connect timeout at {}", socket.socket_path().display()),
-        )
-    })?
-    .map_err(|error| {
-        AgentControlError::new(
-            AgentControlFailure::Connect,
-            request_kind,
-            false,
-            format!("connect at {}: {error}", socket.socket_path().display()),
-        )
-    })?;
+    let mut stream = tokio::time::timeout(AGENT_CONTROL_IO_TIMEOUT, socket.connect())
+        .await
+        .map_err(|_| {
+            AgentControlError::new(
+                AgentControlFailure::Connect,
+                request_kind,
+                false,
+                format!("connect timeout at {}", socket.socket_path().display()),
+            )
+        })?
+        .map_err(|error| {
+            AgentControlError::new(
+                AgentControlFailure::Connect,
+                request_kind,
+                false,
+                format!("connect at {}: {error}", socket.socket_path().display()),
+            )
+        })?;
     tokio::time::timeout(AGENT_CONTROL_IO_TIMEOUT, write_frame(&mut stream, &request))
         .await
         .map_err(|_| {
@@ -2791,10 +2963,11 @@ mod tests {
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::{
-        block_on_agent_io, command_read_timeout, send_agent_request,
-        send_agent_request_once_with_admission_timeout, send_agent_request_with_wait_deadline,
-        AgentControlError, AgentControlFailure, AgentHealth, AgentIoWorker, AgentOperationError,
-        AgentSocketHandle, ProtocolAgent, ProtocolClient, SandboxAgent,
+        block_on_agent_io, command_read_timeout, is_retryable_agent_dispatch_error,
+        send_agent_request, send_agent_request_once_with_admission_timeout,
+        send_agent_request_with_wait_deadline, AgentControlError, AgentControlFailure, AgentHealth,
+        AgentIoWorker, AgentOperationError, AgentSocketEndpoint, AgentSocketHandle,
+        AgentSocketProtocol, ProtocolAgent, ProtocolClient, SandboxAgent,
         AGENT_READ_FILE_PROTOCOL_VERSION, MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX,
         MAX_READ_FILE_BYTES,
     };
@@ -4330,6 +4503,187 @@ mod unix_tests {
         agent
             .set_clock(sandbox_id, 1_765_000_000, 123_456_789)
             .unwrap();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vsock_mux_connect_reads_reply_byte_by_byte_without_overreading_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
+        let socket_path = std::env::temp_dir().join(format!("lsb-mux-{short}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+        let trailing_payload = b"\x00\x01\x02\x03binary-frame-immediately-after-ok";
+        let server_payload = trailing_payload.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 13];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"CONNECT 1024\n");
+
+            // Coalesce `OK <host_port>\n` and subsequent binary payload into a single write so any
+            // buffered reader that over-reads and drops its buffer would lose payload bytes.
+            let mut combined = b"OK 1073741824\n".to_vec();
+            combined.extend_from_slice(&server_payload);
+            stream.write_all(&combined).await.unwrap();
+        });
+
+        let handle = AgentSocketHandle::with_protocol(
+            socket_path.clone(),
+            AgentSocketProtocol::VsockMux { port: 1024 },
+        );
+        let mut stream = handle.connect().await.unwrap();
+        let mut got = vec![0u8; trailing_payload.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, trailing_payload);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vsock_mux_connect_rejects_oversized_and_non_ok_replies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
+        let socket_path = std::env::temp_dir().join(format!("lsb-mux-err-{short}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Oversized reply without newline (> 64 bytes)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 13];
+            s1.read_exact(&mut req).await.unwrap();
+            let _ = s1.write_all(&[b'A'; 128]).await;
+            drop(s1);
+
+            // 2. Rejected reply
+            let (mut s2, _) = listener.accept().await.unwrap();
+            s2.read_exact(&mut req).await.unwrap();
+            let _ = s2.write_all(b"ERR connection refused\n").await;
+            drop(s2);
+
+            // 3. Malformed OK host port
+            let (mut s3, _) = listener.accept().await.unwrap();
+            s3.read_exact(&mut req).await.unwrap();
+            let _ = s3.write_all(b"OK notaport\n").await;
+            drop(s3);
+        });
+
+        let handle = AgentSocketHandle::with_protocol(
+            socket_path.clone(),
+            AgentSocketProtocol::VsockMux { port: 1024 },
+        );
+        let err1 = handle.connect().await.unwrap_err();
+        assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData);
+        let err2 = handle.connect().await.unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::ConnectionRefused);
+        let err3 = handle.connect().await.unwrap_err();
+        assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsock_mux_early_boot_eof_maps_to_retryable_connect_failure_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sandbox_id = SandboxId::new();
+        let short = &sandbox_id.as_uuid().simple().to_string()[..12];
+        let socket_path = std::env::temp_dir().join(format!("lsb-mux-boot-{short}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let server_socket = socket_path.clone();
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+                // 1. Direct single-attempt probe: close immediately after CONNECT (early-boot EOF).
+                let (mut s0, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 13];
+                s0.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"CONNECT 1024\n");
+                drop(s0);
+
+                // 2. First two wait_until_ready attempts hit early-boot EOF, third succeeds.
+                for attempt in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    stream.read_exact(&mut req).await.unwrap();
+                    assert_eq!(&req, b"CONNECT 1024\n");
+                    if attempt < 2 {
+                        drop(stream);
+                        continue;
+                    }
+                    stream.write_all(b"OK 1073741824\n").await.unwrap();
+                    let ping: AgentRequest = read_frame(&mut stream).await.unwrap();
+                    assert_eq!(ping, AgentRequest::Ping);
+                    write_frame(
+                        &mut stream,
+                        &AgentResponse::Pong {
+                            identity: Some(AgentIdentity {
+                                instance_id: "vsock-boot-1".to_string(),
+                                started_at_unix_ms: 42,
+                                protocol_version: 2,
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket_path.exists() {
+            assert!(Instant::now() < deadline, "test socket did not appear");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // First verify single-attempt mapping: early-boot EOF -> Connect, request_accepted = false.
+        let probe_handle = AgentSocketHandle::with_protocol(
+            socket_path.clone(),
+            AgentSocketProtocol::VsockMux { port: 1024 },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let control_err = rt
+            .block_on(send_agent_request_once_with_admission_timeout(
+                probe_handle,
+                AgentRequest::Ping,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ))
+            .unwrap_err();
+        assert_eq!(control_err.failure, AgentControlFailure::Connect);
+        assert!(!control_err.request_accepted);
+        assert!(is_retryable_agent_dispatch_error(&control_err));
+
+        // Now verify `register_protocol_endpoint` retries cleanly through `wait_until_ready`.
+        let agent = ProtocolAgent::default();
+        let registered = agent
+            .register_protocol_endpoint(
+                sandbox_id,
+                AgentSocketEndpoint::vsock_mux(socket_path.clone(), 1024),
+            )
+            .unwrap();
+        assert_eq!(
+            registered.protocol(),
+            AgentSocketProtocol::VsockMux { port: 1024 }
+        );
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);

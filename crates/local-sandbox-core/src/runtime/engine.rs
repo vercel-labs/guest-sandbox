@@ -1181,10 +1181,10 @@ impl ManagedSandboxProvider {
         process: &ProcessHandle,
         requests: &[CreateSandboxRouteRequest],
     ) -> SandboxResult<Vec<SandboxRoute>> {
-        let agent_socket = if let Some(socket_path) = process.agent_socket_path() {
+        let agent_socket = if let Some(endpoint) = process.agent_socket_endpoint() {
             Some(
                 self.agent
-                    .register_protocol_client(sandbox_id, socket_path.to_path_buf())?,
+                    .register_protocol_endpoint(sandbox_id, endpoint)?,
             )
         } else {
             self.agent.register(sandbox_id)?;

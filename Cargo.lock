@@ -1240,6 +1240,7 @@ dependencies = [
  "local-sandbox-protocol",
  "local-sandbox-scb",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

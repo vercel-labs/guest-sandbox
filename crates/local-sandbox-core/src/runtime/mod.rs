@@ -24,7 +24,8 @@ mod tests;
 
 pub use agent::{
     AgentControlError, AgentControlFailure, AgentHealth, AgentOperationError, AgentResult,
-    AgentSocketHandle, DefaultAgent, InMemoryAgent, ProtocolAgent, SandboxAgent,
+    AgentSocketEndpoint, AgentSocketHandle, AgentSocketProtocol, DefaultAgent, InMemoryAgent,
+    ProtocolAgent, SandboxAgent,
 };
 pub use disk::{
     clone_image, copy_base_image, DiskHandle, DiskManager, FilesystemDiskManager, LaunchState,
@@ -34,9 +35,11 @@ pub use egress_trust::{
     egress_ca_keypair_path, validate_persisted_egress_ca_file, EgressTrustPaths,
 };
 pub use engine::ManagedSandboxProvider;
+#[cfg(unix)]
+pub use network::{prepare_unix_socket_path, UnixSocketPathGuard};
 pub use network::{
-    EgressDescribe, NetworkAttachment, NetworkHandle, NetworkManager, NetworkServiceSpec,
-    NetworkSession,
+    validate_unix_socket_path, EgressDescribe, NetworkAttachment, NetworkHandle, NetworkManager,
+    NetworkServiceSpec, NetworkSession, MAX_UNIX_SOCKET_PATH_BYTES,
 };
 pub use policy::policy_from_request;
 pub use process::{

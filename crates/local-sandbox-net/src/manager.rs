@@ -7,7 +7,7 @@ use crate::egress::{
 };
 use crate::error::NetError;
 #[cfg(unix)]
-use crate::network::allocate_network_socketpair;
+use crate::network::{allocate_network_socketpair, bind_vsock_frame_listener};
 use crate::network::{HostLookup, NetBackend, NetOptions};
 use crate::policy::{PolicySnapshot, PolicyStore, ServiceSpec};
 use local_sandbox_core::runtime::{
@@ -36,6 +36,26 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default Firecracker hybrid vsock port for guest-initiated L2 Ethernet frames.
+pub const DEFAULT_VSOCK_FRAMES_PORT: u32 = 1025;
+
+/// Default Firecracker hybrid vsock Unix socket filename inside `runtime_dir`.
+pub const DEFAULT_VSOCK_SOCKET_NAME: &str = "vsock.sock";
+
+/// Layer-2 transport used by [`SmoltcpNetworkManager`] to exchange Ethernet frames with a VM.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SmoltcpTransportMode {
+    /// Inherited `AF_UNIX` `SOCK_DGRAM` socketpair (macOS `Virtualization.framework`).
+    #[default]
+    SocketPair,
+    /// Host-bound `0600` `AF_UNIX` `SOCK_STREAM` listener at `<runtime_dir>/vsock.sock_<port>`
+    /// carrying 2-byte little-endian length-prefixed Ethernet frames (Linux Firecracker).
+    VsockFrames {
+        /// Guest-to-host vsock port number (for example [`DEFAULT_VSOCK_FRAMES_PORT`]).
+        port: u32,
+    },
+}
+
 /// Configuration for [`SmoltcpNetworkManager`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmoltcpNetworkConfig {
@@ -60,6 +80,8 @@ pub struct SmoltcpNetworkConfig {
     pub upstream_header_timeout: Duration,
     /// Guest MITM request-header / idle timeout (default `5m`).
     pub request_read_timeout: Duration,
+    /// Layer-2 frame transport mode (defaults to [`SmoltcpTransportMode::SocketPair`]).
+    pub transport: SmoltcpTransportMode,
 }
 
 impl Default for SmoltcpNetworkConfig {
@@ -74,6 +96,7 @@ impl Default for SmoltcpNetworkConfig {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             upstream_header_timeout: UPSTREAM_HEADER_TIMEOUT,
             request_read_timeout: REQUEST_READ_TIMEOUT,
+            transport: SmoltcpTransportMode::SocketPair,
         }
     }
 }
@@ -109,6 +132,7 @@ pub struct SmoltcpNetworkSession {
     egress_ca_keypair_path: Option<PathBuf>,
     #[cfg(unix)]
     vm_net_fd: Mutex<Option<OwnedFd>>,
+    cleanup_socket_path: Option<PathBuf>,
     reactor_exited: Arc<AtomicBool>,
     apply_mu: Mutex<()>,
     state: Mutex<SessionState>,
@@ -350,13 +374,7 @@ impl NetworkManager for SmoltcpNetworkManager {
         initial_policy: Option<&SetNetworkPolicyRequest>,
         persist_egress_ca: bool,
     ) -> SandboxResult<NetworkHandle> {
-        for &port in &self.config.host_service_tcp_ports {
-            if port == 0 {
-                return Err(SandboxError::invalid_request(
-                    "host TCP service port must be nonzero",
-                ));
-            }
-        }
+        validate_config_ports(&self.config)?;
         let resolved_keypair = self.config.egress_ca_keypair.clone().or_else(|| {
             (persist_egress_ca || self.config.persist_per_sandbox_ca_keypair)
                 .then(|| egress_ca_keypair_path(sandbox_id, runtime_dir))
@@ -403,25 +421,32 @@ impl NetworkManager for SmoltcpNetworkManager {
         )
         .map_err(NetError::into_sandbox_error)?;
 
-        let (backend_fd, vm_fd) =
-            allocate_network_socketpair().map_err(NetError::into_sandbox_error)?;
+        let PreparedReactorTransport {
+            transport: reactor_transport,
+            attachment,
+            vm_fd,
+            cleanup_socket_path,
+        } = prepare_reactor_transport(self.config.transport, runtime_dir)?;
 
-        let (thread_handle, cmd_tx) = match spawn_reactor_thread(sandbox_id, &backend, backend_fd) {
-            Ok(pair) => pair,
-            Err(err) => {
-                backend.close_connections();
-                drop(vm_fd);
-                return Err(err);
-            }
-        };
+        let (thread_handle, cmd_tx) =
+            match spawn_reactor_thread(sandbox_id, &backend, reactor_transport) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    backend.close_connections();
+                    drop(vm_fd);
+                    remove_bound_socket(cleanup_socket_path.as_deref());
+                    return Err(err);
+                }
+            };
 
         let initial_summary = backend.policies().summary();
         let session = Arc::new(SmoltcpNetworkSession {
             sandbox_id,
-            attachment: NetworkAttachment::SocketPair,
+            attachment,
             backend,
             egress_ca_keypair_path: resolved_keypair,
-            vm_net_fd: Mutex::new(Some(vm_fd)),
+            vm_net_fd: Mutex::new(vm_fd),
+            cleanup_socket_path,
             reactor_exited: thread_handle.exited_flag(),
             apply_mu: Mutex::new(()),
             state: Mutex::new(SessionState {
@@ -476,6 +501,7 @@ impl NetworkManager for SmoltcpNetworkManager {
         if let Some(join) = thread_handle {
             let _ = join.join();
         }
+        remove_bound_socket(session.cleanup_socket_path.as_deref());
 
         let mut st = session
             .state
@@ -602,13 +628,168 @@ impl ReactorThreadHandle {
 }
 
 #[cfg(unix)]
+fn validate_config_ports(config: &SmoltcpNetworkConfig) -> SandboxResult<()> {
+    for &port in &config.host_service_tcp_ports {
+        if port == 0 {
+            return Err(SandboxError::invalid_request(
+                "host TCP service port must be nonzero",
+            ));
+        }
+    }
+    if let SmoltcpTransportMode::VsockFrames { port: 0 } = config.transport {
+        return Err(SandboxError::invalid_request(
+            "vsock frames port must be nonzero",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+enum ReactorTransport {
+    NetFd(OwnedFd),
+    VsockListener(std::os::unix::net::UnixListener),
+}
+
+#[cfg(unix)]
+struct PreparedReactorTransport {
+    transport: ReactorTransport,
+    attachment: NetworkAttachment,
+    vm_fd: Option<OwnedFd>,
+    cleanup_socket_path: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+fn prepare_reactor_transport(
+    mode: SmoltcpTransportMode,
+    runtime_dir: &Path,
+) -> SandboxResult<PreparedReactorTransport> {
+    match mode {
+        SmoltcpTransportMode::SocketPair => {
+            let (backend_fd, vm_fd) =
+                allocate_network_socketpair().map_err(NetError::into_sandbox_error)?;
+            Ok(PreparedReactorTransport {
+                transport: ReactorTransport::NetFd(backend_fd),
+                attachment: NetworkAttachment::SocketPair,
+                vm_fd: Some(vm_fd),
+                cleanup_socket_path: None,
+            })
+        }
+        SmoltcpTransportMode::VsockFrames { port } => {
+            if !runtime_dir.as_os_str().is_empty() && !runtime_dir.exists() {
+                fs::create_dir_all(runtime_dir).map_err(|err| {
+                    SandboxError::provider(format!(
+                        "create runtime directory '{}': {err}",
+                        runtime_dir.display()
+                    ))
+                })?;
+            }
+            let file_name = format!("{DEFAULT_VSOCK_SOCKET_NAME}_{port}");
+            let (listener, listener_path) = bind_vsock_frame_listener(runtime_dir, &file_name)
+                .map_err(NetError::into_sandbox_error)?;
+            Ok(PreparedReactorTransport {
+                transport: ReactorTransport::VsockListener(listener),
+                attachment: NetworkAttachment::VsockFrames {
+                    listener_path: listener_path.clone(),
+                    port,
+                },
+                vm_fd: None,
+                cleanup_socket_path: Some(listener_path),
+            })
+        }
+    }
+}
+
+fn remove_bound_socket(path: Option<&Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn serve_reactor_transport(
+    backend: Arc<NetBackend>,
+    transport: ReactorTransport,
+    ready: oneshot::Sender<()>,
+) -> Result<(), NetError> {
+    match transport {
+        ReactorTransport::NetFd(backend_fd) => backend.serve_net_fd(backend_fd, Some(ready)).await,
+        ReactorTransport::VsockListener(listener) => {
+            backend.serve_vsock_listener(listener, Some(ready)).await
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_reactor_runtime(
+    backend: Arc<NetBackend>,
+    transport: ReactorTransport,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<SessionCmd>,
+    ready_tx: std_mpsc::Sender<SandboxResult<()>>,
+) {
+    let (reactor_ready_tx, reactor_ready_rx) = oneshot::channel::<()>();
+    let mut reactor_task = tokio::spawn(serve_reactor_transport(
+        Arc::clone(&backend),
+        transport,
+        reactor_ready_tx,
+    ));
+
+    let cmd_task = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCmd::SetGrants { raw_grants, reply } => {
+                    let _ = reply.send(handle_set_grants(&backend, &raw_grants).await);
+                }
+                SessionCmd::RevokeGrant { grant_id, reply } => {
+                    let _ = reply.send(handle_revoke_grant(&backend, &grant_id).await);
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        biased;
+        outcome = &mut reactor_task => {
+            let err = match outcome {
+                Ok(Ok(())) => SandboxError::provider("smoltcp_network: reactor exited early"),
+                Ok(Err(e)) => e.into_sandbox_error(),
+                Err(e) => SandboxError::provider(format!("smoltcp_network: reactor panicked: {e}")),
+            };
+            let _ = ready_tx.send(Err(err));
+            cmd_task.abort();
+            return;
+        }
+        res = reactor_ready_rx => {
+            if res.is_err() {
+                let err = match reactor_task.await {
+                    Ok(Ok(())) => SandboxError::provider("smoltcp_network: reactor exited before ready"),
+                    Ok(Err(e)) => e.into_sandbox_error(),
+                    Err(e) => SandboxError::provider(format!("smoltcp_network: reactor panicked: {e}")),
+                };
+                let _ = ready_tx.send(Err(err));
+                cmd_task.abort();
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+        }
+    }
+
+    let _ = reactor_task.await;
+    cmd_task.abort();
+}
+
+#[cfg(unix)]
 fn spawn_reactor_thread(
     sandbox_id: SandboxId,
     backend: &Arc<NetBackend>,
-    backend_fd: OwnedFd,
+    transport: ReactorTransport,
 ) -> SandboxResult<(ReactorThreadHandle, tokio_mpsc::UnboundedSender<SessionCmd>)> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<SandboxResult<()>>();
-    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<SessionCmd>();
+    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<SessionCmd>();
     let reactor_exited = Arc::new(AtomicBool::new(false));
     let reactor_exited_bg = Arc::clone(&reactor_exited);
     let backend_bg = Arc::clone(backend);
@@ -630,61 +811,7 @@ fn spawn_reactor_thread(
                 }
             };
 
-            rt.block_on(async move {
-                let (reactor_ready_tx, reactor_ready_rx) = oneshot::channel::<()>();
-                let reactor_backend = Arc::clone(&backend_bg);
-                let mut reactor_task = tokio::spawn(async move {
-                    reactor_backend
-                        .serve_net_fd(backend_fd, Some(reactor_ready_tx))
-                        .await
-                });
-
-                let cmd_backend = Arc::clone(&backend_bg);
-                let cmd_task = tokio::spawn(async move {
-                    while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            SessionCmd::SetGrants { raw_grants, reply } => {
-                                let res = handle_set_grants(&cmd_backend, &raw_grants).await;
-                                let _ = reply.send(res);
-                            }
-                            SessionCmd::RevokeGrant { grant_id, reply } => {
-                                let res = handle_revoke_grant(&cmd_backend, &grant_id).await;
-                                let _ = reply.send(res);
-                            }
-                        }
-                    }
-                });
-
-                tokio::select! {
-                    biased;
-                    outcome = &mut reactor_task => {
-                        let err = match outcome {
-                            Ok(Ok(())) => SandboxError::provider("smoltcp_network: reactor exited early"),
-                            Ok(Err(e)) => e.into_sandbox_error(),
-                            Err(e) => SandboxError::provider(format!("smoltcp_network: reactor panicked: {e}")),
-                        };
-                        let _ = ready_tx.send(Err(err));
-                        cmd_task.abort();
-                        return;
-                    }
-                    res = reactor_ready_rx => {
-                        if res.is_err() {
-                            let err = match reactor_task.await {
-                                Ok(Ok(())) => SandboxError::provider("smoltcp_network: reactor exited before ready"),
-                                Ok(Err(e)) => e.into_sandbox_error(),
-                                Err(e) => SandboxError::provider(format!("smoltcp_network: reactor panicked: {e}")),
-                            };
-                            let _ = ready_tx.send(Err(err));
-                            cmd_task.abort();
-                            return;
-                        }
-                        let _ = ready_tx.send(Ok(()));
-                    }
-                }
-
-                let _ = reactor_task.await;
-                cmd_task.abort();
-            });
+            rt.block_on(run_reactor_runtime(backend_bg, transport, cmd_rx, ready_tx));
         })
         .map_err(|err| {
             SandboxError::provider(format!(
@@ -1171,5 +1298,159 @@ mod tests {
         let spki2 = h2.describe().unwrap().unwrap().ca_spki_sha256;
         assert_eq!(spki1, spki2);
         mgr.stop(&h2).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn build_gateway_icmp_echo(
+        guest_mac: [u8; 6],
+        ident: u16,
+        seq_no: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{
+            EthernetAddress, EthernetFrame, EthernetProtocol, Icmpv4Packet, Icmpv4Repr, IpProtocol,
+            Ipv4Packet, Ipv4Repr,
+        };
+        use std::net::Ipv4Addr;
+
+        let checksums = ChecksumCapabilities::default();
+        let icmp_repr = Icmpv4Repr::EchoRequest {
+            ident,
+            seq_no,
+            data,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: Ipv4Addr::new(192, 168, 64, 2),
+            dst_addr: crate::network::GATEWAY_IP,
+            next_header: IpProtocol::Icmp,
+            payload_len: icmp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut ping =
+            vec![
+                0u8;
+                EthernetFrame::<&[u8]>::buffer_len(ip_repr.buffer_len() + ip_repr.payload_len)
+            ];
+        let mut eth = EthernetFrame::new_unchecked(&mut ping);
+        eth.set_src_addr(EthernetAddress(guest_mac));
+        eth.set_dst_addr(EthernetAddress(crate::network::GATEWAY_MAC));
+        eth.set_ethertype(EthernetProtocol::Ipv4);
+        let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+        ip_repr.emit(&mut ip, &checksums);
+        let mut icmp = Icmpv4Packet::new_unchecked(ip.payload_mut());
+        icmp_repr.emit(&mut icmp, &checksums);
+        ping
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsock_frames_mode_binds_0600_socket_passes_health_before_guest_and_cleans_up_on_stop() {
+        use local_sandbox_core::runtime::prepare_unix_socket_path;
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{EthernetFrame, Icmpv4Packet, Icmpv4Repr, Ipv4Packet};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let base = tempfile::tempdir().unwrap();
+        // Use a > 100-byte deep runtime_dir to exercise the 96-byte short-symlink bind path.
+        let runtime_dir = base
+            .path()
+            .join("nested-aaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("nested-bbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .join("nested-cccccccccccccccccccccccccc")
+            .join("sandbox-vsock-test");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let sandbox_id = SandboxId::new();
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: SmoltcpTransportMode::VsockFrames {
+                port: DEFAULT_VSOCK_FRAMES_PORT,
+            },
+            ..SmoltcpNetworkConfig::default()
+        });
+
+        let handle = mgr
+            .start_with_options(sandbox_id, &runtime_dir, None, false)
+            .unwrap();
+
+        // Session must be healthy immediately BEFORE any guest connects.
+        mgr.ensure_healthy(&handle).unwrap();
+        assert!(handle.take_vm_net_fd().unwrap().is_none());
+
+        let expected_path = runtime_dir.join(format!(
+            "{DEFAULT_VSOCK_SOCKET_NAME}_{DEFAULT_VSOCK_FRAMES_PORT}"
+        ));
+        assert_eq!(
+            handle.attachment(),
+            &NetworkAttachment::VsockFrames {
+                listener_path: expected_path.clone(),
+                port: DEFAULT_VSOCK_FRAMES_PORT,
+            }
+        );
+        let sock_meta = fs::symlink_metadata(&expected_path).unwrap();
+        assert_eq!(sock_meta.mode() & 0o777, 0o600);
+
+        // Connect using the shared short-path helper and send an ICMP echo to the gateway.
+        let connect_guard = prepare_unix_socket_path(
+            &runtime_dir,
+            &format!("{DEFAULT_VSOCK_SOCKET_NAME}_{DEFAULT_VSOCK_FRAMES_PORT}"),
+        )
+        .unwrap();
+        let mut guest = UnixStream::connect(connect_guard.bind_path()).unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let ping = build_gateway_icmp_echo(
+            [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
+            0x1337,
+            9,
+            b"mgr-vsock",
+        );
+        let len_le = u16::try_from(ping.len()).unwrap().to_le_bytes();
+        guest.write_all(&len_le).unwrap();
+        guest.write_all(&ping).unwrap();
+
+        let mut hdr = [0u8; 2];
+        guest.read_exact(&mut hdr).unwrap();
+        let reply_len = usize::from(u16::from_le_bytes(hdr));
+        let mut reply = vec![0u8; reply_len];
+        guest.read_exact(&mut reply).unwrap();
+
+        let eth = EthernetFrame::new_checked(&reply).unwrap();
+        let ipv4 = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let icmp = Icmpv4Packet::new_checked(ipv4.payload()).unwrap();
+        let parsed = Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).unwrap();
+        assert!(matches!(
+            parsed,
+            Icmpv4Repr::EchoReply {
+                ident: 0x1337,
+                seq_no: 9,
+                data: b"mgr-vsock",
+            }
+        ));
+
+        drop(guest);
+        drop(connect_guard);
+        mgr.stop(&handle).unwrap();
+        assert!(
+            !expected_path.exists(),
+            "stop() must remove the bound vsock listener socket"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vsock_frames_mode_rejects_port_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: SmoltcpTransportMode::VsockFrames { port: 0 },
+            ..SmoltcpNetworkConfig::default()
+        });
+        let err = mgr
+            .start_with_options(SandboxId::new(), dir.path(), None, false)
+            .unwrap_err();
+        assert!(matches!(err, SandboxError::InvalidRequest { .. }));
     }
 }
