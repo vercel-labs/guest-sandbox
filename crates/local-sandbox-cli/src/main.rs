@@ -284,7 +284,7 @@ async fn run_capabilities_command(
     {
         let _ = vz_runner;
         let doctor_report = check_linux_host_readiness(&default_sandboxes_dir());
-        let vmm_path = match resolve_or_pull_runtime_file(
+        let vmm_path = if let Ok(path) = resolve_or_pull_runtime_file(
             vmm_binary,
             DEFAULT_VMM_BINARY_FILENAME,
             "--vmm-binary",
@@ -293,11 +293,10 @@ async fn run_capabilities_command(
         )
         .await
         {
-            Ok(path) => Some(path),
-            Err(_) => {
-                let cached = local_sandbox_linux::default_vmm_binary_path();
-                cached.is_file().then_some(cached)
-            }
+            Some(path)
+        } else {
+            let cached = local_sandbox_linux::default_vmm_binary_path();
+            cached.is_file().then_some(cached)
         };
         let firecracker_version = vmm_path
             .as_deref()
