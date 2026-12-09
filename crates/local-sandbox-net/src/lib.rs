@@ -11,8 +11,13 @@ pub mod network;
 pub mod policy;
 
 pub use error::{NetError, NetResult};
-pub use manager::{SmoltcpNetworkConfig, SmoltcpNetworkManager, SmoltcpNetworkSession};
-pub use network::{NetBackend, NetOptions};
+pub use manager::{
+    SmoltcpNetworkConfig, SmoltcpNetworkManager, SmoltcpNetworkSession, SmoltcpTransportMode,
+    DEFAULT_VSOCK_FRAMES_PORT, DEFAULT_VSOCK_SOCKET_NAME,
+};
+#[cfg(unix)]
+pub use network::{FrameTap, VsockFrameTap};
+pub use network::{NetBackend, NetOptions, VSOCK_MAX_FRAME_LEN};
 pub use policy::{
     PolicyMode, PolicySnapshot, PolicyStore, PolicySummary, ServiceRoute, ServiceSnapshot,
     ServiceSpec, ServiceStore, ServiceSummary, SubnetSet,

@@ -22,7 +22,7 @@ use std::{
 #[cfg(unix)]
 use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncWrite},
-    net::{TcpListener, UnixStream},
+    net::TcpListener,
     time::timeout,
 };
 
@@ -383,18 +383,15 @@ async fn handle_proxy_connection<T: AsyncRead + AsyncWrite + Unpin>(
         })?
         .ok_or_else(|| SandboxError::provider("agent transport admission closed"))?;
     let transport_wait_ms = transport_wait_started.elapsed().as_millis();
-    let mut agent = timeout(
-        CONNECT_TIMEOUT,
-        UnixStream::connect(agent_socket.socket_path()),
-    )
-    .await
-    .map_err(|_| SandboxError::provider("agent connect timeout"))?
-    .map_err(|error| {
-        SandboxError::provider(format!(
-            "failed to connect to agent at {}: {error}",
-            agent_socket.socket_path().display()
-        ))
-    })?;
+    let mut agent = timeout(CONNECT_TIMEOUT, agent_socket.connect())
+        .await
+        .map_err(|_| SandboxError::provider("agent connect timeout"))?
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to connect to agent at {}: {error}",
+                agent_socket.socket_path().display()
+            ))
+        })?;
 
     timeout(
         CONNECT_TIMEOUT,
@@ -686,5 +683,57 @@ mod tests {
             proxy.stop_all(id).unwrap();
         }
         std::fs::remove_file(socket_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_port_proxy_forwards_over_vsock_mux_connect_handshake() {
+        use crate::runtime::agent::AgentSocketProtocol;
+
+        let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
+        let socket_path = std::env::temp_dir().join(format!("lsb-proxy-mux-{short}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut mux_req = [0u8; 13];
+            socket.read_exact(&mut mux_req).await.unwrap();
+            assert_eq!(&mux_req, b"CONNECT 1024\n");
+            socket.write_all(b"OK 1073741824\n").await.unwrap();
+
+            let request: AgentRequest = read_frame(&mut socket).await.unwrap();
+            assert!(matches!(request, AgentRequest::Connect { port: 8080 }));
+            write_frame(&mut socket, &AgentResponse::ConnectOk)
+                .await
+                .unwrap();
+
+            let mut buf = [0u8; 5];
+            socket.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hello");
+            socket.write_all(b"world").await.unwrap();
+        });
+
+        let proxy = AgentPortProxy::default();
+        let id = SandboxId::new();
+        let handle = AgentSocketHandle::with_protocol(
+            socket_path.clone(),
+            AgentSocketProtocol::VsockMux { port: 1024 },
+        );
+        let host_port = proxy.start(id, handle, 8080).unwrap();
+
+        let mut client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, host_port))
+            .await
+            .unwrap();
+        client.write_all(b"hello").await.unwrap();
+        let mut reply = [0u8; 5];
+        timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"world");
+
+        server.await.unwrap();
+        proxy.stop_all(id).unwrap();
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

@@ -696,7 +696,9 @@ pub fn copy_base_image(source: &Path, destination: &Path) -> SandboxResult<()> {
     clone_image(source, destination)
 }
 
-/// Clone `source` to `destination`, preferring copy-on-write APFS clones on macOS.
+/// Clone `source` to `destination`, preferring copy-on-write reflinks (`cp -c` on macOS,
+/// `FICLONE` on Linux) and falling back to sparse extent copying on Linux filesystems
+/// without reflink support.
 pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -705,6 +707,11 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
     }
 
     let _ = fs::remove_file(destination);
+
+    #[cfg(target_os = "linux")]
+    {
+        clone_image_linux(source, destination)
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -723,6 +730,7 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fs::copy(source, destination).map(|_| ()).map_err(|error| {
         SandboxError::provider(format!(
             "failed to copy disk image {} -> {}: {error}",
@@ -730,6 +738,211 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
             destination.display()
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn clone_image_linux(source: &Path, destination: &Path) -> SandboxResult<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let src = fs::File::open(source).map_err(|error| {
+        SandboxError::provider(format!(
+            "failed to open source disk image {}: {error}",
+            source.display()
+        ))
+    })?;
+    let len = src
+        .metadata()
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to stat source disk image {}: {error}",
+                source.display()
+            ))
+        })?
+        .len();
+    let dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to create destination disk image {}: {error}",
+                destination.display()
+            ))
+        })?;
+
+    let cloned = match rustix::fs::ioctl_ficlone(&dst, &src) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::XDEV | rustix::io::Errno::INVAL) => {
+            sparse_copy_file(&src, &dst, len)
+        }
+        Err(error) => Err(std::io::Error::from(error)),
+    };
+    if let Err(error) = cloned {
+        drop(dst);
+        let _ = fs::remove_file(destination);
+        return Err(SandboxError::provider(format!(
+            "failed to clone disk image {} -> {}: {error}",
+            source.display(),
+            destination.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn sparse_copy_file(src: &fs::File, dst: &fs::File, len: u64) -> std::io::Result<()> {
+    use rustix::fs::{seek, SeekFrom};
+    use rustix::io::Errno;
+
+    if i64::try_from(len).is_err() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("disk image length {len} exceeds maximum seekable file size"),
+        ));
+    }
+
+    dst.set_len(len)?;
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut scratch = Vec::new();
+    let mut offset: u64 = 0;
+    while offset < len {
+        let data_start = match seek(src, SeekFrom::Data(offset)) {
+            Ok(pos) => pos,
+            // A trailing hole from `offset` to EOF returns ENXIO; `set_len` already sized `dst`.
+            Err(Errno::NXIO) => break,
+            Err(Errno::INVAL | Errno::OPNOTSUPP) => {
+                copy_file_extent(src, dst, offset, len - offset, &mut scratch)?;
+                break;
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+        if data_start >= len {
+            break;
+        }
+        let hole_start = match seek(src, SeekFrom::Hole(data_start)) {
+            Ok(pos) => pos.min(len),
+            Err(Errno::NXIO) => len,
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+        if hole_start <= data_start {
+            break;
+        }
+        copy_file_extent(src, dst, data_start, hole_start - data_start, &mut scratch)?;
+        offset = hole_start;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_file_extent(
+    src: &fs::File,
+    dst: &fs::File,
+    start: u64,
+    length: u64,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    const COPY_FILE_RANGE_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
+    let mut off_in = start;
+    let mut off_out = start;
+    let mut remaining = length;
+
+    while remaining > 0 {
+        let chunk =
+            usize::try_from(remaining.min(COPY_FILE_RANGE_CHUNK_BYTES)).unwrap_or(usize::MAX);
+        match rustix::fs::copy_file_range(src, Some(&mut off_in), dst, Some(&mut off_out), chunk) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF during copy_file_range extent copy",
+                ));
+            }
+            Ok(copied) => {
+                remaining = remaining.saturating_sub(copied as u64);
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(
+                rustix::io::Errno::XDEV
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOSYS,
+            ) => break,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    if remaining == 0 {
+        return Ok(());
+    }
+
+    copy_file_extent_pread_pwrite(src, dst, off_in, off_out, remaining, scratch)
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn copy_file_extent(
+    src: &fs::File,
+    dst: &fs::File,
+    start: u64,
+    length: u64,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    copy_file_extent_pread_pwrite(src, dst, start, start, length, scratch)
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn copy_file_extent_pread_pwrite(
+    src: &fs::File,
+    dst: &fs::File,
+    mut off_in: u64,
+    mut off_out: u64,
+    mut remaining: u64,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    const BUF_LEN: usize = 256 * 1024;
+    if scratch.len() < BUF_LEN {
+        scratch.resize(BUF_LEN, 0);
+    }
+
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
+        let read = loop {
+            match src.read_at(&mut scratch[..to_read], off_in) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                other => break other?,
+            }
+        };
+        if read == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "unexpected EOF during sparse extent copy",
+            ));
+        }
+        let mut written = 0;
+        while written < read {
+            let n = loop {
+                match dst.write_at(&scratch[written..read], off_out + written as u64) {
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    other => break other?,
+                }
+            };
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "write_at wrote 0 bytes during sparse extent copy",
+                ));
+            }
+            written += n;
+        }
+        off_in += read as u64;
+        off_out += read as u64;
+        remaining = remaining.saturating_sub(read as u64);
+    }
+    Ok(())
 }
 
 /// Takes the exclusive root lock without blocking. A held lock returns an error.
@@ -1798,6 +2011,127 @@ mod tests {
         assert!(foreign.exists());
         assert!(own_with_disk.path.as_path().exists());
         assert!(!own.path.as_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sparse_copy_preserves_data_extents_and_trailing_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+
+        // Layout: 16 MiB leading hole, 4 KiB data, 32 MiB middle hole, 8 KiB data, 32 MiB trailing
+        // hole (large enough that both Linux ext4 and macOS APFS preserve every sparse hole).
+        const LOGICAL_LEN: u64 = 80 * 1024 * 1024;
+        const FIRST_OFF: u64 = 16 * 1024 * 1024;
+        const SECOND_OFF: u64 = 48 * 1024 * 1024;
+
+        let root = scratch_dir("sparse-copy");
+        let src_path = root.join("src.img");
+        let dst_path = root.join("dst.img");
+        let first_payload = vec![0xABu8; 4096];
+        let second_payload = vec![0xCDu8; 8192];
+
+        {
+            let src = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&src_path)
+                .unwrap();
+            src.set_len(LOGICAL_LEN).unwrap();
+            src.write_all_at(&first_payload, FIRST_OFF).unwrap();
+            src.write_all_at(&second_payload, SECOND_OFF).unwrap();
+        }
+
+        let src = fs::File::open(&src_path).unwrap();
+        let dst = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dst_path)
+            .unwrap();
+        sparse_copy_file(&src, &dst, LOGICAL_LEN).unwrap();
+        drop(dst);
+
+        let dst_meta = fs::metadata(&dst_path).unwrap();
+        assert_eq!(dst_meta.len(), LOGICAL_LEN);
+        assert_eq!(dst_meta.mode() & 0o777, 0o600);
+        // Allocated bytes must remain far below the 80 MiB logical size.
+        let allocated_bytes = dst_meta.blocks() * 512;
+        assert!(
+            allocated_bytes < 1024 * 1024,
+            "expected sparse allocation < 1 MiB, got {allocated_bytes} bytes"
+        );
+
+        let dst_read = fs::File::open(&dst_path).unwrap();
+        let mut check_leading = vec![0xFFu8; 4096];
+        dst_read.read_exact_at(&mut check_leading, 0).unwrap();
+        assert!(check_leading.iter().all(|&b| b == 0));
+
+        let mut check_first = vec![0u8; first_payload.len()];
+        dst_read.read_exact_at(&mut check_first, FIRST_OFF).unwrap();
+        assert_eq!(check_first, first_payload);
+
+        let mut check_middle = vec![0xFFu8; 4096];
+        dst_read
+            .read_exact_at(&mut check_middle, FIRST_OFF + 65_536)
+            .unwrap();
+        assert!(check_middle.iter().all(|&b| b == 0));
+
+        let mut check_second = vec![0u8; second_payload.len()];
+        dst_read
+            .read_exact_at(&mut check_second, SECOND_OFF)
+            .unwrap();
+        assert_eq!(check_second, second_payload);
+
+        let mut check_trailing = vec![0xFFu8; 4096];
+        dst_read
+            .read_exact_at(&mut check_trailing, LOGICAL_LEN - 4096)
+            .unwrap();
+        assert!(check_trailing.iter().all(|&b| b == 0));
+
+        // Also test empty file and all-hole file (pure ENXIO at offset 0).
+        let empty_src = root.join("empty.img");
+        let empty_dst = root.join("empty-dst.img");
+        fs::File::create(&empty_src).unwrap();
+        sparse_copy_file(
+            &fs::File::open(&empty_src).unwrap(),
+            &fs::File::create(&empty_dst).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&empty_dst).unwrap().len(), 0);
+
+        let hole_src = root.join("hole.img");
+        let hole_dst = root.join("hole-dst.img");
+        let f = fs::File::create(&hole_src).unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap();
+        drop(f);
+        sparse_copy_file(
+            &fs::File::open(&hole_src).unwrap(),
+            &fs::File::create(&hole_dst).unwrap(),
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let hole_meta = fs::metadata(&hole_dst).unwrap();
+        assert_eq!(hole_meta.len(), 32 * 1024 * 1024);
+        assert_eq!(hole_meta.blocks(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clone_image_copies_contents_and_replaces_existing_destination() {
+        let root = scratch_dir("clone-image");
+        let src = root.join("base.img");
+        let dst = root.join("nested").join("disk.img");
+        fs::write(&src, b"base-image-bytes").unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, b"stale").unwrap();
+
+        clone_image(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"base-image-bytes");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

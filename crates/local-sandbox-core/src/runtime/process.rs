@@ -1,5 +1,6 @@
 //! Process lifecycle seam for managed sandboxes.
 
+pub use crate::runtime::agent::{AgentSocketEndpoint, AgentSocketProtocol};
 use crate::runtime::network::NetworkAttachment;
 use crate::{SandboxArchitecture, SandboxError, SandboxId, SandboxResources, SandboxResult};
 use std::{
@@ -38,25 +39,20 @@ pub fn retry_interrupted_io<T>(
     }
 }
 
-/// Returns true only when `kill -0` reports `No such process` (`ESRCH`) for `pid`.
+/// Returns true only when probing `pid` with signal 0 reports `No such process` (`ESRCH`).
 ///
-/// Success, permission errors, invalid PIDs, a missing binary, and unknown output all return false.
+/// Success, permission errors (`EPERM`), invalid PIDs, and unknown errors all return false.
 /// A PID reused by an unrelated live process reads as alive.
 #[cfg(unix)]
 #[must_use]
 pub fn unix_process_definitely_dead(pid: u32) -> bool {
-    if pid == 0 || i32::try_from(pid).is_err() {
+    let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
-    }
-    match std::process::Command::new("/bin/kill")
-        .env("LC_ALL", "C")
-        .arg("-0")
-        .arg(pid.to_string())
-        .output()
-    {
-        Ok(output) => kill_probe_reports_dead(output.status.success(), &output.stderr),
-        Err(_) => false,
-    }
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+        return false;
+    };
+    kill_probe_result_is_dead(rustix::process::test_kill_process(pid))
 }
 
 /// Non-Unix fallback that never claims a PID is definitely dead.
@@ -66,9 +62,10 @@ pub fn unix_process_definitely_dead(_pid: u32) -> bool {
     false
 }
 
-/// Classifies one `kill -0` result. Only a failed probe with an `ESRCH` message counts as dead.
-fn kill_probe_reports_dead(succeeded: bool, stderr: &[u8]) -> bool {
-    !succeeded && String::from_utf8_lossy(stderr).contains("No such process")
+/// Classifies one `kill(pid, 0)` result. Only `ESRCH` counts as definitely dead.
+#[cfg(unix)]
+fn kill_probe_result_is_dead(result: rustix::io::Result<()>) -> bool {
+    matches!(result, Err(rustix::io::Errno::SRCH))
 }
 
 /// Boot source for a sandbox disk, chosen explicitly by the caller.
@@ -176,6 +173,20 @@ pub trait RunningProcess: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Wire handshake protocol used on [`Self::agent_socket_path`], defaulting to
+    /// [`AgentSocketProtocol::Direct`].
+    fn agent_socket_protocol(&self) -> AgentSocketProtocol {
+        AgentSocketProtocol::Direct
+    }
+
+    /// Host Unix socket path and wire handshake protocol bridged to the guest agent.
+    fn agent_socket_endpoint(&self) -> Option<AgentSocketEndpoint> {
+        self.agent_socket_path().map(|path| AgentSocketEndpoint {
+            path: path.to_path_buf(),
+            protocol: self.agent_socket_protocol(),
+        })
+    }
+
     /// Non-secret diagnostic summary of the process state.
     fn diagnostics(&self) -> String {
         format!(
@@ -208,11 +219,30 @@ impl ProcessHandle {
         runtime_pid: Option<u32>,
         agent_socket_path: Option<PathBuf>,
     ) -> Self {
+        Self::from_static_with_protocol(
+            sandbox_id,
+            token,
+            runtime_pid,
+            agent_socket_path,
+            AgentSocketProtocol::Direct,
+        )
+    }
+
+    /// Construct a static process handle with an explicit guest-agent wire protocol.
+    #[must_use]
+    pub fn from_static_with_protocol(
+        sandbox_id: SandboxId,
+        token: impl Into<String>,
+        runtime_pid: Option<u32>,
+        agent_socket_path: Option<PathBuf>,
+        agent_socket_protocol: AgentSocketProtocol,
+    ) -> Self {
         Self(Arc::new(StaticProcess {
             sandbox_id,
             token: token.into(),
             runtime_pid,
             agent_socket_path,
+            agent_socket_protocol,
         }))
     }
 
@@ -240,6 +270,18 @@ impl ProcessHandle {
         self.0.agent_socket_path()
     }
 
+    /// Wire handshake protocol used on [`Self::agent_socket_path`].
+    #[must_use]
+    pub fn agent_socket_protocol(&self) -> AgentSocketProtocol {
+        self.0.agent_socket_protocol()
+    }
+
+    /// Host Unix socket path and wire handshake protocol bridged to the guest agent.
+    #[must_use]
+    pub fn agent_socket_endpoint(&self) -> Option<AgentSocketEndpoint> {
+        self.0.agent_socket_endpoint()
+    }
+
     /// Non-secret diagnostic summary of the process state.
     #[must_use]
     pub fn diagnostics(&self) -> String {
@@ -259,6 +301,7 @@ struct StaticProcess {
     token: String,
     runtime_pid: Option<u32>,
     agent_socket_path: Option<PathBuf>,
+    agent_socket_protocol: AgentSocketProtocol,
 }
 
 impl RunningProcess for StaticProcess {
@@ -276,6 +319,10 @@ impl RunningProcess for StaticProcess {
 
     fn agent_socket_path(&self) -> Option<&Path> {
         self.agent_socket_path.as_deref()
+    }
+
+    fn agent_socket_protocol(&self) -> AgentSocketProtocol {
+        self.agent_socket_protocol
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -425,22 +472,51 @@ mod tests {
         assert!(unix_process_definitely_dead(pid));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_esrch_from_kill_probe_reports_dead() {
-        assert!(kill_probe_reports_dead(
-            false,
-            b"kill: 42: No such process\n"
-        ));
-        assert!(!kill_probe_reports_dead(true, b""));
-        assert!(!kill_probe_reports_dead(
-            false,
-            b"kill: 42: Operation not permitted\n"
-        ));
-        assert!(!kill_probe_reports_dead(
-            false,
-            b"kill: unexpected output\n"
-        ));
-        assert!(!kill_probe_reports_dead(false, b""));
+        use rustix::io::Errno;
+
+        assert!(kill_probe_result_is_dead(Err(Errno::SRCH)));
+        assert!(!kill_probe_result_is_dead(Ok(())));
+        assert!(!kill_probe_result_is_dead(Err(Errno::PERM)));
+        assert!(!kill_probe_result_is_dead(Err(Errno::INVAL)));
+    }
+
+    #[test]
+    fn process_handle_defaults_to_direct_protocol_and_supports_vsock_mux() {
+        let direct = ProcessHandle::from_static(
+            SandboxId::new(),
+            "vz:1",
+            None,
+            Some(PathBuf::from("/tmp/direct.sock")),
+        );
+        assert_eq!(direct.agent_socket_protocol(), AgentSocketProtocol::Direct);
+        assert_eq!(
+            direct.agent_socket_endpoint(),
+            Some(AgentSocketEndpoint::direct(PathBuf::from(
+                "/tmp/direct.sock"
+            )))
+        );
+
+        let mux = ProcessHandle::from_static_with_protocol(
+            SandboxId::new(),
+            "fc:1",
+            Some(1234),
+            Some(PathBuf::from("/tmp/vsock.sock")),
+            AgentSocketProtocol::VsockMux { port: 1024 },
+        );
+        assert_eq!(
+            mux.agent_socket_protocol(),
+            AgentSocketProtocol::VsockMux { port: 1024 }
+        );
+        assert_eq!(
+            mux.agent_socket_endpoint(),
+            Some(AgentSocketEndpoint::vsock_mux(
+                PathBuf::from("/tmp/vsock.sock"),
+                1024
+            ))
+        );
     }
 
     #[test]

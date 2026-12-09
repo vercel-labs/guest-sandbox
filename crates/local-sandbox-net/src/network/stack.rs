@@ -8,7 +8,8 @@ use crate::egress::{
 use crate::error::{NetError, NetResult};
 use crate::network::dhcp::DhcpServer;
 use crate::network::dns::DnsServer;
-use crate::network::net_fd::NetFdTap;
+#[cfg(unix)]
+use crate::network::frame_tap::FrameTap;
 use crate::network::tap::{
     create_interface, gateway_smoltcp_ip, FilteredEndpoint, TapDevice, GATEWAY_IP, HOST_IP,
     HOST_LOOPBACK_IP,
@@ -352,11 +353,12 @@ struct UdpListenerEntry {
 }
 
 /// Runs the single-owner `smoltcp` reactor loop over `tap` until `shutdown_rx` signals or
-/// the socketpair closes.
+/// the underlying frame transport closes.
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn run_reactor(
+pub(crate) async fn run_reactor<T: FrameTap>(
     backend: Arc<NetBackend>,
-    tap: NetFdTap,
+    mut tap: T,
     dns_server: DnsServer,
     mut shutdown_rx: watch::Receiver<bool>,
     ready: Option<oneshot::Sender<()>>,
@@ -724,9 +726,10 @@ impl TapPushTxExt for TapDevice {
     }
 }
 
-async fn flush_tap_tx(
+#[cfg(unix)]
+async fn flush_tap_tx<T: FrameTap>(
     tap_dev: &mut TapDevice,
-    tap: &NetFdTap,
+    tap: &T,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> NetResult<()> {
     while let Some(frame) = tap_dev.pop_tx() {

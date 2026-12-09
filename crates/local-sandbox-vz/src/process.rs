@@ -714,7 +714,7 @@ impl VzProcessSpawner {
                     "local-sandbox-vz requires an inherited socketpair fd from the network backend",
                 )
             })?,
-            other @ NetworkAttachment::Custom(_) => {
+            other @ (NetworkAttachment::Custom(_) | NetworkAttachment::VsockFrames { .. }) => {
                 return Err(SandboxError::unsupported(format!(
                     "local-sandbox-vz requires socketpair networking, got {other:?}"
                 )));
@@ -821,7 +821,7 @@ impl ProcessSpawner for VzProcessSpawner {
                     "local-sandbox-vz requires an inherited socketpair fd from the network backend",
                 )
             })?,
-            other @ NetworkAttachment::Custom(_) => {
+            other @ (NetworkAttachment::Custom(_) | NetworkAttachment::VsockFrames { .. }) => {
                 return Err(SandboxError::unsupported(format!(
                     "local-sandbox-vz requires socketpair networking, got {other:?}"
                 )));
