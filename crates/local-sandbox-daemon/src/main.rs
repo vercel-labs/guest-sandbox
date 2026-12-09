@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use local_sandbox_daemon::{
-    run, run_in_memory, DaemonConfig, ENV_INITRD, ENV_KERNEL, ENV_VZ_RUNNER,
+    run, run_in_memory, DaemonConfig, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, ENV_VZ_RUNNER,
 };
 use std::{future::Future, path::PathBuf};
 
@@ -24,22 +24,26 @@ struct Args {
     #[arg(long, env = "LOCAL_SANDBOX_OFFLINE", conflicts_with = "in_memory")]
     offline: bool,
 
-    /// Optional explicit path to the `local-sandbox-vz` Swift runner binary.
+    /// Optional explicit path to the `local-sandbox-vz` Swift runner binary (macOS).
     #[arg(long, env = ENV_VZ_RUNNER, conflicts_with = "in_memory")]
     vz_runner: Option<PathBuf>,
 
-    /// Optional explicit path to the guest Linux kernel (`vmlinux-arm64`).
+    /// Optional explicit path to the Firecracker VMM binary (Linux).
+    #[arg(long, env = ENV_VMM_BINARY, conflicts_with = "in_memory")]
+    vmm_binary: Option<PathBuf>,
+
+    /// Optional explicit path to the guest Linux kernel (`vmlinux-<arch>`).
     #[arg(long, env = ENV_KERNEL, conflicts_with = "in_memory")]
     kernel: Option<PathBuf>,
 
-    /// Optional explicit path to the guest initramfs (`initrd-arm64.cpio.gz`).
+    /// Optional explicit path to the guest initramfs (`initrd-<arch>.cpio.gz`).
     #[arg(long, env = ENV_INITRD, conflicts_with = "in_memory")]
     initrd: Option<PathBuf>,
 
     /// Run with an in-memory sandbox provider (for SDK compatibility testing without VMs).
     #[arg(
         long,
-        conflicts_with_all = ["image", "vz_runner", "kernel", "initrd"]
+        conflicts_with_all = ["image", "vz_runner", "vmm_binary", "kernel", "initrd"]
     )]
     in_memory: bool,
 }
@@ -64,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
             instance_dir: args.instance_dir,
             image: args.image,
             vz_runner: args.vz_runner,
+            vmm_binary: args.vmm_binary,
             kernel: args.kernel,
             initrd: args.initrd,
             offline: args.offline,

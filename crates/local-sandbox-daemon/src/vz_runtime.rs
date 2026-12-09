@@ -229,6 +229,7 @@ pub fn unoverridden_runtime_components(
 /// Ensure missing or outdated pinned runtime artifacts are installed (auto-pulling from
 /// GHCR unless `offline` is set), and resolve the effective base ext4 disk path plus
 /// immutable digest-keyed runtime binary paths when resolved from runtime cache.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub async fn ensure_daemon_runtime_and_image(
     explicit_image: Option<&Path>,
     explicit_runner: Option<&Path>,

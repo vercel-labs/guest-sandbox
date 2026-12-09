@@ -7,6 +7,7 @@ members = [
   "crates/local-sandbox-protocol",
   "crates/local-sandbox-guest-agent",
   "crates/local-sandbox-vz",
+  "crates/local-sandbox-linux",
   "crates/local-sandbox-daemon",
   "crates/local-sandbox-cli",
 ]
