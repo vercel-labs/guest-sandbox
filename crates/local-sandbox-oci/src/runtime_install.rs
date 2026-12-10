@@ -1159,6 +1159,8 @@ fn persist_file_atomic(src: &Path, dest: &Path, mode: u32) -> OciResult<()> {
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut reader = open_regular_nofollow(src)?;
     std::io::copy(&mut reader, temp.as_file_mut())?;
     temp.as_file().sync_all()?;

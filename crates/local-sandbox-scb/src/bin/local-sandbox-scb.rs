@@ -5,9 +5,7 @@
 //! `HTTP CONNECT` and plaintext-refusal proxy.
 
 use std::collections::BTreeMap;
-use std::fs;
-#[cfg(not(windows))]
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -326,7 +324,11 @@ fn write_public_ca_pem(path: &Path, ca_pem: &str) -> Result<(), String> {
                         path.display()
                     ));
                 }
-                if let Err(err) = fs::rename(&tmp_path, path) {
+                #[cfg(windows)]
+                let rename_res = local_sandbox_win32::rename_with_retry(&tmp_path, path);
+                #[cfg(not(windows))]
+                let rename_res = fs::rename(&tmp_path, path);
+                if let Err(err) = rename_res {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!(
                         "failed to rename CA certificate '{}': {err}",

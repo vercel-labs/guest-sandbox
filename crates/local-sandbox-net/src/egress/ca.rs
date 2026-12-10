@@ -965,6 +965,7 @@ impl Drop for TempFileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
@@ -979,6 +980,8 @@ mod tests {
         assert!(lifetime <= CA_VALIDITY);
 
         let meta = fs::metadata(&keypair_path).unwrap();
+        assert!(meta.is_file());
+        #[cfg(unix)]
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
         let ca2 = EgressAuthority::load_or_create_cert_authority(&keypair_path).unwrap();
@@ -986,12 +989,15 @@ mod tests {
         assert_eq!(ca1.spki_sha256(), ca2.spki_sha256());
 
         // Public PEM refuses symlinks without modifying target.
-        let secret_target = dir.path().join("secret.pem");
-        fs::write(&secret_target, b"keep-me").unwrap();
-        let link_path = dir.path().join(CA_PEM_FILE);
-        std::os::unix::fs::symlink(&secret_target, &link_path).unwrap();
-        assert!(ca2.write_public_pem(&link_path).is_err());
-        assert_eq!(fs::read(&secret_target).unwrap(), b"keep-me");
+        #[cfg(unix)]
+        {
+            let secret_target = dir.path().join("secret.pem");
+            fs::write(&secret_target, b"keep-me").unwrap();
+            let link_path = dir.path().join(CA_PEM_FILE);
+            std::os::unix::fs::symlink(&secret_target, &link_path).unwrap();
+            assert!(ca2.write_public_pem(&link_path).is_err());
+            assert_eq!(fs::read(&secret_target).unwrap(), b"keep-me");
+        }
 
         let pub_path = dir.path().join("public/egress-ca.pem");
         ca2.write_public_pem(&pub_path).unwrap();
@@ -1018,6 +1024,7 @@ mod tests {
         assert_eq!(ca2.cached_leaves(), LEAF_CACHE_LIMIT);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_rejects_insecure_perms_and_symlinks() {
         let dir = tempdir().unwrap();

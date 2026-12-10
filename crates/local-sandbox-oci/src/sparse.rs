@@ -115,6 +115,8 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> OciResult<()>
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     temp.as_file().write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(dest).map_err(|err| OciError::Io(err.error))?;
@@ -191,6 +193,8 @@ pub fn decompress_zstd_verified_cancellable(
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
 
     if sparse {
         #[cfg(windows)]

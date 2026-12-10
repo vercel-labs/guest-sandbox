@@ -1236,6 +1236,17 @@ mod tests {
     use local_sandbox_core::{NetworkPolicyMode, SetNetworkPolicyRequest};
     use serde_json::json;
 
+    fn test_transport() -> SmoltcpTransportMode {
+        #[cfg(unix)]
+        {
+            SmoltcpTransportMode::SocketPair
+        }
+        #[cfg(not(unix))]
+        {
+            SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT)
+        }
+    }
+
     #[test]
     fn path_validation_rejects_parent_segments_symlinks_and_case_folding() {
         let base = tempfile::tempdir().unwrap();
@@ -1267,7 +1278,7 @@ mod tests {
             Path::new("/tmp/Runtime"),
         ));
 
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", windows)) {
             assert!(validate_runtime_and_keypair_paths(
                 &base.path().join("NewRuntime"),
                 Some(&base.path().join("newruntime").join("private.pem")),
@@ -1286,14 +1297,23 @@ mod tests {
         let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
             host_service_tcp_ports: vec![9000],
             egress_ca_keypair: Some(keypair_path),
+            transport: test_transport(),
             ..SmoltcpNetworkConfig::default()
         });
 
         let sandbox_id = SandboxId::new();
         let handle = mgr.start(sandbox_id, &runtime_dir, None).unwrap();
         mgr.ensure_healthy(&handle).unwrap();
-        assert!(handle.take_vm_net_fd().unwrap().is_some());
-        assert!(handle.take_vm_net_fd().unwrap().is_none());
+        #[cfg(unix)]
+        {
+            assert!(handle.take_vm_net_fd().unwrap().is_some());
+            assert!(handle.take_vm_net_fd().unwrap().is_none());
+        }
+        #[cfg(not(unix))]
+        assert!(matches!(
+            handle.attachment(),
+            NetworkAttachment::VsockFrames { .. }
+        ));
 
         // Invalid policy must fail as InvalidRequest WITHOUT poisoning backend_status.
         let invalid_req = SetNetworkPolicyRequest::from_policy(NetworkPolicy {
@@ -1345,6 +1365,7 @@ mod tests {
             handshake_timeout: Duration::from_secs(6),
             upstream_header_timeout: Duration::from_secs(12),
             request_read_timeout: Duration::from_secs(30),
+            transport: test_transport(),
             ..SmoltcpNetworkConfig::default()
         }));
 
@@ -1383,13 +1404,15 @@ mod tests {
         mgr.stop(&handle).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn start_with_options_gates_egress_ca_keypair_persistence() {
         let base = tempfile::tempdir().unwrap();
         let runtime_dir = base.path().join("sandbox-1");
         let sandbox_id = SandboxId::new();
-        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig::default());
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: test_transport(),
+            ..SmoltcpNetworkConfig::default()
+        });
 
         // Ephemeral / disk-only (`persist_egress_ca = false`): CA stays in memory.
         let mem_handle = mgr

@@ -2237,7 +2237,7 @@ fn write_persisted_commands(
             ))
         })?;
         drop(file);
-        std::fs::rename(&tmp_path, &path).map_err(|error| {
+        crate::runtime::host::rename_atomic(&tmp_path, &path).map_err(|error| {
             SandboxError::provider(format!(
                 "failed committing command metadata {}: {error}",
                 path.display()
