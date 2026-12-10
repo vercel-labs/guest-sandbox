@@ -1,6 +1,6 @@
 # RFC 0014: Native Windows Virtualization with OpenVMM and WHP
 
-Status: stage-0
+Status: stage-1
 Date: 2026-12-10
 Updated: 2026-12-10
 
@@ -164,14 +164,14 @@ hybrid `virtio-vsock` relay. `local-sandbox` owns the HTTP daemon API,
 drivers, ReFS block cloning, UAC elevation wrappers, and WSL2 nested-VM
 management are out of scope for Phase 1.
 
-As of Stage 0 (`3fd859e`), macOS VZ and Linux KVM Firecracker are implemented
-and live-tested, while **zero** Windows provider code, `openvmm.exe` builds,
-Windows `AF_UNIX` adapters, or live WHP runs exist yet. Every new Windows
-crate, wrapper, or workflow added in Phase 1 must close a concrete Windows gap,
-preserve `unsafe_code = "forbid"` in all shared crates without affecting macOS
-or Linux behavior, and carry a clear retirement trigger where applicable (such
-as retiring our `openvmm-ghcr.yml` compilation workflow once Microsoft ships
-signed `openvmm.exe` release binaries).
+As of Stage 1 (following the Phase 0 empirical spike on `windows-2025` and a
+live Windows 11 LTSC `x86_64` WHP host), all five Phase 0 technical gates are
+verified; **zero** Windows provider code has merged into `main` yet, and every
+new Windows crate, wrapper, or workflow added in Phase 1 must close a concrete
+Windows gap, preserve `unsafe_code = "forbid"` in all shared crates without
+affecting macOS or Linux behavior, and carry a clear retirement trigger where
+applicable (such as retiring our `openvmm-ghcr.yml` compilation workflow once
+Microsoft ships signed `openvmm.exe` release binaries).
 
 ### Public contracts: capabilities, binaries, and CLI flags
 
@@ -303,24 +303,28 @@ processes if `local-sandbox-daemon.exe` crashes.
 OpenVMM's direct Linux loader (`vm/loader/src/linux.rs`) loads our existing
 GHCR static ELF `vmlinux-x86_64` binary without UEFI firmware (and
 `load_linux_arm64` loads uncompressed ARM64 `Image` binaries with `ARMd` magic
-for future ARM64 bring-up). Source inspection of `openvmm_entry/src/lib.rs`
-shows that when `--hv` is omitted, `VirtioBusCli::Auto` routes Virtio devices
-onto legacy `VirtioBus::Pci` (not MMIO, PCIe, or VPCI). The provisional Phase 1
-launch topology (exact `v0.6.0` flags and bus choice pinned in Phase 0)
-configures:
+for future ARM64 bring-up). Phase 0 empirically verified the exact `v0.6.0`
+Phase 1 launch topology—running with zero `--hv`, zero VMBus, and zero UEFI:
 
-- Direct Linux boot with `--kernel`, `--initrd`, and `--cmdline` (serial on
-  `ttyS0`, omitting Firecracker's `pci=off` whenever Virtio-PCI is used so
-  Virtio-PCI devices enumerate normally).
-- `--processors <vcpus>` and `--memory size=<mib>M`.
-- A single `--virtio-blk` root disk attaching `<sandbox_dir>\disk.img` as
-  `/dev/vda` (verifying `DiskCli` parsing of Windows drive-letter colons such
-  as `file:C:\...` in Phase 0).
-- A single `--virtio-vsock-path` bound to the short Windows `AF_UNIX` socket
-  base path, with bus selection (`pci` vs. `mmio`) locked by Phase 0 testing.
-- Serial output (`--com1`) routed to a pipe or log file rather than inheriting
-  the daemon console, preventing OpenVMM's interactive `Ctrl-Q` console mode.
-- No `--net`, no `--kernel-vmnic`, no VMBus (`--hv`), and no graphics or UEFI
+- `--single-process` so OpenVMM runs as a single process inside the per-VM Job
+  Object rather than spawning a secondary mesh worker process.
+- Direct Linux boot with `-k <vmlinux-x86_64>`, `-r <initrd-x86_64.cpio.gz>`,
+  and `-c` (`console=ttyS0 8250.nr_uarts=1 panic=1 local_sandbox.rosetta=0
+local_sandbox.net=vsock:1025 local_sandbox.hostname=sbx-<short_id>`, omitting
+  Firecracker's `pci=off` so Kata 6.18.62's compiled-in `CONFIG_VIRTIO_PCI`
+  enumerates PCIe devices).
+- `-p <vcpus>` and `-m <mib>M`.
+- A minimal PCIe root complex and root port
+  (`--pcie-root-complex rc0,segment=0,start_bus=0,end_bus=255,low_mmio=4M,high_mmio=1G --pcie-ecam-below-4gb --pcie-root-port rc0:rp0`)
+  hosting `--virtio-blk file:<sandbox_dir>\disk.img,pcie_port=rp0` (Phase 0
+  confirmed `file:C:\...` drive colons parse cleanly and `/dev/vda` mounts
+  directly).
+- `--virtio-vsock-bus mmio --virtio-vsock-path <short_socket_base>` (Phase 0
+  verified both `mmio` and `pcie:rp1` cleanly; `mmio` needs only one root port).
+- Serial output routed via `--com1 file=<log_path>` rather than inheriting the
+  daemon console, while keeping OpenVMM's `stdin` pipe open for the lifetime of
+  the VM.
+- No `--net`, no `--kernel-vmnic`, no `--hv`/VMBus, and no graphics or UEFI
   devices.
 
 For stopping a running sandbox in Phase 1, `local-sandbox-windows` follows the
@@ -328,14 +332,15 @@ exact layering of RFC 0013: `ManagedSandboxProvider::stop` (`engine.rs:632-641`)
 already flushes the guest `ext4` filesystem via `AgentRequest::Sync` before
 invoking `ProcessSpawner::stop` (there is no guest-agent shutdown RPC in
 `AgentRequest`, and `OpenvmmSpawner::stop` does not invert layering by calling
-`ProtocolAgent`). `OpenvmmSpawner::stop` then terminates `openvmm.exe` cleanly
-via its Job Object. For the ephemeral OCI unpacker VM, PID 1 issues
-`LINUX_REBOOT_CMD_POWER_OFF` after formatting and unpacking; Phase 0 verifies
-both that guest `sync()` flushes host `virtio-blk` buffers before Job Object
-termination and that guest power-off causes `openvmm.exe` to exit cleanly.
-OpenVMM's `--rpc` (`ttrpc` / `vmservice.proto`) control plane is deliberately
-not used in Phase 1 unless Phase 0 reveals a disk-flush requirement that
-`AgentRequest::Sync` alone cannot satisfy.
+`ProtocolAgent`). Phase 0 verified that closing OpenVMM's held `stdin` pipe
+causes its REPL controller to stop the VM cleanly (`vm stopped`, `exit code: 0`)
+in under 1 ms (`~957 µs`) with committed `ext4` writes verified byte-for-byte
+across cold restarts; `OpenvmmSpawner::stop` closes `stdin`, waits briefly for
+clean exit, and falls back to Job Object termination if needed. For the
+ephemeral OCI unpacker VM, Phase 0 confirmed guest `LINUX_REBOOT_CMD_POWER_OFF`
+triggers ACPI S5 cleanly (`guest halted reason=PowerOff`), after which the
+unpacker host closes `stdin` to exit OpenVMM cleanly. OpenVMM's `--rpc`
+(`ttrpc` / `vmservice.proto`) control plane is therefore not needed in Phase 1.
 
 ### Windows `AF_UNIX` async I/O, short socket paths, and the `hvsock` nuance
 
@@ -441,25 +446,31 @@ critical supply-chain and packaging facts that shape our Windows workflows:
 1. **`openvmm-0.6.0-vendor.tar.gz` contains only `vendor/` and `cargo_config`,
    not OpenVMM's source tree**, and `microsoft/openvmm` `Cargo.toml` requires
    **`rust-version = "1.97"`** (`edition = "2024"`), newer than
-   `local-sandbox`'s `1.95.0`. `openvmm-ghcr.yml` therefore checks out
-   OpenVMM's exact **pinned git commit SHA** for `openvmm-v0.6.0`, downloads
-   and verifies `openvmm-0.6.0-vendor.tar.gz` by SHA-256, installs a
-   SHA-256-pinned `protoc` binary, pins Rust `1.97+`, and builds strictly
-   `cargo build --release --frozen --offline -p openvmm` on `windows-2025`
-   (`windows-x86_64` only in Phase 1).
+   `local-sandbox`'s `1.95.0` (so `openvmm-ghcr.yml` sets
+   `RUSTUP_TOOLCHAIN=1.97.0` to override `local-sandbox`'s parent
+   `rust-toolchain.toml`). `openvmm-ghcr.yml` checks out OpenVMM's exact
+   **pinned git commit SHA** (`f5fbeb5b0eacb8540bdf2a7103d747e756260b65`),
+   downloads and verifies `openvmm-0.6.0-vendor.tar.gz` by SHA-256, installs a
+   SHA-256-pinned `protoc` binary, and builds strictly
+   `cargo build --release --frozen --offline -p openvmm --no-default-features --features virt_whp`
+   on `windows-2025` (`windows-x86_64` only in Phase 1). Stripping default
+   features (`gdb`, `tpm`, `disklayer_sqlite`, `net_*`, other hypervisors)
+   keeps the offline build at **18.17 MiB** raw (**5.05 MiB** `zstd -19`) with
+   zero OpenSSL or SQLite C builds.
 2. **Static CRT linking is mandatory on fresh Windows 11.** Rust's
    `x86_64-pc-windows-msvc` target dynamically links `VCRUNTIME140.dll` by
    default, which is _not_ preinstalled on fresh Windows 11. Both
    `openvmm-ghcr.yml` and Windows jobs in `daemon-ghcr.yml` build with
-   `RUSTFLAGS="-C target-feature=+crt-static"` and run a CI `dumpbin
-/dependents` gate that fails if any non-`System32` DLL appears in the PE
-   import table.
+   `RUSTFLAGS="-C target-feature=+crt-static"` and run a CI `dumpbin /dependents`
+   gate that fails if any non-`System32` DLL appears in the PE import table
+   (verified clean in Phase 0: zero `VCRUNTIME140*.dll`).
 3. **OCI packaging and immutable Windows installs.** `openvmm-ghcr.yml` pins
    all GitHub Actions to commit SHAs, reuses a parameterized
    `scripts/generate-third-party-notices.py` (custom upstream copyright header
    and broader SPDX coverage rather than another inline Python script),
-   publishes `openvmm-windows-x86_64.exe`
-   (`application/vnd.vercel.local-sandbox.openvmm.binary.v1`), `LICENSE`, and
+   publishes zstd-compressed `openvmm-windows-x86_64.exe.zst`
+   (`application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd`, shrinking
+   downloads 3.6x from 18.17 MiB to 5.05 MiB), `LICENSE`, and
    `THIRD_PARTY_NOTICES.txt` to `ghcr.io/vercel-labs/local-sandbox/openvmm`
    (omitting a bespoke `openvmm-manifest.json` that no Rust client reads, using
    standard OCI manifest annotations instead), and attaches SLSA build
@@ -662,28 +673,20 @@ with.
 
 ## Unresolved questions
 
-All five questions below are answered by the **Phase 0 `x86_64` WHP spike**
-before RFC 0014 advances to Stage 1:
+Phase 0 empirically resolved Questions 1–4 from Stage 0 (offline OpenVMM
+`v0.6.0` `+crt-static` build at 18.17 MiB / 5.05 MiB `zstd -19` with zero
+non-`System32` DLLs; direct Kata `vmlinux-x86_64` + `node24` boot via
+`--single-process`, PCIe `virtio-blk`, and MMIO/PCIe `virtio-vsock` with zero
+`--hv`; `async-io::Async<socket2::Socket>` over Windows 11 `afunix.sys` passing
+`select!` cancellation and 5 MiB `SD_SEND` half-close draining at 15.0 MiB/s;
+NTFS sparse 30.0 GiB → 550.2 MiB expansion, `AgentRequest::Sync` persistence
+across restarts, and `< 1 ms` stdin-EOF shutdown removing any need for `--rpc`
+in Phase 1; and unprivileged `WHvCreatePartition` + `WHvDeletePartition`
+probing).
 
-1. **Offline vendor build, binary size, and CRT check:** Does pinning OpenVMM
-   `v0.6.0`'s git commit + `openvmm-0.6.0-vendor.tar.gz` + pinned `protoc`
-   build cleanly offline (`-p openvmm`, Rust `1.97+`, `+crt-static`) on
-   `windows-2025` with zero non-`System32` DLL imports, and is the resulting
-   `openvmm.exe` large enough to justify zstd-compressing its GHCR OCI layer?
-2. **Direct Linux boot flags, Virtio bus, and Windows path syntax:** Which
-   exact `v0.6.0` flags (`--virtio-blk` with `file:C:\...` drive colons,
-   `--virtio-vsock-bus` `pci` vs. `mmio`, `--com1`) boot Kata `vmlinux-x86_64`
-   cleanly on WHP, and does Kata `6.18.62` already include `CONFIG_VIRTIO_PCI=y`?
-3. **`async-io::Async<socket2::Socket>` on real Windows 11 `afunix.sys`:** Does
-   wepoll AFD readiness polling handle non-blocking `connect()`, concurrent
-   split read/write halves, `select!` cancellation, and `shutdown(SD_SEND)`
-   half-close draining cleanly under sustained `eth0` and OCI tar traffic?
-4. **`virtio-blk` flush and unpacker `POWER_OFF`:** Does guest
-   `AgentRequest::Sync` reliably commit `ext4` writes to host NTFS before Job
-   Object teardown (or is OpenVMM `--rpc` `ShutdownVM` needed even in Phase 1),
-   and does guest `LINUX_REBOOT_CMD_POWER_OFF` exit `openvmm.exe` cleanly for
-   the unpacker VM?
-5. **Authenticode signing publisher selection:** Does Vercel already hold a
+One operational question remains open ahead of Phase 1 external beta:
+
+1. **Authenticode signing publisher selection:** Does Vercel already hold a
    cloud-backed HSM Authenticode certificate with existing SmartScreen
    publisher reputation, or should we provision Azure Artifact Signing via
    GitHub Actions OIDC ahead of Phase 1 external beta?
