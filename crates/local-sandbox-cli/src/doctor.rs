@@ -44,6 +44,8 @@ pub(crate) struct StorageCheck {
     pub(crate) detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reflink: Option<ReflinkStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -86,54 +88,70 @@ pub(crate) fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn collect_linux_report(
+    data_dir: &Path,
+    remediation: &mut Vec<String>,
+) -> (String, bool, VirtualizationCheck, StorageCheck) {
+    let linux = local_sandbox_linux::check_linux_host_readiness(data_dir);
+    let ready = linux.is_ready();
+    remediation.extend(linux.remediation().iter().cloned());
+
+    let (virt_status, virt_detail) = match &linux.kvm_status {
+        KvmStatus::Ready => (
+            "ok".to_string(),
+            format!("{} is readable and writable", linux.kvm_device.display()),
+        ),
+        KvmStatus::PermissionDenied { detail, .. }
+        | KvmStatus::DeviceMissing { detail, .. }
+        | KvmStatus::Unavailable { detail, .. } => ("fail".to_string(), detail.clone()),
+    };
+
+    let (mut storage_status, mut storage_detail) = match &linux.reflink_status {
+        ReflinkStatus::Supported => (
+            "ok".to_string(),
+            "filesystem supports instant copy-on-write FICLONE reflinks".to_string(),
+        ),
+        ReflinkStatus::UnsupportedFallback { detail } | ReflinkStatus::Unavailable { detail } => {
+            ("info".to_string(), detail.clone())
+        }
+    };
+    if let Some(ref warning) = linux.wsl_windows_fs_warning {
+        storage_status = "warn".to_string();
+        storage_detail.clone_from(warning);
+        remediation.push(
+            "Move sandbox storage off `/mnt/<drive>` onto the native WSL2 Linux ext4 filesystem (for example `--data-dir \"$HOME/.cache/local-sandbox/sandboxes\"`).".to_string(),
+        );
+    }
+
+    (
+        "kvm-firecracker".to_string(),
+        ready,
+        VirtualizationCheck {
+            status: virt_status,
+            detail: virt_detail,
+            kvm: Some(linux.kvm_status),
+            is_wsl: Some(linux.is_wsl),
+            rosetta_available: None,
+            save_restore_supported: Some(ready),
+        },
+        StorageCheck {
+            data_dir: linux.data_dir,
+            status: storage_status,
+            detail: storage_detail,
+            reflink: Some(linux.reflink_status),
+            warning: linux.wsl_windows_fs_warning,
+        },
+    )
+}
+
 pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
     let runtime_artifacts = check_runtime_artifacts();
     let mut remediation = Vec::new();
 
     #[cfg(target_os = "linux")]
-    let (provider, ready, virtualization, storage) = {
-        let linux = local_sandbox_linux::check_linux_host_readiness(data_dir);
-        let ready = linux.is_ready();
-        remediation.extend(linux.remediation().iter().cloned());
-
-        let (virt_status, virt_detail) = match &linux.kvm_status {
-            KvmStatus::Ready => (
-                "ok".to_string(),
-                format!("{} is readable and writable", linux.kvm_device.display()),
-            ),
-            KvmStatus::PermissionDenied { detail, .. }
-            | KvmStatus::DeviceMissing { detail, .. }
-            | KvmStatus::Unavailable { detail, .. } => ("fail".to_string(), detail.clone()),
-        };
-
-        let (storage_status, storage_detail) = match &linux.reflink_status {
-            ReflinkStatus::Supported => (
-                "ok".to_string(),
-                "filesystem supports instant copy-on-write FICLONE reflinks".to_string(),
-            ),
-            ReflinkStatus::UnsupportedFallback { detail }
-            | ReflinkStatus::Unavailable { detail } => ("info".to_string(), detail.clone()),
-        };
-
-        (
-            "kvm-firecracker".to_string(),
-            ready,
-            VirtualizationCheck {
-                status: virt_status,
-                detail: virt_detail,
-                kvm: Some(linux.kvm_status),
-                is_wsl: Some(linux.is_wsl),
-                rosetta_available: None,
-                save_restore_supported: Some(ready),
-            },
-            StorageCheck {
-                data_dir: linux.data_dir,
-                status: storage_status,
-                detail: storage_detail,
-                reflink: Some(linux.reflink_status),
-            },
-        )
-    };
+    let (provider, ready, virtualization, storage) =
+        collect_linux_report(data_dir, &mut remediation);
 
     #[cfg(target_os = "macos")]
     let (provider, ready, virtualization, storage) = {
@@ -144,6 +162,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             status: "ok".to_string(),
             detail: "macOS uses copy-on-write `cp -c` clones on APFS".to_string(),
             reflink: None,
+            warning: None,
         };
         ("vz".to_string(), ready, virtualization, storage)
     };
@@ -173,6 +192,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
                 status: "info".to_string(),
                 detail: "filesystem clone probing is not available on this OS".to_string(),
                 reflink: None,
+                warning: None,
             },
         )
     };
@@ -445,6 +465,7 @@ mod tests {
                 reflink: Some(ReflinkStatus::UnsupportedFallback {
                     detail: "ext4 sparse fallback".to_string(),
                 }),
+                warning: None,
             },
             runtime_artifacts: RuntimeArtifactsCheck {
                 status: "info".to_string(),

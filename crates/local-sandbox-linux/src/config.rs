@@ -379,6 +379,11 @@ pub struct LinuxDoctorReport {
     pub reflink_status: ReflinkStatus,
     /// Whether the host kernel identifies as Windows Subsystem for Linux (WSL2).
     pub is_wsl: bool,
+    /// Optional WSL2 warning when `data_dir` resides on a Windows-mounted
+    /// filesystem (e.g. `/mnt/c`, `9p`/`drvfs`), where sparse disk images and
+    /// Unix sockets suffer severe overhead or fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_windows_fs_warning: Option<String>,
 }
 
 impl LinuxDoctorReport {
@@ -468,6 +473,8 @@ pub fn check_linux_host_readiness(data_dir: &Path) -> LinuxDoctorReport {
         },
     );
 
+    let wsl_windows_fs_warning = detect_wsl_windows_fs_warning(data_dir, is_wsl);
+
     LinuxDoctorReport {
         os: std::env::consts::OS.to_string(),
         arch: arch.to_string(),
@@ -476,7 +483,90 @@ pub fn check_linux_host_readiness(data_dir: &Path) -> LinuxDoctorReport {
         data_dir: data_dir.to_path_buf(),
         reflink_status,
         is_wsl,
+        wsl_windows_fs_warning,
     }
+}
+
+/// Returns `true` when `path` appears to live under a WSL2 Windows drive mount
+/// such as `/mnt/c` or `/mnt/d/...`.
+#[must_use]
+pub fn is_wsl_windows_mount_path(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(std::path::Component::RootDir) = components.next() else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(mnt)) = components.next() else {
+        return false;
+    };
+    if mnt != "mnt" {
+        return false;
+    }
+    let Some(std::path::Component::Normal(drive)) = components.next() else {
+        return false;
+    };
+    let Some(drive_str) = drive.to_str() else {
+        return false;
+    };
+    drive_str.len() == 1 && drive_str.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// Build an actionable WSL2 storage warning if `data_dir` is on a Windows-mounted
+/// filesystem (`/mnt/<drive>` or `9p`/`drvfs`).
+#[must_use]
+pub fn detect_wsl_windows_fs_warning(data_dir: &Path, is_wsl: bool) -> Option<String> {
+    if !is_wsl {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let is_windows_mount = is_wsl_windows_mount_path(&resolved)
+        || is_wsl_windows_mount_path(data_dir)
+        || path_is_wsl_drvfs_or_9p(&resolved);
+    if is_windows_mount {
+        Some(format!(
+            "WSL2 data directory {} is on a Windows-mounted filesystem (9p/drvfs); sparse ext4 images and Unix domain sockets perform poorly or fail there—move sandbox storage to the native WSL2 Linux ext4 filesystem (for example `$HOME/.cache/local-sandbox/sandboxes`).",
+            data_dir.display()
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn path_is_wsl_drvfs_or_9p(path: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    mount_fstype_for_path(&mounts, path).is_some_and(|fs| fs == "9p" || fs == "drvfs")
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn path_is_wsl_drvfs_or_9p(_path: &Path) -> bool {
+    false
+}
+
+/// Match the longest mountpoint in `/proc/mounts` covering `path` and return its fstype.
+#[cfg(any(target_os = "linux", test))]
+fn mount_fstype_for_path<'a>(proc_mounts: &'a str, path: &Path) -> Option<&'a str> {
+    let mut best_len = 0_usize;
+    let mut best_fs = None;
+    for line in proc_mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_source) = fields.next() else {
+            continue;
+        };
+        let Some(mount_point) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        let mp = Path::new(mount_point);
+        if path.starts_with(mp) && mount_point.len() >= best_len {
+            best_len = mount_point.len();
+            best_fs = Some(fstype);
+        }
+    }
+    best_fs
 }
 
 /// Detect WSL2 from a Linux kernel release or `/proc/version` string.
@@ -880,6 +970,53 @@ mod tests {
 
         assert!(is_wsl_kernel_string("6.6.36.3-microsoft-standard-WSL2"));
         assert!(!is_wsl_kernel_string("6.18.62-211.fc44.x86_64"));
+    }
+
+    #[test]
+    fn detects_wsl_windows_mounts_and_proc_mounts_drvfs() {
+        assert!(is_wsl_windows_mount_path(Path::new("/mnt/c")));
+        assert!(is_wsl_windows_mount_path(Path::new(
+            "/mnt/c/Users/dev/sandboxes"
+        )));
+        assert!(is_wsl_windows_mount_path(Path::new("/mnt/D/work")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/wslg/runtime")));
+        assert!(!is_wsl_windows_mount_path(Path::new(
+            "/home/dev/.cache/local-sandbox/sandboxes"
+        )));
+
+        let warning = detect_wsl_windows_fs_warning(Path::new("/mnt/c/Users/dev/sandboxes"), true);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("9p/drvfs") && msg.contains("ext4")),
+            "expected WSL2 9p/drvfs warning, got {warning:?}"
+        );
+        assert!(
+            detect_wsl_windows_fs_warning(Path::new("/mnt/c/Users/dev/sandboxes"), false).is_none(),
+            "non-WSL hosts must not emit WSL2 Windows mount warning"
+        );
+        assert!(
+            detect_wsl_windows_fs_warning(Path::new("/home/dev/.cache/local-sandbox"), true)
+                .is_none()
+        );
+
+        let sample_mounts = "\
+/dev/sdd / ext4 rw,relatime 0 0
+C:\\134 /mnt/c 9p rw,dirsync,noatime,aname=drvfs 0 0
+drvfs /data/win drvfs rw,noatime 0 0
+";
+        assert_eq!(
+            mount_fstype_for_path(sample_mounts, Path::new("/home/dev/sandboxes")),
+            Some("ext4")
+        );
+        assert_eq!(
+            mount_fstype_for_path(sample_mounts, Path::new("/mnt/c/Users/dev")),
+            Some("9p")
+        );
+        assert_eq!(
+            mount_fstype_for_path(sample_mounts, Path::new("/data/win/work")),
+            Some("drvfs")
+        );
     }
 
     #[test]
