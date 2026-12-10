@@ -44,6 +44,8 @@ pub(crate) struct StorageCheck {
     pub(crate) detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reflink: Option<ReflinkStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -106,7 +108,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             | KvmStatus::Unavailable { detail, .. } => ("fail".to_string(), detail.clone()),
         };
 
-        let (storage_status, storage_detail) = match &linux.reflink_status {
+        let (mut storage_status, mut storage_detail) = match &linux.reflink_status {
             ReflinkStatus::Supported => (
                 "ok".to_string(),
                 "filesystem supports instant copy-on-write FICLONE reflinks".to_string(),
@@ -114,6 +116,13 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             ReflinkStatus::UnsupportedFallback { detail }
             | ReflinkStatus::Unavailable { detail } => ("info".to_string(), detail.clone()),
         };
+        if let Some(ref warning) = linux.wsl_windows_fs_warning {
+            storage_status = "warn".to_string();
+            storage_detail = warning.clone();
+            remediation.push(
+                "Move sandbox storage off `/mnt/<drive>` onto the native WSL2 Linux ext4 filesystem (for example `--data-dir \"$HOME/.cache/local-sandbox/sandboxes\"`).".to_string(),
+            );
+        }
 
         (
             "kvm-firecracker".to_string(),
@@ -131,6 +140,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
                 status: storage_status,
                 detail: storage_detail,
                 reflink: Some(linux.reflink_status),
+                warning: linux.wsl_windows_fs_warning,
             },
         )
     };
@@ -144,6 +154,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             status: "ok".to_string(),
             detail: "macOS uses copy-on-write `cp -c` clones on APFS".to_string(),
             reflink: None,
+            warning: None,
         };
         ("vz".to_string(), ready, virtualization, storage)
     };
@@ -173,6 +184,7 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
                 status: "info".to_string(),
                 detail: "filesystem clone probing is not available on this OS".to_string(),
                 reflink: None,
+                warning: None,
             },
         )
     };
@@ -445,6 +457,7 @@ mod tests {
                 reflink: Some(ReflinkStatus::UnsupportedFallback {
                     detail: "ext4 sparse fallback".to_string(),
                 }),
+                warning: None,
             },
             runtime_artifacts: RuntimeArtifactsCheck {
                 status: "info".to_string(),

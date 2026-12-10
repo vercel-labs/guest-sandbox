@@ -149,6 +149,85 @@ jobs:
           getfacl /dev/kvm 2>&1 || true
           id
 
+  linux-arm64-kvm-probe:
+    name: Linux ARM64 KVM integration
+    needs: rust-lint
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Probe /dev/kvm on ubuntu-24.04-arm and run local-sandbox doctor
+        id: kvm-probe
+        run: |
+          echo "=== Kernel & CPU ==="
+          uname -a
+          ls -la /dev/kvm 2>&1 || true
+          id
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            if getent group kvm >/dev/null 2>&1; then
+              echo "Adding ${USER} to the kvm group..."
+              sudo usermod -aG kvm "${USER}" || true
+            fi
+            echo "Granting ${USER} rw access to /dev/kvm via setfacl..."
+            sudo setfacl -m "u:${USER}:rw" /dev/kvm || true
+            ls -la /dev/kvm 2>&1 || true
+          fi
+          if [ -e /dev/kvm ] && sg kvm -c 'test -r /dev/kvm && test -w /dev/kvm' 2>/dev/null; then
+            echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
+            echo "kvm_use_sg=true" >> "$GITHUB_OUTPUT"
+            echo "ARM64 KVM is readable and writable via kvm group on this runner."
+            echo "=== local-sandbox doctor ==="
+            sg kvm -c 'cargo run -p local-sandbox-cli -- doctor --json'
+          elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
+            echo "kvm_use_sg=false" >> "$GITHUB_OUTPUT"
+            echo "ARM64 KVM is readable and writable on this runner."
+            echo "=== local-sandbox doctor ==="
+            cargo run -p local-sandbox-cli -- doctor --json
+          elif [ -e /dev/kvm ]; then
+            echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
+            echo "=== local-sandbox doctor ==="
+            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "::notice::/dev/kvm exists on ubuntu-24.04-arm but current runner user lacks rw access."
+          else
+            echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
+            echo "=== local-sandbox doctor ==="
+            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "::notice::/dev/kvm is not exposed on ubuntu-24.04-arm (nested KVM unavailable); skipping live ARM64 KVM integration test."
+          fi
+      - name: Pull pinned Linux ARM64 runtime artifacts from GHCR
+        if: steps.kvm-probe.outputs.kvm_ready == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo run -p local-sandbox-cli -- runtime pull
+      - name: Run live Firecracker ARM64 KVM E2E qualification suite
+        if: steps.kvm-probe.outputs.kvm_ready == 'true'
+        run: |
+          if [ "${{ steps.kvm-probe.outputs.kvm_use_sg }}" = "true" ]; then
+            sg kvm -c 'cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
+          else
+            cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
+            cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture
+          fi
+      - name: Inspect /dev/kvm permissions on failure
+        if: failure() && steps.kvm-probe.outputs.kvm_ready == 'true'
+        run: |
+          ls -la /dev/kvm 2>&1 || true
+          getfacl /dev/kvm 2>&1 || true
+          id
+
   rust:
     name: Rust
     needs: [rust-lint, rust-tests]
