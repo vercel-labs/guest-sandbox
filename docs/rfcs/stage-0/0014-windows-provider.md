@@ -220,7 +220,7 @@ per-call `// SAFETY:` comments). `local-sandbox-win32` is strictly bounded to
    (`GetFileInformationByHandleEx(FileCompressionInfo)` or
    `GetCompressedFileSizeW`).
 3. Process liveness (`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-   SYNCHRONIZE, FALSE, pid)` + `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`,
+SYNCHRONIZE, FALSE, pid)` + `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`,
    avoiding the classic `GetExitCodeProcess == STILL_ACTIVE (259)` bug, paired
    with `GetProcessTimes` creation timestamps against aggressive Windows PID
    reuse).
@@ -385,12 +385,12 @@ and secure:
    before binding, and deletes the per-sandbox socket directory on sandbox stop
    and delete.
 3. **Atomic owner-only directory confinement.** Winsock `bind()` takes no
-   `SECURITY_ATTRIBUTES`, so applying a DACL *after* `bind()` leaves a race
+   `SECURITY_ATTRIBUTES`, so applying a DACL _after_ `bind()` leaves a race
    window where another local user can connect and send `CONNECT 1024`. We
    therefore create the short socket directory (and per-sandbox/instance
    directories) atomically with `CreateDirectoryW(path, &sa_owner_only)` using
    `SE_DACL_PROTECTED` and an explicit allowlist of `{TokenUser, SYSTEM,
-   BuiltinAdministrators}` (handling UAC split-token ownership cleanly). All
+BuiltinAdministrators}` (handling UAC split-token ownership cleanly). All
    read-side security checks (`prepare_instance_dir`,
    `read_runtime_config_secure`, CA key loaders) open files with
    `FILE_FLAG_OPEN_REPARSE_POINT`, reject `SYMLINK`/`MOUNT_POINT` reparse tags
@@ -449,10 +449,10 @@ critical supply-chain and packaging facts that shape our Windows workflows:
    (`windows-x86_64` only in Phase 1).
 2. **Static CRT linking is mandatory on fresh Windows 11.** Rust's
    `x86_64-pc-windows-msvc` target dynamically links `VCRUNTIME140.dll` by
-   default, which is *not* preinstalled on fresh Windows 11. Both
+   default, which is _not_ preinstalled on fresh Windows 11. Both
    `openvmm-ghcr.yml` and Windows jobs in `daemon-ghcr.yml` build with
    `RUSTFLAGS="-C target-feature=+crt-static"` and run a CI `dumpbin
-   /dependents` gate that fails if any non-`System32` DLL appears in the PE
+/dependents` gate that fails if any non-`System32` DLL appears in the PE
    import table.
 3. **OCI packaging and immutable Windows installs.** `openvmm-ghcr.yml` pins
    all GitHub Actions to commit SHAs, reuses a parameterized
@@ -482,7 +482,7 @@ critical supply-chain and packaging facts that shape our Windows workflows:
    Trusted Signing; GitHub Actions OIDC, no hardware HSM token) or Vercel's
    existing cloud-backed HSM Authenticode certificate (preferred if it already
    carries SmartScreen publisher reputation), verified with `signtool verify
-   /pa` in CI.
+/pa` in CI.
 5. **Downstream `maintainer` alignment.** `daemon-ghcr.yml` keeps
    `daemon-manifest.json` at `schema_version: 2` (adding `windows-x86_64` with
    `.exe` filenames under `binaries` so existing macOS/Linux `maintainer`
@@ -505,7 +505,7 @@ Phase 1):
    even when `HypervisorPlatform` is disabled, `WHvCapabilityCodeHypervisorPresent`
    returns `TRUE` whenever VBS/HVCI or WSL2 is active, and
    `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` returns `FALSE`
-   whenever *any* hypervisor is running, `doctor` uses a real unprivileged
+   whenever _any_ hypervisor is running, `doctor` uses a real unprivileged
    `WHvCreatePartition` + `WHvDeletePartition` call as its readiness truth.
    Only when partition creation fails does it check
    `WHvCapabilityCodeHypervisorPresent`: if `TRUE`, it diagnoses missing
@@ -539,7 +539,7 @@ Hardware and cloud verification established a sharp asymmetry between Windows
   unsupported. Standard `windows-2025` runners build `openvmm.exe`,
   `local-sandbox-daemon.exe`, and `local-sandbox.exe`, verify PE imports with
   `dumpbin /dependents`, run unit, NTFS sparse/DACL, `AF_UNIX`, and `doctor
-  --json` tests, and publish GHCR artifacts.
+--json` tests, and publish GHCR artifacts.
 - **Cloud `x86_64` WHP is readily available.** Both Azure (`Dv5`/`Dsv5`/`Ddsv5`/
   `Ev5`/`Dv6` with `HypervisorPlatform` enabled) and AWS EC2 8th-gen Intel
   instances (`C8i`/`M8i`/`R8i` with `--cpu-options NestedVirtualization=enabled`)
@@ -589,6 +589,7 @@ RFC 0014 gates advancement on concrete, falsifiable criteria:
   Phase 0 hits a fundamental WHP, Linux loader, or stability blocker in OpenVMM
   itself, reopen the architecture around Managed WSL2 + Firecracker or Hyper-V
   HCS rather than advancing to Stage 1.
+
 - **Phase 1 (`windows-x86_64`, disk-only):** Land `local-sandbox-win32`,
   shared crate Windows portability and bug fixes, `local-sandbox-windows`,
   `openvmm-ghcr.yml`, `daemon-ghcr.yml` Windows targets, `doctor`, live
