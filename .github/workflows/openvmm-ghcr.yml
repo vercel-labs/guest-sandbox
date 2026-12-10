@@ -48,15 +48,18 @@ jobs:
         run: |
           set -euo pipefail
           source_hash=$(
-            LC_ALL=C sha256sum \
+            find \
               .github/workflows/openvmm-ghcr.yml \
-              scripts/generate-third-party-notices.py \
+              crates/local-sandbox-xtask \
+              -type f -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum \
               | sha256sum \
               | cut -d' ' -f1
           )
           source_revision=$(git log -1 --format=%H -- \
             .github/workflows/openvmm-ghcr.yml \
-            scripts/generate-third-party-notices.py)
+            crates/local-sandbox-xtask)
           {
             echo "build_key=openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
             echo "source_revision=$source_revision"
@@ -251,9 +254,7 @@ jobs:
 
           # Override parent rust-toolchain.toml so `cargo metadata` runs under Rust 1.97.0.
           $env:RUSTUP_TOOLCHAIN = $env:OPENVMM_RUST_TOOLCHAIN
-          $python = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
-          & $python --version
-          & $python scripts/generate-third-party-notices.py `
+          cargo run --locked --manifest-path Cargo.toml -p local-sandbox-xtask -- generate-third-party-notices `
             --manifest-path work\openvmm\Cargo.toml `
             --offline `
             --package openvmm `
@@ -330,16 +331,19 @@ jobs:
         run: |
           set -euo pipefail
           source_hash=$(
-            LC_ALL=C sha256sum \
+            find \
               .github/workflows/openvmm-ghcr.yml \
-              scripts/generate-third-party-notices.py \
+              crates/local-sandbox-xtask \
+              -type f -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum \
               | sha256sum \
               | cut -d' ' -f1
           )
           main_build_key="openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
           main_source_revision=$(git log -1 --format=%H -- \
             .github/workflows/openvmm-ghcr.yml \
-            scripts/generate-third-party-notices.py)
+            crates/local-sandbox-xtask)
           if [ "$BUILD_KEY" != "$main_build_key" ] || [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
             echo "::error::planned openvmm build does not match current main; rerun the workflow from main"
             exit 1

@@ -1,2 +1,3 @@
 [alias]
 local-sandbox = "run -p local-sandbox-cli --"
+xtask = "run -p local-sandbox-xtask --"

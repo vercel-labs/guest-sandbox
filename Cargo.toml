@@ -10,6 +10,7 @@ members = [
   "crates/local-sandbox-linux",
   "crates/local-sandbox-daemon",
   "crates/local-sandbox-cli",
+  "crates/local-sandbox-xtask",
 ]
 resolver = "2"
 
