@@ -35,7 +35,7 @@ and `<path>_<port>` convention.
 Because OpenVMM is still young (`v0.6.0`), this RFC scopes commitment strictly
 to two stages: a bounded **Phase 0** empirical spike on a real WHP-capable
 `x86_64` Windows host (with explicit pass/fail criteria and fallback rules),
-followed by a **Phase 1** disk-persistent (`persistent: "disk"`) Windows
+followed by a **Phase 1** disk-persistent (`persistent: true`) Windows
 provider on unmodified upstream OpenVMM. Process persistence (`persistent:
 "processes"`) and `windows-arm64` artifact publication are deliberately
 deferred to dedicated follow-up RFCs once Phase 1 ships and bare-metal ARM64
@@ -141,10 +141,14 @@ tooling installed on the host.
 
 In Phase 1, stopping a Windows sandbox flushes the guest `ext4` filesystem via
 `AgentRequest::Sync` and terminates the microVM to free CPU and RAM while
-preserving the disk across restarts (`persistent: "disk"`). That matches how
-`maintainer` manages coordinator and child sandboxes and mirrors RFC 0013's
-Phase 1 Linux rollout. Callers that explicitly request `persistent: "processes"`
-receive the standard unsupported-capability error rather than silent downgrade.
+preserving the disk across restarts (`persistent: true`). Production Vercel
+Sandbox (`@vercel/sandbox`) persists the filesystem only (`persistent: true`),
+while `persistent: "processes"` (`SandboxFeature::ProcessPersistence`) is a
+`local-sandbox`-only extension—so Phase 1 already gives Windows full
+persistence parity with both production Vercel Sandbox and `maintainer`
+(mirroring RFC 0013's Phase 1 Linux rollout). Callers that explicitly request
+`persistent: "processes"` receive the standard unsupported-capability error
+rather than silent downgrade.
 
 ## Reference-level explanation
 
@@ -176,9 +180,9 @@ On Windows, the daemon advertises its provider identity through
 
 - `provider.provider`: `"whp-openvmm"`
 - `provider.architectures`: `["x86_64"]` in Phase 1
-- `provider.features`: omits `ProcessPersistence` (`engine.rs` returns
-  `SandboxError::unsupported("persistent_processes")` when a caller requests
-  `persistent: "processes"`)
+- `provider.features`: omits `ProcessPersistence` (`provider.rs` rejects
+  `persistent: "processes"` requests with
+  `SandboxError::unsupported("persistent_processes")`)
 
 Both host executables—`local-sandbox-daemon.exe` (serving `/v2/sandboxes` on
 `127.0.0.1:0` with bearer-token auth and `--instance-dir`) and
@@ -605,10 +609,13 @@ public GHCR package.
 
 On the user experience side, fresh Windows 11 installations still require a
 one-time elevated `HypervisorPlatform` enablement and reboot (even if WSL2 or
-Docker Desktop is already installed), Phase 1 supports `windows-x86_64` and
-`persistent: "disk"` only, and automated live `whp_e2e` CI requires either
-ephemeral cloud `x86_64` nested-virt runners or self-hosted Windows hardware
-rather than free GitHub-hosted Windows runners.
+Docker Desktop is already installed). Phase 1 supports `windows-x86_64` and
+filesystem persistence (`persistent: true`) only—giving full persistence parity
+with production Vercel Sandbox (`@vercel/sandbox`), while leaving
+`local-sandbox`'s `persistent: "processes"` extension (`ProcessPersistence`)
+to a follow-up RFC—and automated live `whp_e2e` CI requires either ephemeral
+cloud `x86_64` nested-virt runners or self-hosted Windows hardware rather than
+free GitHub-hosted Windows runners.
 
 ## Rationale and alternatives
 
