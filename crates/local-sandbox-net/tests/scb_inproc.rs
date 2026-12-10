@@ -2,7 +2,6 @@
 //! socketpair with a guest-side `smoltcp` TCP/TLS/HTTP client.
 
 #![cfg(unix)]
-
 #![allow(missing_docs, clippy::too_many_lines)]
 
 use bytes::Bytes;

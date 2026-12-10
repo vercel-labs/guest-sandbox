@@ -1,7 +1,6 @@
 //! Black-box integration tests for `local_sandbox_net::network`.
 
 #![cfg(unix)]
-
 #![allow(clippy::too_many_lines)]
 
 use hickory_proto::op::ResponseCode;
