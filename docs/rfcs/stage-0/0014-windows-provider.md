@@ -2,15 +2,17 @@
 
 Status: stage-0
 Date: 2026-12-10
+Updated: 2026-12-10
 
 ## Summary
 
 `local-sandbox` should support hardware-virtualized microVM sandboxes natively
-on Windows 11 (`windows-x86_64` and `windows-arm64`, with Windows 10 1803+
-best-effort) using Microsoft's MIT-licensed OpenVMM (`microsoft/openvmm`) on
-the built-in Windows Hypervisor Platform (`WinHvPlatform.dll`), without
-requiring WSL2, nested virtualization, Windows Pro, or Administrator privileges
-at runtime.
+on Windows 11 (`windows-x86_64` in Phase 1, with Windows 10 1803+ best-effort
+and arch-neutral code ready for `windows-arm64` once bare-metal hardware is
+available) using Microsoft's MIT-licensed OpenVMM (`microsoft/openvmm`) on the
+built-in Windows Hypervisor Platform (`WinHvPlatform.dll`), without requiring
+WSL2, nested virtualization, Windows Pro, or Administrator privileges at
+runtime.
 
 RFC 0011 and RFC 0013 already shaped our guest and host around a minimal,
 portable contract: direct Linux kernel boot (`vmlinux` and an initramfs
@@ -25,17 +27,19 @@ itself needs no Windows-specific IPC protocol.
 
 OpenVMM fits that contract with striking precision. Running directly on L1
 Windows Hypervisor Platform, it works unprivileged on both Windows 11 Home and
-Pro across `x86_64` and `arm64`, direct-boots our existing Linux ELF (`x86_64`)
-and `Image` (`arm64`) kernels without UEFI firmware, exposes `virtio-blk` for
-raw `ext4` disks, and relays `virtio-vsock` over Windows `AF_UNIX` sockets
-using Firecracker's exact hybrid `CONNECT <port>` and `<path>_<port>`
-convention.
+Pro, direct-boots our existing static ELF `vmlinux-x86_64` kernel without UEFI
+firmware, exposes `virtio-blk` for raw `ext4` disks, and relays `virtio-vsock`
+over Windows `AF_UNIX` sockets using Firecracker's exact hybrid `CONNECT <port>`
+and `<path>_<port>` convention.
 
-Because OpenVMM is still young (`v0.6.0`) and its `virtio-vsock` device does
-not yet implement snapshot save/restore, this proposal gates commitment on a
-bounded Phase 0 spike on a real WHP-capable `x86_64` Windows host, then ships a
-disk-persistent Phase 1 provider on unmodified upstream OpenVMM before adding
-`ProcessPersistence` in Phase 2.
+Because OpenVMM is still young (`v0.6.0`), this RFC scopes commitment strictly
+to two stages: a bounded **Phase 0** empirical spike on a real WHP-capable
+`x86_64` Windows host (with explicit pass/fail criteria and fallback rules),
+followed by a **Phase 1** disk-persistent (`persistent: "disk"`) Windows
+provider on unmodified upstream OpenVMM. Process persistence (`persistent:
+"processes"`) and `windows-arm64` artifact publication are deliberately
+deferred to dedicated follow-up RFCs once Phase 1 ships and bare-metal ARM64
+WHP hardware is validated.
 
 ## Motivation
 
@@ -52,27 +56,27 @@ second long-lived Linux VM (`vmmemWSL`), mutating the user's global
 `%USERPROFILE%\.wslconfig` to enable `nestedVirtualization=true` and issuing
 `wsl --shutdown` (which kills every other running WSL2 session), and splitting
 state and Sandbox Credential Binding secrets across the Windows/WSL boundary.
-Worse, WSL2 nested virtualization (`/dev/kvm`) is unavailable on consumer Windows
-11 ARM64 laptops such as Snapdragon X devices, shutting out modern ARM64 Windows
-hardware altogether.
+Worse, WSL2 nested virtualization (`/dev/kvm`) is unavailable on consumer
+Windows 11 ARM64 laptops such as Snapdragon X devices, blocking any clean
+future path to ARM64 Windows.
 
 Turning to Hyper-V's traditional management stack (`vmcompute.dll` / Host
-Compute Service) avoids nested virtualization and works on both architectures,
-but it excludes Windows Home completely (requiring Pro, Enterprise, or
-Education) and requires Administrator or `Hyper-V Administrators` privileges.
-Accepting that would abandon the unprivileged developer experience we built on
-macOS and Linux, and it would still force a divergent VHDX and `AF_HYPERV`
-host/guest stack without Firecracker-style snapshots.
+Compute Service) avoids nested virtualization, but it excludes Windows Home
+completely (requiring Pro, Enterprise, or Education) and requires Administrator
+or `Hyper-V Administrators` privileges. Accepting that would abandon the
+unprivileged developer experience we built on macOS and Linux, and it would
+still force a divergent VHDX and `AF_HYPERV` host/guest stack without
+Firecracker-style snapshots.
 
 Windows Hypervisor Platform (`WinHvPlatform.dll`) breaks that trilemma. WHP is
 Microsoft's built-in L1 user-mode hypervisor API: it ships on Windows 11 Home
-and Pro, works on both `x86_64` and `arm64`, needs no nested virtualization,
+and Pro, supports both `x86_64` and `arm64`, needs no nested virtualization,
 and runs unprivileged once the `HypervisorPlatform` optional Windows feature is
 enabled. Microsoft's open-source OpenVMM builds directly on WHP and already
 speaks our direct-boot Linux and hybrid `virtio-vsock` contract. The design
 question for this RFC is how to adopt OpenVMM responsibly—keeping our Linux
 kernel, guest agent, and network stack unified across macOS, Linux, and Windows
-while isolating the risks of an evolving `0.x` VMM.
+while staying brutally minimal in Phase 1.
 
 ## Guide-level explanation
 
@@ -81,16 +85,16 @@ like `maintainer`, a Windows sandbox behaves like a macOS or Linux sandbox.
 `local-sandbox-daemon.exe` serves the same `/v2/sandboxes` HTTP API on
 `127.0.0.1`, enforces the same RFC 0010 egress policies and RFC 0012 SCB grants
 in native Windows process memory, and boots the same Amazon Linux 2023 `node24`
-rootfs (or any matching-architecture OCI image) without Administrator
-privileges at runtime.
+rootfs (or any `linux/amd64` OCI image) without Administrator privileges at
+runtime.
 
 ```mermaid
 flowchart LR
     Daemon["local-sandbox-daemon.exe (Windows native)<br/>ManagedSandboxProvider + local-sandbox-net (smoltcp) + local-sandbox-scb"]
     VMM["openvmm.exe (1 per VM, unprivileged)<br/>WinHvPlatform.dll (L1 WHP) + virtio-blk + virtio-vsock (no host NIC)"]
-    VM["Linux 6.18 microVM (x86_64 or arm64)<br/>PID 1 guest-agent + eth0 (IFF_TAP) + pure OCI ext4"]
+    VM["Linux 6.18 microVM (x86_64)<br/>PID 1 guest-agent + eth0 (IFF_TAP) + pure OCI ext4"]
 
-    Daemon <-->|"CLI / --rpc over Windows AF_UNIX"| VMM
+    Daemon <-->|"Atomic Job Object + CLI launch"| VMM
     Daemon <-->|"host -> guest: CONNECT 1024 (control RPC)"| VMM
     Daemon <-->|"guest -> host: _1025 (L2 Ethernet frames)"| VMM
     VMM <-->|"direct vmlinux + virtio-blk + virtio-vsock"| VM
@@ -103,20 +107,17 @@ runner is signed—Windows ships with the `HypervisorPlatform` optional feature
 disabled by default. Notably, even developers who already run WSL2 or Docker
 Desktop (which enable `VirtualMachinePlatform`) commonly do not have
 `HypervisorPlatform` enabled yet. Turning it on requires a one-time
-Administrator action and a reboot.
+Administrator command and a reboot.
 
-To keep everyday operation strictly unprivileged without leaving users hunting
-through Windows settings, `local-sandbox` separates daily runtime from one-time
-host enablement. Both `local-sandbox-daemon.exe` and `local-sandbox.exe` run
-strictly unprivileged and never auto-elevate during normal operation. Running
-`local-sandbox doctor` checks whether WHP is active, whether firmware
-virtualization is enabled, whether runtime artifacts are cached, and whether
-sandbox storage supports sparse files. If WHP is not yet enabled, `doctor`
-prints the exact elevated command to enable it and notes that a reboot is
-required. For interactive convenience, an explicit opt-in `local-sandbox setup`
-command previews that exact command, asks for confirmation, triggers a single
-UAC prompt to enable `HypervisorPlatform`, and reports whether a reboot is
-needed.
+Following the exact unprivileged model established for Linux in RFC 0013 (where
+`doctor` prints `sudo usermod -aG kvm "$USER"` rather than wrapping `sudo`),
+both `local-sandbox-daemon.exe` and `local-sandbox.exe` stay strictly
+unprivileged at all times. Running `local-sandbox doctor` probes whether
+unprivileged WHP partitions can actually be created, checks firmware
+virtualization if no hypervisor is running, verifies cached runtime artifacts,
+and checks whether sandbox storage supports NTFS sparse files. When
+`HypervisorPlatform` is missing, `doctor` prints the exact elevated `dism`
+command and notes that a reboot is required.
 
 ### Unified guest isolation with zero host drivers
 
@@ -136,21 +137,37 @@ initramfs microVM receives layer tarballs over `virtio-vsock` and formats the
 `ext4` disk inside Linux, so Windows never needs `e2fsprogs` or container
 tooling installed on the host.
 
-### Disk persistence first, process persistence second
+### Disk persistence in Phase 1
 
-In Phase 1, stopping a Windows sandbox powers off the microVM to free CPU and
-RAM while preserving the `ext4` root disk across restarts (`persistent:
-"disk"`). That matches how `maintainer` manages coordinator and child sandboxes
-and mirrors RFC 0013's Phase 1 Linux rollout. Callers that explicitly request
-`persistent: "processes"` receive a clear capability error rather than silent
-downgrade.
-
-In Phase 2, once OpenVMM's `virtio-vsock` device supports save/restore and we
-wire NTFS sparse backing-file checkpoints, Windows advertises
-`ProcessPersistence` and preserves live guest processes across stop and resume
-just like macOS and Linux.
+In Phase 1, stopping a Windows sandbox flushes the guest `ext4` filesystem via
+`AgentRequest::Sync` and terminates the microVM to free CPU and RAM while
+preserving the disk across restarts (`persistent: "disk"`). That matches how
+`maintainer` manages coordinator and child sandboxes and mirrors RFC 0013's
+Phase 1 Linux rollout. Callers that explicitly request `persistent: "processes"`
+receive the standard unsupported-capability error rather than silent downgrade.
 
 ## Reference-level explanation
+
+### Ownership boundary and evidence status
+
+This RFC draws a strict ownership line: Windows owns L1 hardware virtualization
+(`WinHvPlatform.dll`), atomic process-tree teardown (Job Objects), sparse disk
+storage (NTFS), and local IPC confinement (NTFS DACLs + `AF_UNIX`). OpenVMM
+owns the user-mode VMM loop, Linux direct kernel loader, `virtio-blk`, and
+hybrid `virtio-vsock` relay. `local-sandbox` owns the HTTP daemon API,
+`smoltcp` egress and SCB proxy, OCI unpacking, sparse disk lifecycle, and
+`doctor` diagnostics. Cross-architecture emulation, Hyper-V vSwitch or Wintun
+drivers, ReFS block cloning, UAC elevation wrappers, and WSL2 nested-VM
+management are out of scope for Phase 1.
+
+As of Stage 0 (`3fd859e`), macOS VZ and Linux KVM Firecracker are implemented
+and live-tested, while **zero** Windows provider code, `openvmm.exe` builds,
+Windows `AF_UNIX` adapters, or live WHP runs exist yet. Every new Windows
+crate, wrapper, or workflow added in Phase 1 must close a concrete Windows gap,
+preserve `unsafe_code = "forbid"` in all shared crates without affecting macOS
+or Linux behavior, and carry a clear retirement trigger where applicable (such
+as retiring our `openvmm-ghcr.yml` compilation workflow once Microsoft ships
+signed `openvmm.exe` release binaries).
 
 ### Public contracts: capabilities, binaries, and CLI flags
 
@@ -158,16 +175,16 @@ On Windows, the daemon advertises its provider identity through
 `GET /capabilities` consistently with `apple-vz` and `kvm-firecracker`:
 
 - `provider.provider`: `"whp-openvmm"`
-- `provider.architectures`: the host architecture (`["x86_64"]` or `["arm64"]`)
-- `provider.features`: omits `ProcessPersistence` in Phase 1 (returning the
-  standard unsupported-capability error when a caller requests
-  `persistent: "processes"`), and advertises `ProcessPersistence` in Phase 2.
+- `provider.architectures`: `["x86_64"]` in Phase 1
+- `provider.features`: omits `ProcessPersistence` (`engine.rs` returns
+  `SandboxError::unsupported("persistent_processes")` when a caller requests
+  `persistent: "processes"`)
 
 Both host executables—`local-sandbox-daemon.exe` (serving `/v2/sandboxes` on
 `127.0.0.1:0` with bearer-token auth and `--instance-dir`) and
 `local-sandbox.exe` (`health`, `doctor`, `capabilities`, `runtime`, `image`,
-`runtime-image`, `grants`, and `setup`)—embed an `asInvoker` application
-manifest so Windows never implicitly elevates either binary.
+`runtime-image`, `grants`)—remain strictly unprivileged. If an application
+manifest is embedded, it sets both `asInvoker` and `longPathAware`.
 
 Runtime overrides mirror RFC 0013: Windows reuses `--vmm-binary` and
 `LOCAL_SANDBOX_VMM_BINARY` to override the cached `openvmm.exe` path, extends
@@ -175,336 +192,353 @@ Runtime overrides mirror RFC 0013: Windows reuses `--vmm-binary` and
 the existing `LOCAL_SANDBOX_ROOT_DIR` and `--instance-dir` storage overrides
 (defaulting to `%LOCALAPPDATA%\local-sandbox`).
 
-### Workspace portability and the `unsafe_code` boundary
+### Workspace portability, `unsafe_code` quarantine, and existing bugs to fix
 
-The workspace root `Cargo.toml` sets `unsafe_code = "forbid"` across all shared
-crates, with `local-sandbox-linux` narrowly setting `unsafe_code = "deny"` (and
-targeted `#[allow(unsafe_code)]` for `pre_exec` + `PR_SET_PDEATHSIG`). Windows
-requires Win32 FFI for NTFS/ReFS `DeviceIoControl` calls, `GetCompressedFileSizeW`,
-Job Objects, process liveness (`OpenProcess`/`GetExitCodeProcess`), dynamic
-loading of `WinHvPlatform.dll` and `WHvGetCapability`, NTFS DACL construction
-and verification, `ShellExecuteExW("runas")`, and `AF_UNIX` socket plumbing.
+The workspace root `Cargo.toml` enforces `unsafe_code = "forbid"` across every
+shared crate (`local-sandbox-core`, `local-sandbox-net`, `local-sandbox-oci`,
+`local-sandbox-scb`, `local-sandbox-daemon`, and `local-sandbox-cli`), with
+`local-sandbox-linux` narrowly setting `unsafe_code = "deny"` and per-call
+`#[allow(unsafe_code)]`.
 
-To preserve `unsafe_code = "forbid"` across `local-sandbox-core`,
-`local-sandbox-net`, `local-sandbox-oci`, `local-sandbox-scb`,
-`local-sandbox-daemon`, and `local-sandbox-cli`, all Windows FFI is quarantined
-behind safe, narrow Rust wrappers in a dedicated Windows platform crate
-(`crates/local-sandbox-win32`, configured with `unsafe_code = "deny"` and
-explicit per-call safety comments) consumed by `crates/local-sandbox-windows`
-and `#[cfg(windows)]` branches in the shared crates.
+Because `local-sandbox-scb` sits below `local-sandbox-core` and both
+`local-sandbox-scb` and `local-sandbox-net` enforce `#![forbid(unsafe_code)]`,
+cross-crate Win32 FFI is quarantined behind safe, `OwnedHandle`-based Rust
+wrappers (`windows-sys`) in a tiny `[target.'cfg(windows)'.dependencies]`-only
+leaf crate, `crates/local-sandbox-win32` (`unsafe_code = "deny"` with explicit
+per-call `// SAFETY:` comments). `local-sandbox-win32` is strictly bounded to
+**four cross-crate primitives**:
 
-Building the workspace for `x86_64-pc-windows-msvc` and
-`aarch64-pc-windows-msvc` also requires retiring several existing Unix
-assumptions in shared crates:
+1. Handle-based owner-only NTFS DACL creation/verification and reparse-point
+   validation (`SECURITY_ATTRIBUTES` + `GetSecurityInfo` +
+   `FILE_FLAG_OPEN_REPARSE_POINT`).
+2. NTFS sparse file IOCTLs (`FSCTL_SET_SPARSE`,
+   `FSCTL_QUERY_ALLOCATED_RANGES`) and handle-based physical allocated size
+   (`GetFileInformationByHandleEx(FileCompressionInfo)` or
+   `GetCompressedFileSizeW`).
+3. Process liveness (`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+   SYNCHRONIZE, FALSE, pid)` + `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`,
+   avoiding the classic `GetExitCodeProcess == STILL_ACTIVE (259)` bug, paired
+   with `GetProcessTimes` creation timestamps against aggressive Windows PID
+   reuse).
+4. Verbatim `\\?\` prefix normalization after `Path::canonicalize()`.
 
-- **Decoupling provider crate dependencies.** Today `local-sandbox-cli` and
+Provider-private Win32 FFI—dynamic loading of `WinHvPlatform.dll` /
+`WHvCreatePartition` probing and atomic VM process spawning with Job
+Objects—stays inside `crates/local-sandbox-windows` (`unsafe_code = "deny"`),
+never bloating `local-sandbox-win32`. macOS and Linux builds never compile
+either crate.
+
+Compiling and running the shared workspace cleanly on `x86_64-pc-windows-msvc`
+requires fixing concrete Unix assumptions and latent Windows bugs audited in
+HEAD (`3fd859e`):
+
+- **Decouple provider crates and remove `fs2`.** Today `local-sandbox-cli` and
   `local-sandbox-daemon` unconditionally depend on `local-sandbox-vz`,
-  `local-sandbox-linux`, and `libc`, importing shared helpers (default
-  directories, `validate_ext4_disk_image`, `ENV_VMM_BINARY`) from those crates,
-  while `local-sandbox-linux` has unconditional `std::os::unix` imports. Phase
-  1 moves shared path, `ext4` validation, and env helpers into
-  `local-sandbox-core` / `local-sandbox-oci` and target-gates provider crates
-  (`local-sandbox-vz` on macOS, `local-sandbox-linux` on Linux,
-  `local-sandbox-windows` on Windows).
-- **Enabling core runtime and network modules on Windows.** Several modules
-  currently carry `#[cfg(unix)]` gates whose `#[cfg(not(unix))]` fallbacks
-  silently disable live behavior: `AgentPortProxy` in `local-sandbox-core`
-  (falling back to `FakePortProxy`, with `rcgen` and `tokio-rustls` currently
-  under `[target.'cfg(unix)'.dependencies]`), `AgentSocketHandle::connect` and
-  `ProtocolAgent` in `agent.rs`, `unix_process_definitely_dead` in `process.rs`
-  (breaking crash recovery and stale-owner pruning unless implemented via
-  `OpenProcess`/`GetExitCodeProcess`), and `FrameTap`, `stack::run_reactor`,
-  `NetBackend`, and `SmoltcpNetworkManager` in `local-sandbox-net`. Phase 1
-  generalizes these over a platform local-socket abstraction so Windows runs
-  the exact same agent, proxy, and `smoltcp` code paths as Unix.
-- **OCI, file-rename, and process-tree fixes.** `local-sandbox-oci` must accept
-  Windows in `host_target_for`, support `RuntimeComponent::Openvmm`, set
-  `FSCTL_SET_SPARSE` before `set_len` during zstd disk expansion (`sparse.rs`),
-  report physical disk usage via `GetCompressedFileSizeW` (`image_cache.rs`),
-  check `%USERPROFILE%` in `resolve_docker_config_dir` (`auth.rs`), and spawn
-  `openvmm.exe` from its immutable digest-keyed cache path so concurrent
-  runtime updates never fail with `ERROR_SHARING_VIOLATION` on a running `.exe`.
-  In `local-sandbox-core`, `write_json_atomic` must drop the temp file handle
-  before `fs::rename`, and in `local-sandbox-scb`, child-process cleanup should
-  wrap spawned helpers (such as `op`) in a Job Object on Windows so child trees
-  terminate cleanly.
+  `local-sandbox-linux`, and `libc` (and `local-sandbox-net` unconditionally
+  depends on `libc`), while `local-sandbox-cli` bounces six `local-sandbox-oci`
+  types through `local-sandbox-vz`. Phase 1 hoists shared default-dir, `ext4`,
+  and env constants into `local-sandbox-core` and `local-sandbox-oci`,
+  target-gates `local-sandbox-{vz,linux,windows}`, `libc`, and
+  `daemon/src/{vz_runtime,linux_runtime}.rs`, and deletes the unmaintained
+  `fs2 0.4.3` crate across the workspace in favor of Rust 1.89+ stdlib
+  `File::lock` / `try_lock` (already used in `disk.rs:964` under our Rust 1.95
+  MSRV).
+- **Retire silent `#[cfg(not(unix))]` runtime stubs.** Move `rcgen` and
+  `tokio-rustls` out of `[target.'cfg(unix)'.dependencies]` in
+  `local-sandbox-core/Cargo.toml`, and lift the `#[cfg(unix)]` gates on
+  `AgentPortProxy` (which currently degrades to `FakePortProxy`),
+  `AgentSocketHandle::connect` / `ProtocolAgent`, `host_process_definitely_dead`
+  (currently returning `false`, breaking recovery and orphan pruning), and
+  `SmoltcpNetworkManager` / `VsockFrameTap` / `FrameTap` / `stack::run_reactor`
+  in `local-sandbox-net` (leaving only `NetFdTap` / `SocketPair` / `vm_net_fd`
+  Unix-only). Add Windows console shutdown handlers (`ctrl_break`,
+  `ctrl_close`, `ctrl_shutdown`) in `local-sandbox-daemon/src/main.rs`.
+- **Fix verified Windows file-sync, rename, and path bugs.**
+  - `egress/ca.rs:876-894` (`sync_dir`) unconditionally calls
+    `File::open(dir)?.sync_all()`, and `disk.rs:977-981` (`sync_path`) calls
+    `sync_all()` on a read-only `File::open` handle—both fail with
+    `ERROR_ACCESS_DENIED` on Windows (`FlushFileBuffers` requires write access
+    on a regular file). Gate `sync_dir` behind `#[cfg(unix)]` (matching
+    `disk.rs:983-991`) and open `sync_path` with write access or flush on the
+    existing writer handle.
+  - `disk.rs:1013-1027` (`write_json_atomic`) holds `file` open across both
+    `fs::rename` and error-path `fs::remove_file`; close the handle before
+    renaming or unlinking. Add bounded retry/backoff on `ERROR_ACCESS_DENIED` /
+    `ERROR_SHARING_VIOLATION` for directory and atomic file renames
+    (`disk.rs:518`, `daemon/src/lib.rs:992, 1023`, `ca.rs:408`) where Windows
+    Defender real-time scanning can hold transient handles.
+  - `net/src/manager.rs:1050, 1072` only case-folds containment checks on
+    macOS, and `split_abs_parts` (`manager.rs:1099-1106`) drops
+    `Component::Prefix` (drive letters), which would let `C:\foo` match
+    `D:\foo` if naively enabled on Windows. Preserve drive prefixes and enable
+    Windows case-folding.
+  - Normalize `\\?\` verbatim prefixes centrally right after
+    `Path::canonicalize()` (`daemon/src/lib.rs`, `cli/src/main.rs`,
+    `net/src/manager.rs`) so verbatim paths never leak into `runtime.json`,
+    Winsock, or OpenVMM CLI arguments.
+- **`local-sandbox-oci` Windows fixes.** Accept Windows in `host_target_for`,
+  replace `#[cfg(target_os = "macos")]` / `not(macos)` fallthroughs in
+  `RuntimeComponent` (`ALL`, `default_for_target`, `status`), set
+  `FSCTL_SET_SPARSE` before `set_len` in `sparse.rs:179-181`, check
+  `%USERPROFILE%` in `auth.rs:251` and pass `CREATE_NO_WINDOW` when spawning
+  credential helpers (`auth.rs:342-376`, `scb/src/sources.rs:381`), and use
+  handle-based allocated size in `image_cache.rs:1328-1332`.
 
 ### OpenVMM invocation, direct boot, and lifecycle
 
 For each running microVM, `local-sandbox-windows` spawns a dedicated
-`openvmm.exe` process assigned to a Windows Job Object configured with
-`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. If `local-sandbox-daemon.exe` crashes or
-exits unexpectedly, the Windows kernel terminates every child `openvmm.exe`
-automatically.
+`openvmm.exe` process atomically bound to a per-VM Windows Job Object
+(`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) using `CreateProcessW` with
+`STARTUPINFOEXW` (`PROC_THREAD_ATTRIBUTE_JOB_LIST` +
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `CREATE_NO_WINDOW`). Atomic Job Object
+assignment eliminates the spawn-to-assign race of `Command::spawn()` +
+`AssignProcessToJobObject`, prevents unintended handle inheritance, suppresses
+console flashes under GUI/IDE hosts, and guarantees zero orphaned `openvmm.exe`
+processes if `local-sandbox-daemon.exe` crashes.
 
-OpenVMM's direct Linux loader (`vm/loader/src/linux.rs`) loads both of our
-existing GHCR kernel binaries without UEFI firmware: static ELF `vmlinux` on
-`x86_64` (`vmlinux-x86_64`) and uncompressed ARM64 Linux `Image` (`ARMd` magic)
-on `arm64` (`vmlinux-arm64`). The provisional Phase 1 launch topology (exact
-CLI option syntax to be pinned against `openvmm.exe --help` during Phase 0)
+OpenVMM's direct Linux loader (`vm/loader/src/linux.rs`) loads our existing
+GHCR static ELF `vmlinux-x86_64` binary without UEFI firmware (and
+`load_linux_arm64` loads uncompressed ARM64 `Image` binaries with `ARMd` magic
+for future ARM64 bring-up). Source inspection of `openvmm_entry/src/lib.rs`
+shows that when `--hv` is omitted, `VirtioBusCli::Auto` routes Virtio devices
+onto legacy `VirtioBus::Pci` (not MMIO, PCIe, or VPCI). The provisional Phase 1
+launch topology (exact `v0.6.0` flags and bus choice pinned in Phase 0)
 configures:
 
 - Direct Linux boot with `--kernel`, `--initrd`, and `--cmdline` (serial on
-  `ttyS0` for `x86_64` or `ttyAMA0` for `arm64`, omitting Firecracker's
-  `pci=off` flag whenever Virtio-PCI is used so Virtio-PCI devices enumerate
-  normally).
-- `--processors <vcpus>` and `--memory size=<mib>M` (adding `file=<path>` in
-  Phase 2 only when `persist_processes` is requested).
-- A single `virtio-blk` root disk attaching `<sandbox_dir>\disk.img` as
-  `/dev/vda`.
-- A single `virtio-vsock` device bound to the short Windows `AF_UNIX` socket
-  base path, with bus selection (`mmio` or `pci`) locked by Phase 0 testing.
+  `ttyS0`, omitting Firecracker's `pci=off` whenever Virtio-PCI is used so
+  Virtio-PCI devices enumerate normally).
+- `--processors <vcpus>` and `--memory size=<mib>M`.
+- A single `--virtio-blk` root disk attaching `<sandbox_dir>\disk.img` as
+  `/dev/vda` (verifying `DiskCli` parsing of Windows drive-letter colons such
+  as `file:C:\...` in Phase 0).
+- A single `--virtio-vsock-path` bound to the short Windows `AF_UNIX` socket
+  base path, with bus selection (`pci` vs. `mmio`) locked by Phase 0 testing.
 - Serial output (`--com1`) routed to a pipe or log file rather than inheriting
-  the daemon console, preventing OpenVMM from entering interactive `Ctrl-Q`
-  console mode.
+  the daemon console, preventing OpenVMM's interactive `Ctrl-Q` console mode.
 - No `--net`, no `--kernel-vmnic`, no VMBus (`--hv`), and no graphics or UEFI
   devices.
 
-For graceful shutdown in Phase 1, `process.stop()` sends the existing
-guest-agent shutdown RPC over vsock port `1024` so the Linux kernel flushes
-`ext4` buffers before halting, then waits briefly for `openvmm.exe` to exit
-before falling back to Job Object termination. Phase 0 will verify whether
-guest `LINUX_REBOOT_CMD_POWER_OFF` causes `openvmm.exe` to exit cleanly on its
-own (unlike Firecracker `x86_64`, which required `reboot=k` + reboot), and
-whether driving OpenVMM over its `--rpc` (`ttrpc` over Windows `AF_UNIX`)
-control plane is warranted in Phase 1 or deferred to Phase 2 when `SaveVM` and
-`RestoreVM` require it. Deferring `--rpc` until Phase 2 keeps Phase 1 insulated
-from OpenVMM's still-evolving `vmservice.proto` interface unless Phase 0 shows
-we need `ShutdownVM` for clean disk flush.
+For stopping a running sandbox in Phase 1, `local-sandbox-windows` follows the
+exact layering of RFC 0013: `ManagedSandboxProvider::stop` (`engine.rs:632-641`)
+already flushes the guest `ext4` filesystem via `AgentRequest::Sync` before
+invoking `ProcessSpawner::stop` (there is no guest-agent shutdown RPC in
+`AgentRequest`, and `OpenvmmSpawner::stop` does not invert layering by calling
+`ProtocolAgent`). `OpenvmmSpawner::stop` then terminates `openvmm.exe` cleanly
+via its Job Object. For the ephemeral OCI unpacker VM, PID 1 issues
+`LINUX_REBOOT_CMD_POWER_OFF` after formatting and unpacking; Phase 0 verifies
+both that guest `sync()` flushes host `virtio-blk` buffers before Job Object
+termination and that guest power-off causes `openvmm.exe` to exit cleanly.
+OpenVMM's `--rpc` (`ttrpc` / `vmservice.proto`) control plane is deliberately
+not used in Phase 1 unless Phase 0 reveals a disk-flush requirement that
+`AgentRequest::Sync` alone cannot satisfy.
 
-### Hybrid `virtio-vsock` on Windows `AF_UNIX` and the `hvsock` nuance
+### Windows `AF_UNIX` async I/O, short socket paths, and the `hvsock` nuance
 
 On Windows, OpenVMM implements Firecracker's exact hybrid vsock protocol over
-Windows `AF_UNIX` sockets for both `virtio-vsock` (`--virtio-vsock-path`) and
-VMBus `hvsock` (`--hv --vmbus-vsock-path`): host-to-guest callers connect to
-`<base>`, send `CONNECT <port>\n`, and read `OK <id>\n`; guest-to-host
-connections to `<port>` cause OpenVMM to connect to `<base>_<port>`.
+Windows `AF_UNIX` sockets (`CONNECT <port>\n` → `OK <u32>\n` for host→guest;
+`<base>_<port>` for guest→host). Source inspection of
+`vm/devices/virtio/virtio_vsock/src/connections.rs` confirms both that OpenVMM
+tracks three independent half-close flags (`send_shutdown`, `receive_shutdown`,
+`local_send_shutdown`) and that `CONNECT <port>\n` replies with `OK <u32>\n`,
+matching `AgentSocketHandle::connect`.
 
-Two Windows `AF_UNIX` constraints require explicit design up front:
+Three concrete Windows `AF_UNIX` engineering rules keep this transport sound
+and secure:
 
-1. **Short socket paths and avoiding `\\?\` verbatim prefixes.** Winsock
-   `SOCKADDR_UN.sun_path` is limited to 107 usable UTF-8 bytes (108 including
+1. **Zero custom `unsafe` async I/O (`socket2` + `async-io`).** `tokio 1.54.1`
+   and `mio 1.2.5` do not expose Windows `UnixStream`, `UnixListener`, or
+   `AsyncFd`. Hand-rolling Win32 `OVERLAPPED`/IOCP FFI is a severe
+   use-after-free hazard because `AsyncRead::poll_read` borrows stack buffers
+   (`vsock_frames.rs:424`, `agent.rs:205`) under aggressive cancellation
+   (`tokio::select!`, `tokio::time::timeout`, `task.abort()`), while wrapping
+   blocking sockets in `spawn_blocking` leaks OS threads (up to 128 threads per
+   sandbox under `AgentPortProxy`). Instead, we wrap **`socket2 0.6.5`**
+   (already in `Cargo.lock`, with safe Windows `Domain::UNIX` +
+   `SockAddr::unix` + `set_no_inherit`) inside **`async-io`** (`polling`/wepoll
+   readiness) behind one concrete
+   `local_sandbox_core::runtime::local_socket::{LocalStream, LocalListener}`
+   type (`tokio::net::Unix*` on Unix, zero-cost). Because readiness polling
+   never holds in-flight kernel pointers to borrowed Rust buffers, it is
+   cancel-safe, consumes zero blocking-pool threads, supports split read/write
+   halves (`Arc<Async<Socket>>`), and wakes both `current_thread` and
+   `multi_thread` Tokio runtimes. Phase 0 verifies `async-io::Async<Socket>`
+   against real Windows 11 `afunix.sys` + OpenVMM under `select!` cancellation
+   and `shutdown(SD_SEND)` half-close draining.
+2. **Short decoupled socket directory (no NTFS junctions).** Winsock
+   `SOCKADDR_UN.sun_path` is capped at 107 usable UTF-8 bytes (108 including
    NUL). Because `FilesystemDiskManager` names sandbox directories with 36-byte
-   UUIDs, `C:\Users\<user>\AppData\Local\local-sandbox\sandboxes\<uuid>\vsock.sock_1025`
-   is already `100 + len(user)` bytes—exceeding our 96-byte Unix cap for every
-   username and overflowing Winsock's 107-byte limit for usernames of 8 or more
-   characters (and worse under deep `--instance-dir` paths). Meanwhile,
-   RFC 0013's symlink fallback requires Administrator privileges or Developer
-   Mode on Windows, and `Path::canonicalize()` on Windows produces `\\?\C:\...`
-   verbatim prefixes that Winsock `AF_UNIX` rejects. On Windows, we therefore
-   decouple the `AF_UNIX` socket directory from `<sandbox_dir>`, placing
-   ephemeral sockets in a short, owner-DACL-protected per-sandbox directory
-   (such as `%LOCALAPPDATA%\lsb\<12hex>\v` with `_1025` / `_1026` suffixes, or
-   an unprivileged NTFS directory junction when overridden), updating
-   `SmoltcpNetworkManager` so the vsock listener directory can differ from the
-   sandbox disk directory, removing stale `AF_UNIX` reparse-point files before
-   binding, and normalizing/stripping `\\?\` prefixes before passing paths to
-   Winsock or OpenVMM.
-2. **Half-close and handshake verification.** `AgentSocketHandle::connect`
-   currently expects `OK <u32>\n` (rejecting bare `OK\n`), and Windows's
-   `afunix.sys` driver has well-known half-close edge cases if a peer closes a
-   socket with unread data or concurrent overlapped I/O after
-   `shutdown(SD_SEND)`. Phase 0 must verify both OpenVMM's exact `OK` line
-   format and full half-close draining across port forwarding and OCI tar
-   streams (building on the `relay_connect_stream` + `SHUT_RDWR` cleanup
-   already in `local-sandbox-guest-agent`).
+   UUIDs, `%LOCALAPPDATA%\local-sandbox\sandboxes\<uuid>\vsock.sock_1025`
+   exceeds 107 bytes for any username of 8 or more characters, while symlinks
+   require Admin/Developer Mode and NTFS directory junctions contradict
+   reparse-point rejection and behave poorly with `afunix.sys`. On Windows,
+   ephemeral sockets therefore **never** live inside `<sandbox_dir>`: they
+   always live in a dedicated short per-sandbox directory
+   (`%LOCALAPPDATA%\lsb\<12hex>\v`, with `_1025` / `_1026` suffixes, falling
+   back to `%TEMP%\lsb\<8hex>\v` if `%LOCALAPPDATA%` exceeds 55 bytes).
+   `SmoltcpNetworkManager` accepts an explicit short socket directory alongside
+   `runtime_dir`, cleans up stale `IO_REPARSE_TAG_AF_UNIX` reparse-point files
+   before binding, and deletes the per-sandbox socket directory on sandbox stop
+   and delete.
+3. **Atomic owner-only directory confinement.** Winsock `bind()` takes no
+   `SECURITY_ATTRIBUTES`, so applying a DACL *after* `bind()` leaves a race
+   window where another local user can connect and send `CONNECT 1024`. We
+   therefore create the short socket directory (and per-sandbox/instance
+   directories) atomically with `CreateDirectoryW(path, &sa_owner_only)` using
+   `SE_DACL_PROTECTED` and an explicit allowlist of `{TokenUser, SYSTEM,
+   BuiltinAdministrators}` (handling UAC split-token ownership cleanly). All
+   read-side security checks (`prepare_instance_dir`,
+   `read_runtime_config_secure`, CA key loaders) open files with
+   `FILE_FLAG_OPEN_REPARSE_POINT`, reject `SYMLINK`/`MOUNT_POINT` reparse tags
+   via `FileAttributeTagInfo`, and verify the DACL on the open handle via
+   `GetSecurityInfo(handle)`—eliminating path-based TOCTOU attacks.
 
-Inside Linux, both `virtio_vsock` and Hyper-V's `hv_sock` register under
-standard `AF_VSOCK` with 32-bit port numbers (Linux maps `AF_VSOCK` port
-numbers to Hyper-V GUIDs automatically). Understanding why we pick
-`virtio-vsock` over `hvsock`—and how upstream OpenVMM maturity could affect
-future work—is central to this RFC:
+Inside Linux, both `virtio_vsock` and Hyper-V's `hv_sock` expose standard
+`AF_VSOCK` with 32-bit ports. We choose `virtio-vsock` over VMBus `hvsock`
+(`--hv --vmbus-vsock-path`) because `virtio-vsock` requires zero changes to our
+minimal Linux kernel (`CONFIG_VIRTIO_VSOCKETS=y` is already compiled in), keeps
+macOS, Linux, and Windows on one guest driver, and avoids pulling Hyper-V VMBus
+and ACPI/UEFI discovery requirements into future ARM64 Linux direct boot.
+VMBus `hvsock` stays documented strictly as a Phase 0 escape hatch if OpenVMM's
+`virtio-vsock` relay hits an unfixable bug—recognizing that adopting `hvsock`
+would require adding `CONFIG_HYPERV` + `CONFIG_HYPERV_VSOCKETS` to the kernel
+and solving ARM64 ACPI/UEFI boot later.
 
-- **`virtio-vsock` preserves one guest contract across all three OSes.** Our
-  existing Linux kernel already builds `CONFIG_VIRTIO_VSOCKETS=y` for both
-  `x86_64` and `arm64`, uses the exact `virtio_vsock` guest driver we already
-  hardened on macOS and Linux, and works with minimal direct Linux boot on both
-  architectures without ACPI or UEFI.
-- **`hvsock` is documented as a targeted fallback, not a free swap.** VMBus is
-  OpenVMM's older, more battle-tested Hyper-V device path and already
-  participates in OpenVMM's snapshot pipeline. However, adopting
-  `--hv --vmbus-vsock-path` would require compiling `CONFIG_HYPERV` and
-  `CONFIG_HYPERV_VSOCKETS` into our kernel, debugging a second guest vsock
-  driver (`hv_sock` per-connection VMBus offers with 2-second open timeouts),
-  and solving ARM64 VMBus discovery (which typically expects ACPI/UEFI rather
-  than minimal direct boot, weakening our ARM64 motivation).
-- **Evolution as OpenVMM matures.** OpenVMM already implements `SaveRestore`
-  for `virtio-blk`, `virtio-net`, `virtio-rng`, `virtio-rtc`, and both Virtio
-  PCI and MMIO transports; `virtio-vsock` is the sole remaining Virtio device
-  we use that lacks it. Staying on `virtio-vsock` means that as OpenVMM's
-  Virtio and `--rpc` support matures (accelerated by our own Phase 2
-  `virtio_vsock` `SaveRestore` contribution), Windows converges completely onto
-  the same pure-Virtio guest model as macOS and Linux without ever taking on
-  Hyper-V kernel or firmware complexity.
-
-### Storage: NTFS sparse files, ReFS block cloning, and security DACLs
+### Storage: NTFS sparse files and Dev Drive guidance
 
 Our default `node24` disk image expands to a **30 GiB** (`32,212,254,720`
 bytes) sparse raw `ext4` file whose allocated data is roughly 400–500 MiB.
-Preserving sparseness on Windows is mandatory for usable creation latency and
-disk footprint:
+Phase 1 preserves sparseness end to end on NTFS without taking on ReFS
+chunking complexity:
 
-- **Sparse expansion on pull and unpack.** Whenever `local-sandbox-oci`
-  allocates an empty unpack disk or decompresses `node24-*.ext4.zst`, it issues
+- **Sparse expansion on pull and unpack.** Whenever `local-sandbox-oci` creates
+  an empty unpack disk or decompresses `node24-x86_64.ext4.zst`, it sets
   `FSCTL_SET_SPARSE` before `set_len` and skips zero runs so untouched regions
   allocate zero NTFS clusters.
-- **ReFS block cloning and NTFS sparse cloning in `clone_image`.** On Windows,
-  `clone_image` first attempts ReFS block cloning via
-  `FSCTL_DUPLICATE_EXTENTS_TO_FILE`—giving near-instant copy-on-write on
-  Windows 11 Dev Drives and ReFS volumes. Because a single
-  `FSCTL_DUPLICATE_EXTENTS_TO_FILE` IOCTL is capped below 4 GiB, requires
-  cluster-aligned offsets and lengths (4 KiB or 64 KiB on ReFS), requires
-  `SetEndOfFile` first, and requires matching sparse/integrity flags on the
-  same volume, the ReFS path loops in cluster-aligned chunks below 4 GiB and
-  cleanly falls back on any unsupported-volume or refcount-limit error. On
-  standard NTFS, `clone_image` creates a sparse destination
-  (`FSCTL_SET_SPARSE`), enumerates allocated ranges via
-  `FSCTL_QUERY_ALLOCATED_RANGES`, and copies only allocated extents—mirroring
-  our Linux `SEEK_DATA` copier without materializing holes.
-- **Owner-only NTFS DACLs on both write and read.** Restrictive permissions
-  apply not only to secret material (`ca-key.pem`, daemon bearer tokens, SCB
-  config) but also to per-sandbox directories and the Windows `AF_UNIX` socket
-  directory—mirroring RFC 0013's `0700` confinement so another local user on a
-  shared Windows machine cannot connect to `vsock.sock` (`CONNECT 1024`) and
-  execute commands inside a sandbox. Read-side security validators
-  (`prepare_instance_dir`, `read_runtime_config_secure`, CA key loaders) must
-  verify owner-only NTFS DACLs and reject unexpected reparse points on Windows,
-  rather than leaving those checks `#[cfg(unix)]`-only.
-- **Defender I/O guidance.** Real-time Windows Defender scanning of multi-GB
-  virtual disk images can slow `ext4` writes. `local-sandbox doctor` notes
-  optional Defender exclusion or Windows Dev Drive guidance without modifying
-  Defender configuration.
+- **NTFS sparse `clone_image`.** On Windows, `clone_image` creates a sparse
+  destination (`FSCTL_SET_SPARSE`), enumerates allocated extents via
+  `FSCTL_QUERY_ALLOCATED_RANGES`, and copies only allocated ranges—replacing
+  the current `fs::copy` fallback (which materializes 30 GiB dense). Because
+  ReFS also supports `FSCTL_SET_SPARSE` and `FSCTL_QUERY_ALLOCATED_RANGES`,
+  this single path works on both NTFS and Windows 11 Dev Drives with zero ReFS
+  `< 4 GiB` chunking FFI.
+- **Dev Drive recommendation over Defender exclusions.** Rather than advising
+  users to carve manual Windows Defender folder exclusions (which weaken
+  endpoint security and are frequently blocked by corporate Intune/tamper
+  protection), `doctor` recommends placing `LOCAL_SANDBOX_ROOT_DIR` on a
+  **Windows 11 Dev Drive** if users hit disk I/O bottlenecks—giving Microsoft's
+  native asynchronous Defender performance mode automatically.
 
-### OpenVMM binary sourcing, GHCR packaging, and GA signing
+### OpenVMM build, GHCR packaging, Authenticode signing, and Maintainer alignment
 
-Microsoft's OpenVMM releases (`v0.6.0`) publish a vendored source tarball
-(`openvmm-0.6.0-vendor.tar.gz`) rather than prebuilt `.exe` release assets.
-Compiling `openvmm.exe` ourselves from that pinned vendor tarball provides a
-reproducible, auditable supply chain with zero unverified crates.io downloads:
+Inspection of `microsoft/openvmm`'s `openvmm-v0.6.0` release revealed three
+critical supply-chain and packaging facts that shape our Windows workflows:
 
-- **`openvmm-ghcr.yml` workflow.** Downloads the pinned Microsoft release
-  vendor tarball, verifies its SHA-256 checksum against a constant in the
-  repository, builds `openvmm.exe` offline (`cargo build --release --frozen
-  --offline`, installing pinned `protoc` as the only build-time tool) on
-  `windows-2025` (`windows-x86_64`) and `windows-11-arm` (`windows-arm64`), and
-  publishes a multi-arch OCI artifact to
-  `ghcr.io/vercel-labs/local-sandbox/openvmm` with artifact type
-  `application/vnd.vercel.local-sandbox.openvmm.v1` containing the binary
-  (`application/vnd.vercel.local-sandbox.openvmm.binary.v1`),
-  `openvmm-manifest.json`
-  (`application/vnd.vercel.local-sandbox.openvmm.manifest.v1`), OpenVMM's MIT
-  `LICENSE`, and generated `THIRD_PARTY_NOTICES.txt` from the vendored
-  `Cargo.lock`—mirroring `firecracker-ghcr.yml`.
-- **Single-file runtime footprint.** OpenVMM loads `WinHvPlatform.dll`
-  dynamically from `System32` and requires no UEFI firmware files for direct
-  Linux boot (Phase 0 will confirm zero non-system CRT/DLL runtime
-  dependencies).
-- **Lockfile and daemon artifacts.** `runtime-lock.json` (`schema_version: 2`)
-  adds `runners.openvmm` alongside `runners.vz` and `runners.firecracker` with
-  `windows-x86_64` and `windows-arm64` entries. `daemon-ghcr.yml` adds Windows
-  targets publishing both `local-sandbox-daemon-windows-<arch>.exe` and
-  `local-sandbox-windows-<arch>.exe` (plus `THIRD_PARTY_NOTICES`), using
-  PowerShell or `rustc -vV` rather than Git Bash `uname -m` (which commonly
-  reports emulated `x86_64` on `windows-11-arm`).
-- **Windows Authenticode signing as GA release hardening.** Because WHP does
-  not require a code-signing entitlement and programmatic GHCR downloads do not
-  attach browser Mark-of-the-Web (`Zone.Identifier`), Phase 0 and Phase 1 do
-  not block on Authenticode signing. In parallel with Phase 1, we will pursue
-  Windows Authenticode signing (Azure Trusted Signing via GitHub Actions OIDC,
-  or Vercel's existing Authenticode HSM certificate) and add `signtool` +
-  `signtool verify /pa` steps to `openvmm-ghcr.yml` and `daemon-ghcr.yml`
-  before GA, updating only the pinned GHCR digests with zero code changes.
+1. **`openvmm-0.6.0-vendor.tar.gz` contains only `vendor/` and `cargo_config`,
+   not OpenVMM's source tree**, and `microsoft/openvmm` `Cargo.toml` requires
+   **`rust-version = "1.97"`** (`edition = "2024"`), newer than
+   `local-sandbox`'s `1.95.0`. `openvmm-ghcr.yml` therefore checks out
+   OpenVMM's exact **pinned git commit SHA** for `openvmm-v0.6.0`, downloads
+   and verifies `openvmm-0.6.0-vendor.tar.gz` by SHA-256, installs a
+   SHA-256-pinned `protoc` binary, pins Rust `1.97+`, and builds strictly
+   `cargo build --release --frozen --offline -p openvmm` on `windows-2025`
+   (`windows-x86_64` only in Phase 1).
+2. **Static CRT linking is mandatory on fresh Windows 11.** Rust's
+   `x86_64-pc-windows-msvc` target dynamically links `VCRUNTIME140.dll` by
+   default, which is *not* preinstalled on fresh Windows 11. Both
+   `openvmm-ghcr.yml` and Windows jobs in `daemon-ghcr.yml` build with
+   `RUSTFLAGS="-C target-feature=+crt-static"` and run a CI `dumpbin
+   /dependents` gate that fails if any non-`System32` DLL appears in the PE
+   import table.
+3. **OCI packaging and immutable Windows installs.** `openvmm-ghcr.yml` pins
+   all GitHub Actions to commit SHAs, reuses a parameterized
+   `scripts/generate-third-party-notices.py` (custom upstream copyright header
+   and broader SPDX coverage rather than another inline Python script),
+   publishes `openvmm-windows-x86_64.exe`
+   (`application/vnd.vercel.local-sandbox.openvmm.binary.v1`), `LICENSE`, and
+   `THIRD_PARTY_NOTICES.txt` to `ghcr.io/vercel-labs/local-sandbox/openvmm`
+   (omitting a bespoke `openvmm-manifest.json` that no Rust client reads, using
+   standard OCI manifest annotations instead), and attaches SLSA build
+   provenance via `actions/attest-build-provenance`. `runtime-lock.json`
+   (`schema_version: 2`) adds an optional `runners.openvmm` entry
+   (backward-compatible for macOS/Linux). On Windows, `local-sandbox-oci`
+   deletes the redundant mutable `runtime_dir\openvmm.exe` alias and validates
+   and spawns solely from content-addressed `by-sha256/<sha>/openvmm.exe` so
+   running VMs or AV scanners never trigger `ERROR_SHARING_VIOLATION` during
+   upgrades or lockstep rollbacks.
+4. **Authenticode signing pulled up to Phase 1 external beta.** Although WHP
+   does not require a hypervisor entitlement, Windows 11 **Smart App Control
+   (SAC)** enforces at the OS Code Integrity layer independently of browser
+   Mark-of-the-Web and hard-blocks unsigned unknown `.exe` binaries with no
+   "Run Anyway" override, while corporate WDAC/AppLocker blocks unsigned
+   binaries under `%LOCALAPPDATA%`. Unsigned builds are therefore used **only
+   for internal Phase 0 spikes**. Before external Phase 1 beta, we wire
+   Authenticode signing for `local-sandbox-daemon.exe`, `local-sandbox.exe`,
+   and `openvmm.exe` via **Azure Artifact Signing** (rebranded from Azure
+   Trusted Signing; GitHub Actions OIDC, no hardware HSM token) or Vercel's
+   existing cloud-backed HSM Authenticode certificate (preferred if it already
+   carries SmartScreen publisher reputation), verified with `signtool verify
+   /pa` in CI.
+5. **Downstream `maintainer` alignment.** `daemon-ghcr.yml` keeps
+   `daemon-manifest.json` at `schema_version: 2` (adding `windows-x86_64` with
+   `.exe` filenames under `binaries` so existing macOS/Linux `maintainer`
+   clients remain compatible). In `maintainer`, `selection.ts` (`schema: 3`)
+   and `artifacts.ts` will be updated in a coordinated follow-up so
+   `windows-x86_64` is optional or bumped to `schema: 4`, `.exe` layer names
+   are read from `daemon-manifest.json`, `runtime pull` selects `openvmm`, and
+   the spawned env allowlist includes `USERPROFILE`, `LOCALAPPDATA`,
+   `SystemRoot`, and `TEMP`.
 
-### Host diagnostics (`doctor`) and explicit `setup` contract
+### Host diagnostics (`doctor`)
 
-`local-sandbox doctor` probes five host conditions unprivileged and exposes
-them in both text and `--json` (using `camelCase`, including
-`saveRestoreSupported: false` in Phase 1 and `true` in Phase 2):
+`local-sandbox doctor` probes host readiness strictly unprivileged and reports
+text and `--json` (`camelCase`, including `saveRestoreSupported: false` in
+Phase 1):
 
 1. **OS version and `AF_UNIX` support:** Confirms Windows 11 (or Windows 10
    1803+ best-effort).
-2. **WHP and virtualization diagnosis:** Combines three checks because
-   `WHvGetCapability` alone returns only a boolean:
-   - `LoadLibraryW("WinHvPlatform.dll")` (distinguishing `HypervisorPlatform`
-     feature not installed from feature installed),
-   - `WHvGetCapability(WHvCapabilityCodeHypervisorPresent)` (confirming the
-     hypervisor is active), and
-   - `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` when the hypervisor
-     is inactive (separating firmware VT-x/AMD-V disabled in BIOS/UEFI or
-     unsupported nested VM from `hypervisorlaunchtype off` or pending reboot).
-3. **Architecture and cached artifacts:** Confirms host arch (`windows-x86_64`
-   or `windows-arm64`) and matching cached kernel, initrd, `node24` disk, and
+2. **Ground-truth WHP probe:** Because `WinHvPlatform.dll` ships in `System32`
+   even when `HypervisorPlatform` is disabled, `WHvCapabilityCodeHypervisorPresent`
+   returns `TRUE` whenever VBS/HVCI or WSL2 is active, and
+   `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` returns `FALSE`
+   whenever *any* hypervisor is running, `doctor` uses a real unprivileged
+   `WHvCreatePartition` + `WHvDeletePartition` call as its readiness truth.
+   Only when partition creation fails does it check
+   `WHvCapabilityCodeHypervisorPresent`: if `TRUE`, it diagnoses missing
+   `HypervisorPlatform` (even with VBS/WSL2 active); if `FALSE`, it checks
+   `PF_VIRT_FIRMWARE_ENABLED` to separate "VT-x/AMD-V disabled in BIOS/UEFI or
+   unsupported nested VM" from "`HypervisorPlatform` disabled or
+   `hypervisorlaunchtype off`."
+3. **Architecture and cached artifacts:** Confirms `windows-x86_64` (returning
+   a clear unsupported-architecture message on `windows-arm64` until ARM64
+   bring-up completes) and matching cached kernel, initrd, `node24` disk, and
    `openvmm.exe`.
-4. **Storage capabilities:** Checks `FILE_SUPPORTS_SPARSE_FILES` and ReFS
-   availability on the data directory, warning clearly on FAT32/exFAT or
-   network shares.
-5. **Process persistence readiness:** Reports `saveRestoreSupported`.
+4. **Storage capabilities:** Checks `FILE_SUPPORTS_SPARSE_FILES` on the data
+   directory, warning on FAT32/exFAT or network shares, and noting Windows 11
+   Dev Drive as an optional performance tip.
 
-When `HypervisorPlatform` is missing and firmware virtualization is available,
-`doctor` prints:
+When `HypervisorPlatform` is not yet enabled, `doctor` prints the exact
+elevated command and reboot note:
 
 ```powershell
 dism /online /enable-feature /featurename:HypervisorPlatform /all /norestart
 ```
 
-Phase 1 also commits to an explicit `local-sandbox setup` subcommand with a
-strict, predictable contract:
-
-- **Idempotent and non-elevating when ready:** If WHP is already active,
-  `setup` exits 0 without triggering UAC.
-- **Fail fast when elevation cannot help:** If firmware virtualization is
-  disabled in BIOS/UEFI or the host is inside an unsupported nested VM, `setup`
-  prints the diagnosis and exits non-zero without prompting for UAC.
-- **Explicit UAC boundary:** Otherwise, in an interactive terminal (or with
-  `--yes`), `setup` previews the exact DISM command, invokes it directly if
-  already elevated or via `ShellExecuteExW("runas")` (noting that UAC launches
-  in a separate elevated console whose stdout/stderr cannot be captured
-  directly), maps DISM exit code `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`) to a
-  clear "enabled, reboot required" success outcome, and maps `1223`
-  (`ERROR_CANCELLED`) to a clean cancellation exit. In non-interactive mode
-  without `--yes` (e.g., CI or headless callers), `setup` never pops a hidden
-  UAC dialog and instead prints the manual command and exits non-zero.
-
-### Phase 2: `ProcessPersistence` on OpenVMM
-
-Phase 2 enables `persistent: "processes"` on Windows with two bounded pieces:
-
-1. **`virtio_vsock` `SaveRestore` in OpenVMM.** Implement `SaveRestore` on
-   `VirtioVsockDevice`—serializing queue state and device configuration,
-   dropping active host socket relays, and emitting
-   `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` on restore so the Linux guest cleanly
-   resets pre-pause sockets and `guest-agent` re-establishes port `1024` and
-   port `1025`. Contribute this upstream to `microsoft/openvmm`, carrying it as
-   a minimal patch atop the pinned vendor tarball only until an upstream
-   release includes it.
-2. **Paired sparse checkpoints and `active-base.mem` staging.** When
-   `spec.persist_processes` is enabled, OpenVMM launches with file-backed guest
-   RAM (`--memory size=<mib>M,file=<sandbox_dir>\active-base.mem`, created as
-   an NTFS sparse file on the same NTFS volume as `checkpoints/<uuid>/` so
-   OpenVMM's `SaveVM` hard-link succeeds). On pause, `SaveVM` pauses the VM and
-   writes `manifest.bin`, `state.bin`, and hard-linked `memory.bin` alongside a
-   cloned `disk.img`, then `openvmm.exe` exits cleanly so all Windows file
-   mappings on `active-base.mem` are released before staging cleanup. On
-   restore, `local-sandbox-windows` sparse-clones `memory.bin` into a fresh
-   `active-base.mem` so the committed checkpoint stays immutable across
-   repeated pause/resume cycles. Existing Phase 1 `persistent: "disk"`
-   sandboxes continue working unchanged without `file=...` RAM backing.
-
 ### Phased rollout, verification, and Windows CI reality
 
-Hardware and cloud verification established an important asymmetry between
-Windows `x86_64` and `arm64`:
+Hardware and cloud verification established a sharp asymmetry between Windows
+`x86_64` and `arm64`:
 
 - **Standard GitHub-hosted Windows runners (`windows-2025` and `windows-11-arm`)
   do not expose WHP** (`HypervisorPresent = False`), and GitHub's larger
   Windows `x64` runners mark nested virtualization experimental and
-  unsupported. Standard runners compile `openvmm.exe`,
-  `local-sandbox-daemon.exe`, and `local-sandbox.exe`, run all unit, NTFS
-  sparse/DACL, `AF_UNIX`, and `doctor --json` tests, and publish GHCR
-  artifacts.
+  unsupported. Standard `windows-2025` runners build `openvmm.exe`,
+  `local-sandbox-daemon.exe`, and `local-sandbox.exe`, verify PE imports with
+  `dumpbin /dependents`, run unit, NTFS sparse/DACL, `AF_UNIX`, and `doctor
+  --json` tests, and publish GHCR artifacts.
 - **Cloud `x86_64` WHP is readily available.** Both Azure (`Dv5`/`Dsv5`/`Ddsv5`/
   `Ev5`/`Dv6` with `HypervisorPlatform` enabled) and AWS EC2 8th-gen Intel
-  (`C8i`/`M8i`/`R8i` with `--cpu-options NestedVirtualization=enabled`)
+  instances (`C8i`/`M8i`/`R8i` with `--cpu-options NestedVirtualization=enabled`)
   officially support nested Windows Hyper-V/WHP (~$0.37–$0.41/hr on-demand,
   less via Spot or ephemeral runners). GCP Compute Engine explicitly does not
   support Windows Hyper-V/WHP.
@@ -513,67 +547,68 @@ Windows `x86_64` and `arm64`:
   GCP Axion) supports nested virtualization for Windows ARM64, and Apple
   Silicon M3/M4 macOS 15+ nested virtualization supports Linux ARM64 guests
   only—Parallels, VMware Fusion, and UTM do not support nested WHP inside a
-  Windows 11 ARM64 guest. Live `windows-arm64` WHP validation therefore
-  requires a physical ARM64 Windows host (such as a Snapdragon X laptop or mini
-  PC, or a Windows Dev Kit 2023 registered as a self-hosted runner).
+  Windows 11 ARM64 guest. Because we will not publish unbooted hypervisor
+  binaries into `runtime-lock.json`, Phase 1 ships `windows-x86_64` artifacts
+  only and defers `windows-arm64` publication until a physical Snapdragon X or
+  Windows Dev Kit 2023 machine passes live WHP E2E.
 
-RFC 0014 gates each phase on concrete, falsifiable criteria:
+RFC 0014 gates advancement on concrete, falsifiable criteria:
 
 - **Phase 0 (Empirical `x86_64` WHP spike, gates Stage 1):** On a real
   WHP-capable `x86_64` Windows host (Azure `D4ds_v5` / AWS `m8i.xlarge` or a
-  local Windows 11 PC), prove all of the following:
-  1. Offline build of `openvmm-0.6.0-vendor.tar.gz` succeeds on `windows-2025`
-     with no non-system runtime DLLs.
+  local Windows 11 PC), prove all five items:
+  1. Offline build of pinned OpenVMM `v0.6.0` commit +
+     `openvmm-0.6.0-vendor.tar.gz` succeeds on `windows-2025` with Rust `1.97+`
+     and `+crt-static`, passing `dumpbin /dependents` with zero non-`System32`
+     DLLs.
   2. Direct boot of our existing `vmlinux-x86_64` + `initrd-x86_64.cpio.gz` into
-     `guest-agent` PID 1 and `virtio-blk` mount of `node24-x86_64.ext4` succeed
-     with cold boot under 3 seconds.
-  3. `virtio-vsock` over Windows `AF_UNIX` passes host→guest port `1024`
-     control RPC, guest→host port `1025` `eth0` frame relay into `smoltcp`
-     (including Stage B TLS MITM, SCB substitution, and sustained multi-megabyte
-     HTTP transfers without `afunix.sys` half-close stalls), and port `1026`
-     two-pass OCI unpacking.
-  4. Clean shutdown and Job Object termination leave zero leaked `openvmm.exe`
-     processes and release all disk and socket handles.
+     `guest-agent` PID 1 and `virtio-blk` mount of `node24-x86_64.ext4`
+     (including Windows drive-colon path parsing) succeed with cold boot under
+     3 seconds.
+  3. `async-io::Async<socket2::Socket>` over Windows `AF_UNIX` + OpenVMM
+     `virtio-vsock` passes host→guest port `1024` control RPC, guest→host port
+     `1025` `eth0` frame relay into `smoltcp` (Stage B TLS MITM, SCB
+     substitution, sustained multi-MB transfers, `select!` cancellation, and
+     `shutdown(SD_SEND)` half-close draining without `afunix.sys` stalls), and
+     port `1026` two-pass OCI unpacking.
+  4. `AgentRequest::Sync` flushes guest `ext4` writes through `virtio-blk`
+     cleanly before Job Object termination, the ephemeral unpacker VM exits
+     cleanly on guest `LINUX_REBOOT_CMD_POWER_OFF`, and zero `openvmm.exe`
+     processes or locked handles remain.
+  5. Ground-truth `WHvCreatePartition` + `WHvDeletePartition` runs cleanly
+     unprivileged on a Windows 11 host with VBS/WSL2 active.
 
   **Phase 0 fallback decision rule:** If Phase 0 hits a defect isolated to
-  OpenVMM's `virtio-vsock` relay, evaluate an upstreamable fix vs. falling back
-  to VMBus `hvsock` (weighing the kernel and ARM64 ACPI/UEFI cost explicitly).
-  If Phase 0 hits a fundamental WHP, Linux loader, or stability blocker in
-  OpenVMM itself, reopen the architecture around Managed WSL2 + Firecracker
-  (`x86_64`-only) or Hyper-V HCS rather than advancing to Stage 1.
-- **Phase 1 (Native Windows provider, disk-only):** Land `local-sandbox-win32`,
-  shared crate Windows portability, `local-sandbox-windows`, `openvmm-ghcr.yml`,
-  Windows targets in `daemon-ghcr.yml`, `doctor` + `setup`, and a live `whp_e2e`
-  suite passing on `x86_64` WHP (alongside compile, unit, and `doctor` CI on
-  both `windows-2025` and `windows-11-arm`). Live `windows-arm64` WHP
-  validation follows once bare-metal ARM64 Windows hardware is provisioned,
-  matching how RFC 0013 validated `linux-x86_64` KVM in CI while shipping
-  compiled `linux-arm64` artifacts ahead of ARM64 KVM runner availability.
-- **Phase 2 (`ProcessPersistence`):** Land `virtio_vsock` `SaveRestore`,
-  OpenVMM `--rpc` `SaveVM`/`RestoreVM`, NTFS sparse `active-base.mem` staging,
-  and multi-cycle pause/resume assertions in `whp_e2e`.
+  OpenVMM's `virtio-vsock` relay or `async-io` on `afunix.sys`, evaluate an
+  upstreamable fix (or alternative readiness adapter) vs. falling back to VMBus
+  `hvsock` (weighing the kernel and future ARM64 ACPI/UEFI cost explicitly). If
+  Phase 0 hits a fundamental WHP, Linux loader, or stability blocker in OpenVMM
+  itself, reopen the architecture around Managed WSL2 + Firecracker or Hyper-V
+  HCS rather than advancing to Stage 1.
+- **Phase 1 (`windows-x86_64`, disk-only):** Land `local-sandbox-win32`,
+  shared crate Windows portability and bug fixes, `local-sandbox-windows`,
+  `openvmm-ghcr.yml`, `daemon-ghcr.yml` Windows targets, `doctor`, live
+  `whp_e2e` passing on `x86_64` WHP, and Authenticode signing before external
+  beta.
 
 ## Drawbacks
 
 Adopting OpenVMM at `v0.6.0` brings earlier-adopter risk compared with
-Firecracker. Microsoft explicitly notes that OpenVMM's CLI and gRPC/ttrpc
-interfaces can evolve between `0.x` releases; pinning an exact release vendor
-tarball insulates users from silent regressions, but every intentional OpenVMM
-upgrade will require re-verifying flags and RPCs against `whp_e2e`. Until
-Microsoft publishes official signed `openvmm.exe` release binaries, we also
-maintain `openvmm-ghcr.yml` on `windows-2025` and `windows-11-arm` plus one
-additional public GHCR package.
+Firecracker. Microsoft notes that OpenVMM's CLI interface can evolve between
+`0.x` releases; compile-time lockstep pinning in `runtime-lock.json` plus
+content-addressed `by-sha256/<sha>/` installs protect users from silent version
+skew, but every intentional OpenVMM upgrade must be re-verified against
+`whp_e2e`. Until Microsoft publishes official signed `openvmm.exe` release
+binaries, we also maintain `openvmm-ghcr.yml` (tracking OpenVMM's `1.97+` Rust
+toolchain independently of `local-sandbox`'s `1.95.0`) plus one additional
+public GHCR package.
 
-On the user experience side, fresh Windows installations still require a
-one-time elevated `HypervisorPlatform` enablement and reboot (even if WSL2 is
-already installed), Phase 1 omits `ProcessPersistence` until Phase 2 lands
-`virtio-vsock` save/restore, and Windows ARM64 hosts run only `linux/arm64`
-microVM images—there is no cross-architecture `linux/amd64` emulation inside
-Windows ARM64 sandboxes (unlike Rosetta on Apple Silicon or Prism for native
-Windows apps). Finally, because free GitHub-hosted Windows runners do not
-expose WHP, automated live `whp_e2e` CI requires either ephemeral cloud
-`x86_64` nested-virt runners or self-hosted Windows hardware, with bare-metal
-hardware required for live ARM64 WHP testing.
+On the user experience side, fresh Windows 11 installations still require a
+one-time elevated `HypervisorPlatform` enablement and reboot (even if WSL2 or
+Docker Desktop is already installed), Phase 1 supports `windows-x86_64` and
+`persistent: "disk"` only, and automated live `whp_e2e` CI requires either
+ephemeral cloud `x86_64` nested-virt runners or self-hosted Windows hardware
+rather than free GitHub-hosted Windows runners.
 
 ## Rationale and alternatives
 
@@ -581,34 +616,28 @@ The strongest alternative to OpenVMM on WHP is a **managed private WSL2 utility
 VM running RFC 0013's Linux Firecracker provider**. On `x86_64` Windows 11,
 that approach reuses our proven Firecracker provider and sparse `Diff` process
 persistence almost verbatim and works unprivileged on Windows Home. We did not
-choose it as our primary architecture because it cannot run on Windows ARM64
+choose it as our primary architecture because it cannot extend to Windows ARM64
 laptops (no nested KVM in WSL2 on ARM64), requires editing the user's global
 `.wslconfig` and restarting all other WSL2 distros via `wsl --shutdown`, keeps
 a separate `vmmemWSL` Linux VM resident beneath every microVM, and awkwardly
 straddles the SCB secret boundary between native Windows and WSL2. It remains
-the clearest `x86_64`-only fallback if Phase 0 exposes an unresolvable blocker
-in OpenVMM.
+the clearest fallback if Phase 0 exposes an unresolvable blocker in OpenVMM.
 
 A second alternative is **native Hyper-V Host Compute Service (`vmcompute.dll`
 / HCS)** with VHDX images and `AF_HYPERV` (`hv_sock`). HCS is Microsoft's
-battle-tested L1 virtualization API and supports both `x86_64` and `arm64`
-without third-party VMM binaries, but it requires Windows Pro or Enterprise
-(excluding Windows Home) and Administrator or `Hyper-V Administrators`
-privileges, while diverging sharply from our raw `ext4`, `virtio-vsock`, and
-snapshot architecture.
+battle-tested L1 virtualization API and needs no third-party VMM binary, but it
+requires Windows Pro or Enterprise (excluding Windows Home) and Administrator
+or `Hyper-V Administrators` privileges, while diverging sharply from our raw
+`ext4`, `virtio-vsock`, and direct-boot architecture.
 
-**QEMU (`-accel whpx`)** and **Cloud Hypervisor** were also evaluated and set
-aside: QEMU lacks Windows `virtio-vsock` host relay support and brings heavier
-boot latency and GPLv2 packaging complexity, while Cloud Hypervisor targets
-Linux KVM and MSHV rather than Windows WHP. OpenVMM is the only actively
-maintained, MIT-licensed Rust VMM combining unprivileged L1 WHP across `x86_64`
-and `arm64`, direct Linux kernel boot, and Firecracker-compatible
-`virtio-vsock` over Windows `AF_UNIX`.
-
-Finally, **deferring native Windows in favor of WSL2-terminal-only usage**
-would require zero new code beyond RFC 0013, but it leaves native Windows
-consumers like `maintainer` without a local sandbox backend and leaves Windows
-ARM64 developers without any supported path.
+**Writing a first-party Rust WHP VMM**, **QEMU (`-accel whpx`)**, and **Cloud
+Hypervisor** were also ruled out: `WinHvPlatform.dll` is a low-level
+`/dev/kvm`-equivalent API requiring a full Linux loader, interrupt controller,
+and Virtio device stack; QEMU lacks Windows `virtio-vsock` host relay support
+and brings heavier boot latency and GPLv2 packaging; and Cloud Hypervisor does
+not target Windows WHP. Finally, **deferring native Windows in favor of
+WSL2-terminal-only usage** leaves native Windows tools such as `maintainer`
+without a local sandbox backend.
 
 ## Prior art
 
@@ -617,64 +646,67 @@ RFC 0011 and RFC 0013 established the direct-boot Linux kernel, PID 1
 SCB), and Firecracker hybrid `virtio-vsock` bridge (`eth0` on port `1025`, OCI
 unpack on port `1026`) that this RFC carries onto Windows unchanged. Microsoft's
 OpenVMM (`microsoft/openvmm`) provides the WHP hypervisor backend, direct Linux
-loader, `virtio-blk`, Windows `AF_UNIX` `virtio-vsock` relay, and `SaveVM` /
-`RestoreVM` snapshot machinery. On the host side, `maintainer`'s native Windows
-platform work (`vercel-labs/maintainer#51`, establishing DPAPI secrets, NTFS
-DACLs, Task Scheduler services, `.cmd` shims, and `windows-2025` CI) defines
-the Windows host conventions this provider pairs with, while `locald`'s
-separation of an unprivileged runtime from an explicit privileged setup verb
-models the `doctor` / `setup` boundary adopted here.
+loader, `virtio-blk`, and Windows `AF_UNIX` `virtio-vsock` relay. On the host
+side, `maintainer`'s native Windows platform work (`vercel-labs/maintainer#51`,
+establishing DPAPI secrets, NTFS DACLs, Task Scheduler services, `.cmd` shims,
+and `windows-2025` CI) defines the Windows host conventions this provider pairs
+with.
 
 ## Unresolved questions
 
-### Must answer in Phase 0 (gates Stage 1)
+All five questions below are answered by the **Phase 0 `x86_64` WHP spike**
+before RFC 0014 advances to Stage 1:
 
-1. **Offline vendor build and runtime DLL check:** Does
-   `openvmm-0.6.0-vendor.tar.gz` build cleanly offline (`--frozen --offline`)
-   on `windows-2025` and `windows-11-arm` with only `protoc` added, and does
-   the resulting `openvmm.exe` have zero non-system runtime DLL dependencies?
-2. **Direct Linux boot flags and `virtio` bus selection:** Which exact `v0.6.0`
-   CLI flags (`--virtio-blk`, `--virtio-vsock-bus` PCI vs. MMIO, `--com1`) boot
-   our existing Kata `vmlinux-x86_64` kernel cleanly on WHP, and does Kata
-   `6.18.62` already include `CONFIG_VIRTIO_PCI=y` if PCI is preferred over
-   MMIO?
-3. **Windows `AF_UNIX` `virtio-vsock` handshake and half-close:** Does
-   OpenVMM's `UnixSocketRelay` reply with `OK <u32>\n` as required by
-   `AgentSocketHandle::connect`, and does draining reads after
-   `shutdown(SD_SEND)` avoid `afunix.sys` reset/stall issues under sustained
-   `eth0` traffic and OCI tar streams?
-4. **Headless shutdown and `--rpc` necessity in Phase 1:** Does guest
-   `LINUX_REBOOT_CMD_POWER_OFF` cleanly terminate `openvmm.exe` with flushed
-   `virtio-blk` buffers when stdio is redirected, or does Phase 1 need OpenVMM's
-   `--rpc` `ShutdownVM` call from day one?
-5. **Tokio Windows `AF_UNIX` adapter choice:** Which minimal Windows `AF_UNIX`
-   async adapter integrates cleanly with Tokio inside `local-sandbox-win32`
-   without blocking runtime worker threads or leaking overlapped I/O handles on
-   cancellation?
-
-### Deferred to Phase 2 and ARM64 bring-up
-
-6. **NTFS sparseness of OpenVMM's `memory.bin`:** When Phase 2 runs OpenVMM
-   with `--memory size=2048M,file=active-base.mem` on an NTFS sparse file, do
-   untouched guest pages remain unallocated holes across `SaveVM`, or does
-   Phase 2 need a post-save `FSCTL_SET_ZERO_DATA` compaction pass and explicit
-   verification that `openvmm.exe` releases all `active-base.mem` handles on
-   exit?
-7. **Bare-metal `windows-arm64` WHP bring-up:** Once physical Snapdragon X or
-   Windows Dev Kit 2023 hardware is available, does `vmlinux-arm64` direct boot
-   cleanly on ARM64 WHP with the same `virtio` bus and command-line flags as
-   `x86_64`?
+1. **Offline vendor build, binary size, and CRT check:** Does pinning OpenVMM
+   `v0.6.0`'s git commit + `openvmm-0.6.0-vendor.tar.gz` + pinned `protoc`
+   build cleanly offline (`-p openvmm`, Rust `1.97+`, `+crt-static`) on
+   `windows-2025` with zero non-`System32` DLL imports, and is the resulting
+   `openvmm.exe` large enough to justify zstd-compressing its GHCR OCI layer?
+2. **Direct Linux boot flags, Virtio bus, and Windows path syntax:** Which
+   exact `v0.6.0` flags (`--virtio-blk` with `file:C:\...` drive colons,
+   `--virtio-vsock-bus` `pci` vs. `mmio`, `--com1`) boot Kata `vmlinux-x86_64`
+   cleanly on WHP, and does Kata `6.18.62` already include `CONFIG_VIRTIO_PCI=y`?
+3. **`async-io::Async<socket2::Socket>` on real Windows 11 `afunix.sys`:** Does
+   wepoll AFD readiness polling handle non-blocking `connect()`, concurrent
+   split read/write halves, `select!` cancellation, and `shutdown(SD_SEND)`
+   half-close draining cleanly under sustained `eth0` and OCI tar traffic?
+4. **`virtio-blk` flush and unpacker `POWER_OFF`:** Does guest
+   `AgentRequest::Sync` reliably commit `ext4` writes to host NTFS before Job
+   Object teardown (or is OpenVMM `--rpc` `ShutdownVM` needed even in Phase 1),
+   and does guest `LINUX_REBOOT_CMD_POWER_OFF` exit `openvmm.exe` cleanly for
+   the unpacker VM?
+5. **Authenticode signing publisher selection:** Does Vercel already hold a
+   cloud-backed HSM Authenticode certificate with existing SmartScreen
+   publisher reputation, or should we provision Azure Artifact Signing via
+   GitHub Actions OIDC ahead of Phase 1 external beta?
 
 ## Future possibilities
 
-Once OpenVMM matures upstream—publishing official signed `openvmm.exe` release
-binaries and shipping `virtio-vsock` save/restore—we can retire our
-vendor-tarball compilation workflow in favor of pinning Microsoft's signed
-release binaries directly, matching our Firecracker packaging model. On top of
-Phase 2's sparse checkpoints and ReFS block cloning, Windows becomes a natural
-target for fast `Sandbox.fork()` cloning workflows on Windows 11 Dev Drives.
-Longer term, generalizing `local-sandbox setup` into a single cross-platform
-host-onboarding command (covering Windows WHP enablement and Linux `kvm` group
-setup while staying a no-op on macOS) gives every desktop platform one
-consistent, auditable boundary between one-time privileged setup and
-unprivileged daily execution.
+- **Follow-up RFC for Windows `ProcessPersistence` (Phase 2):** OpenVMM already
+  implements `SaveVM` / `RestoreVM` on WHP (`x86_64` and `arm64`) for Virtio
+  PCI/MMIO, `virtio-blk`, `virtio-rng`, and 16550 serial, and
+  `openvmm_helpers/src/shared_memory.rs` reuses a pre-sized backing file via
+  `CreateFileMappingW`. Once Phase 1 ships, a dedicated RFC can specify
+  upstreaming `SaveRestore` for OpenVMM's `VirtioVsockDevice` (emitting
+  `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` on restore) and empirically verifying
+  NTFS sparse `active-base.mem` hard-linking, mapped-page-writer flush
+  ordering, and Defender shared-inode teardown against `SaveVM`.
+- **Follow-up RFC for bare-metal `windows-arm64` bring-up:** Keep Phase 1 Rust
+  code arch-neutral, then validate `vmlinux-arm64` direct boot and `whp_e2e` on
+  physical Snapdragon X or Windows Dev Kit 2023 hardware before publishing
+  `windows-arm64` artifacts in `openvmm-ghcr.yml`, `daemon-ghcr.yml`, and
+  `runtime-lock.json` (noting that Windows ARM64 microVMs run `linux/arm64`
+  images only, with no cross-arch `linux/amd64` emulation).
+- **Retiring our OpenVMM compilation workflow:** If Microsoft begins publishing
+  official signed `openvmm.exe` binaries on GitHub releases, we can retire
+  `openvmm-ghcr.yml`'s Rust build in favor of pinning Microsoft's release
+  binaries directly, matching our Firecracker packaging model.
+- **ReFS Dev Drive block cloning and `Sandbox.fork()`:** Once Dev Drive usage
+  is measured (or when `Sandbox.fork()` lands across providers), adding chunked
+  `< 4 GiB` ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` cloning gives near-instant
+  copy-on-write on Windows 11 Dev Drives.
+- **Cross-platform `local-sandbox setup`:** If user feedback shows that
+  one-time privileged host onboarding (Windows `HypervisorPlatform`, Linux
+  `kvm` group) merits an explicit opt-in CLI verb beyond `doctor`'s printed
+  command, we can design a single cross-platform `setup` contract cleanly in a
+  separate RFC.

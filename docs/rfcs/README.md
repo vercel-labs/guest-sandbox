@@ -29,12 +29,12 @@ interfaces, and failure semantics.
   over `AF_VSOCK` into `local-sandbox-net`, `vsock`-streamed OCI unpacking,
   sparse/reflink Linux disk cloning, and multi-arch GHCR runtime artifacts.
 - [RFC 0014: Native Windows Virtualization with OpenVMM and WHP](stage-0/0014-windows-provider.md)
-  — Adding native unprivileged Windows microVM support (`windows-x86_64` and
-  `windows-arm64`) behind `ProcessSpawner` using Microsoft OpenVMM on Windows
-  Hypervisor Platform (`WinHvPlatform.dll`), reusing direct Linux boot and
-  Firecracker-style hybrid `virtio-vsock` over Windows `AF_UNIX`, NTFS/ReFS
-  sparse disk cloning, and an explicit privileged `setup` boundary for one-time
-  WHP enablement.
+  — Adding native unprivileged Windows microVM support (`windows-x86_64` in
+  Phase 1, arch-neutral for future `windows-arm64`) behind `ProcessSpawner`
+  using Microsoft OpenVMM on Windows Hypervisor Platform (`WinHvPlatform.dll`),
+  reusing direct Linux boot and Firecracker-style hybrid `virtio-vsock` over
+  Windows `AF_UNIX`, NTFS sparse disk cloning, and ground-truth WHP `doctor`
+  diagnostics.
 
 ## Stages
 
