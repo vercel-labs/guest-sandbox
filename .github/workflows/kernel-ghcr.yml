@@ -58,8 +58,8 @@ jobs:
             find \
               crates/local-sandbox-guest-agent \
               crates/local-sandbox-protocol \
+              crates/local-sandbox-xtask \
               scripts/build-initrd.sh \
-              scripts/generate-third-party-notices.py \
               .github/workflows/kernel-ghcr.yml \
               Cargo.toml \
               Cargo.lock \
@@ -73,8 +73,8 @@ jobs:
           source_revision=$(git log -1 --format=%H -- \
             crates/local-sandbox-guest-agent \
             crates/local-sandbox-protocol \
+            crates/local-sandbox-xtask \
             scripts/build-initrd.sh \
-            scripts/generate-third-party-notices.py \
             .github/workflows/kernel-ghcr.yml \
             LICENSE)
           {
@@ -93,6 +93,14 @@ jobs:
           - arch: arm64
           - arch: x86_64
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Install tools
         run: |
           set -euo pipefail
@@ -133,17 +141,8 @@ jobs:
           kconfig="work/${config_member#./}"
 
           file "$vmlinux" | tee work/kernel-file.txt
+          cargo run --locked -p local-sandbox-xtask -- verify-kernel --arch "$TARGET_ARCH" "$vmlinux"
           if [ "$TARGET_ARCH" = "arm64" ]; then
-            python3 - "$vmlinux" <<'PY'
-          import sys
-          with open(sys.argv[1], "rb") as f:
-              header = f.read(64)
-          if len(header) < 64 or header[0x38:0x3c] != b"ARMd":
-              raise SystemExit(
-                  f"extracted kernel is not an uncompressed arm64 Linux Image "
-                  f"(magic at 0x38: {header[0x38:0x3c]!r})"
-              )
-          PY
             required_opts=(
               CONFIG_PCI_HOST_GENERIC=y
               CONFIG_VIRTIO_FS=y
@@ -160,22 +159,6 @@ jobs:
               CONFIG_BLK_DEV_INITRD=y
             )
           else
-            python3 - "$vmlinux" <<'PY'
-          import sys
-          with open(sys.argv[1], "rb") as f:
-              header = f.read(64)
-          if (
-              len(header) < 20
-              or header[0:4] != b"\x7fELF"
-              or header[4] != 2
-              or int.from_bytes(header[18:20], "little") != 62
-          ):
-              raise SystemExit(
-                  f"extracted kernel is not an uncompressed ELF 64-bit x86-64 vmlinux "
-                  f"(magic={header[0:4]!r}, class={header[4] if len(header) > 4 else None}, "
-                  f"machine={int.from_bytes(header[18:20], 'little') if len(header) >= 20 else None})"
-              )
-          PY
             grep -q "ELF 64-bit" work/kernel-file.txt
             grep -q "x86-64" work/kernel-file.txt
             required_opts=(
@@ -319,7 +302,7 @@ jobs:
           sha256sum "$agent_bin" | cut -d' ' -f1 > "dist/guest-agent-${TARGET_ARCH}.sha256"
 
           notices_file="GUEST_AGENT_THIRD_PARTY_NOTICES-${TARGET_ARCH}.txt"
-          python3 scripts/generate-third-party-notices.py \
+          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices \
             --packages local-sandbox-guest-agent \
             --target "$RUST_TARGET" \
             --title "LOCAL-SANDBOX GUEST AGENT (${TARGET_ARCH}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
@@ -469,8 +452,8 @@ jobs:
             find \
               crates/local-sandbox-guest-agent \
               crates/local-sandbox-protocol \
+              crates/local-sandbox-xtask \
               scripts/build-initrd.sh \
-              scripts/generate-third-party-notices.py \
               .github/workflows/kernel-ghcr.yml \
               Cargo.toml \
               Cargo.lock \
@@ -485,8 +468,8 @@ jobs:
           main_source_revision=$(git log -1 --format=%H -- \
             crates/local-sandbox-guest-agent \
             crates/local-sandbox-protocol \
+            crates/local-sandbox-xtask \
             scripts/build-initrd.sh \
-            scripts/generate-third-party-notices.py \
             .github/workflows/kernel-ghcr.yml \
             LICENSE)
           if [ "$BUILD_KEY" != "$main_build_key" ] || \
@@ -494,6 +477,12 @@ jobs:
             echo "::error::planned kernel/initrd build does not match current main; rerun the workflow from main"
             exit 1
           fi
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Install ORAS
         uses: oras-project/setup-oras@v1
       - name: Install verification tools
@@ -632,30 +621,7 @@ jobs:
           kata_source_sha=$(sha256sum "source-dist/${kata_source_archive}" | cut -d' ' -f1)
           sha256sums_sha=$(sha256sum source-dist/SHA256SUMS | cut -d' ' -f1)
 
-          files_json=$(
-            python3 - source-dist <<'PY'
-          import hashlib
-          import json
-          import sys
-          from pathlib import Path
-
-          root = Path(sys.argv[1])
-          entries = []
-          for p in sorted(root.iterdir(), key=lambda item: item.name):
-              if not p.is_file() or p.name == "MANIFEST.json":
-                  continue
-              h = hashlib.sha256()
-              with p.open("rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              entries.append({
-                  "file": p.name,
-                  "sha256": h.hexdigest(),
-                  "size": p.stat().st_size,
-              })
-          print(json.dumps(entries))
-          PY
-          )
+          files_json=$(cargo run --locked -q -p local-sandbox-xtask -- hash-dir-files source-dist --exclude MANIFEST.json)
 
           jq -n \
             --arg repository "$SOURCE_OCI_REPOSITORY" \
@@ -813,32 +779,12 @@ jobs:
 
           # Verify remote OCI manifest layer digests match local SHA256SUMS.
           oras manifest fetch "$source_digest_ref" > ../work/source-remote-manifest.json
-          python3 - ../work/source-remote-manifest.json SHA256SUMS <<'PY'
-          import json
-          import sys
-
-          manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-          layers = {
-              layer["annotations"]["org.opencontainers.image.title"]: layer["digest"]
-              for layer in manifest.get("layers", [])
-              if "org.opencontainers.image.title" in layer.get("annotations", {})
-          }
-          with open(sys.argv[2], encoding="utf-8") as f:
-              for line in f:
-                  line = line.strip()
-                  if not line:
-                      continue
-                  expected_hex, filename = line.split(None, 1)
-                  actual = layers.get(filename)
-                  expected = f"sha256:{expected_hex}"
-                  if actual != expected:
-                      raise SystemExit(
-                          f"source layer digest mismatch for {filename}: "
-                          f"remote={actual!r} expected={expected!r}"
-                      )
-          if "MANIFEST.json" not in layers or "SHA256SUMS" not in layers:
-              raise SystemExit("remote Corresponding Source manifest missing MANIFEST.json or SHA256SUMS")
-          PY
+          cargo run --locked --manifest-path ../Cargo.toml -p local-sandbox-xtask -- \
+            verify-oci-manifest-checksums \
+            ../work/source-remote-manifest.json \
+            SHA256SUMS \
+            --require-layer MANIFEST.json \
+            --require-layer SHA256SUMS
       - name: Generate LICENSES.txt, SOURCE.txt, and kernel manifest
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}

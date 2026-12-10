@@ -47,16 +47,21 @@ jobs:
           recipe_sha256=$(sha256sum docker/runtime-node24.Dockerfile | cut -d' ' -f1)
           source_hash=$(
             printf '%s\n' "$DISK_SIZE_GIB" | sha256sum
-            sha256sum \
+            find \
               docker/runtime-node24.Dockerfile \
               .github/workflows/runtime-image-ghcr.yml \
-              scripts/collect-runtime-node24-source.sh
+              scripts/collect-runtime-node24-source.sh \
+              crates/local-sandbox-xtask \
+              -type f -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum
           )
           combined_hash=$(printf '%s' "$source_hash" | sha256sum | cut -d' ' -f1)
           source_revision=$(git log -1 --format=%H -- \
             docker/runtime-node24.Dockerfile \
             .github/workflows/runtime-image-ghcr.yml \
-            scripts/collect-runtime-node24-source.sh)
+            scripts/collect-runtime-node24-source.sh \
+            crates/local-sandbox-xtask)
           {
             echo "build_key=node24-${combined_hash:0:16}"
             echo "recipe_sha256=$recipe_sha256"
@@ -82,6 +87,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Install tools
         run: |
           set -euo pipefail
@@ -184,14 +195,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$img"
           e2fsck -fn "$img"
 
-          python3 - "$img" <<'PY'
-          import sys
-          with open(sys.argv[1], "rb") as f:
-              f.seek(0x438)
-              magic = f.read(2)
-          if magic != b"\x53\xef":
-              raise SystemExit(f"unexpected ext4 magic: {magic!r}")
-          PY
+          cargo run --locked -p local-sandbox-xtask -- verify-ext4 "$img"
           debugfs -R "stat /usr/bin/sudo" "$img"
           debugfs -R "cat /etc/local-sandbox/oci-config.json" "$img" >/dev/null
           debugfs -R "cat /usr/share/licenses/local-sandbox/PACKAGES.tsv" "$img" >/dev/null
@@ -243,22 +247,33 @@ jobs:
           set -euo pipefail
           source_hash=$(
             printf '%s\n' "$DISK_SIZE_GIB" | sha256sum
-            sha256sum \
+            find \
               docker/runtime-node24.Dockerfile \
               .github/workflows/runtime-image-ghcr.yml \
-              scripts/collect-runtime-node24-source.sh
+              scripts/collect-runtime-node24-source.sh \
+              crates/local-sandbox-xtask \
+              -type f -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 sha256sum
           )
           combined_hash=$(printf '%s' "$source_hash" | sha256sum | cut -d' ' -f1)
           main_build_key="node24-${combined_hash:0:16}"
           main_source_revision=$(git log -1 --format=%H -- \
             docker/runtime-node24.Dockerfile \
             .github/workflows/runtime-image-ghcr.yml \
-            scripts/collect-runtime-node24-source.sh)
+            scripts/collect-runtime-node24-source.sh \
+            crates/local-sandbox-xtask)
           if [ "$BUILD_KEY" != "$main_build_key" ] || \
             [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
             echo "::error::planned node24 runtime build does not match current main; rerun the workflow from main"
             exit 1
           fi
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Install ORAS
         uses: oras-project/setup-oras@v1
       - name: Install verification tools
@@ -311,142 +326,15 @@ jobs:
           done
 
           mkdir -p source-dist
-          python3 - source-arm64 source-x86_64 source-dist \
-            "$BUILD_KEY" "$OCI_REPOSITORY" "$SOURCE_OCI_REPOSITORY" "$RECIPE_SHA256" "$SOURCE_REVISION" <<'PY'
-          import hashlib
-          import json
-          import shutil
-          import sys
-          import tarfile
-          import tempfile
-          from pathlib import Path
-
-          arm_dir = Path(sys.argv[1])
-          x86_dir = Path(sys.argv[2])
-          out_dir = Path(sys.argv[3])
-          build_key, runtime_repo, source_repo, recipe_sha, source_rev = sys.argv[4:9]
-
-          arm_manifest = json.loads((arm_dir / "MANIFEST.json").read_text(encoding="utf-8"))
-          x86_manifest = json.loads((x86_dir / "MANIFEST.json").read_text(encoding="utf-8"))
-
-          if arm_manifest["nodejs"]["source_sha256"] != x86_manifest["nodejs"]["source_sha256"]:
-              raise SystemExit("Node.js source tarball SHA-256 mismatch between arm64 and x86_64")
-          if arm_manifest["nodejs"]["shasums_sha256"] != x86_manifest["nodejs"]["shasums_sha256"]:
-              raise SystemExit("Node.js SHASUMS256 mismatch between arm64 and x86_64")
-
-          node_tarball = arm_manifest["nodejs"]["source_tarball"]
-          node_shasums = arm_manifest["nodejs"]["shasums_file"]
-          shutil.copyfile(arm_dir / node_tarball, out_dir / node_tarball)
-          shutil.copyfile(arm_dir / node_shasums, out_dir / node_shasums)
-
-          shutil.copyfile(arm_dir / "PACKAGES.tsv", out_dir / "PACKAGES-arm64.tsv")
-          shutil.copyfile(x86_dir / "PACKAGES.tsv", out_dir / "PACKAGES-x86_64.tsv")
-          shutil.copyfile(arm_dir / "LICENSES.txt", out_dir / "LICENSES-arm64.txt")
-          shutil.copyfile(x86_dir / "LICENSES.txt", out_dir / "LICENSES-x86_64.txt")
-          shutil.copyfile(arm_dir / "MANIFEST.json", out_dir / "MANIFEST-arm64.json")
-          shutil.copyfile(x86_dir / "MANIFEST.json", out_dir / "MANIFEST-x86_64.json")
-
-          def sha256_file(p: Path) -> str:
-              h = hashlib.sha256()
-              with p.open("rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              return h.hexdigest()
-
-          # Merge both architectures' SRPM tarballs into one deterministic deduplicated tar.
-          srpm_hashes = {}
-          copyleft_srpms = set()
-          with tempfile.TemporaryDirectory(prefix="merge-srpms-") as tmp_str:
-              tmp_dir = Path(tmp_str)
-              for arch, sdir, man in [("arm64", arm_dir, arm_manifest), ("x86_64", x86_dir, x86_manifest)]:
-                  for rec in man.get("srpms", []):
-                      if rec.get("copyleft"):
-                          copyleft_srpms.add(rec["file"])
-                  with tarfile.open(sdir / "al2023-srpms.tar", "r") as tf:
-                      for member in tf.getmembers():
-                          if not member.isfile():
-                              continue
-                          name = Path(member.name).name
-                          data = tf.extractfile(member).read()
-                          digest = hashlib.sha256(data).hexdigest()
-                          if name in srpm_hashes:
-                              if srpm_hashes[name] != digest:
-                                  raise SystemExit(
-                                      f"conflicting SRPM contents for {name} across arches "
-                                      f"({srpm_hashes[name]} vs {digest})"
-                                  )
-                              continue
-                          srpm_hashes[name] = digest
-                          (tmp_dir / name).write_bytes(data)
-
-              merged_tar = out_dir / "al2023-srpms.tar"
-              with tarfile.open(merged_tar, mode="w", format=tarfile.GNU_FORMAT) as out_tf:
-                  for name in sorted(srpm_hashes):
-                      src = tmp_dir / name
-                      info = out_tf.gettarinfo(str(src), arcname=name)
-                      info.uid = 0
-                      info.gid = 0
-                      info.uname = ""
-                      info.gname = ""
-                      info.mtime = 0
-                      info.mode = 0o644
-                      with src.open("rb") as f:
-                          out_tf.addfile(info, f)
-
-          tracked = [
-              "LICENSES-arm64.txt",
-              "LICENSES-x86_64.txt",
-              "MANIFEST-arm64.json",
-              "MANIFEST-x86_64.json",
-              "PACKAGES-arm64.tsv",
-              "PACKAGES-x86_64.tsv",
-              "al2023-srpms.tar",
-              node_shasums,
-              node_tarball,
-          ]
-          checksums = sorted((name, sha256_file(out_dir / name)) for name in tracked)
-          (out_dir / "SHA256SUMS").write_text(
-              "".join(f"{digest}  {name}\n" for name, digest in checksums),
-              encoding="utf-8",
-          )
-
-          merged_manifest = {
-              "schema_version": 2,
-              "runtime": "node24",
-              "target_arches": ["linux/arm64", "linux/amd64"],
-              "build_key": build_key,
-              "recipe_sha256": recipe_sha,
-              "source_revision": source_rev,
-              "runtime_repository": runtime_repo,
-              "source_repository": source_repo,
-              "al2023_releasever": {
-                  "arm64": arm_manifest["al2023_releasever"],
-                  "x86_64": x86_manifest["al2023_releasever"],
-              },
-              "summary": {
-                  "unique_srpms": len(srpm_hashes),
-                  "copyleft_srpms": len(copyleft_srpms),
-                  "missing_copyleft_srpms": 0,
-                  "missing_other_srpms": 0,
-              },
-              "nodejs": arm_manifest["nodejs"],
-              "artifacts": {
-                  "srpms_tar": {
-                      "file": "al2023-srpms.tar",
-                      "sha256": sha256_file(out_dir / "al2023-srpms.tar"),
-                      "size": (out_dir / "al2023-srpms.tar").stat().st_size,
-                  },
-                  "sha256sums": {
-                      "file": "SHA256SUMS",
-                      "sha256": sha256_file(out_dir / "SHA256SUMS"),
-                      "size": (out_dir / "SHA256SUMS").stat().st_size,
-                  },
-              },
-          }
-          (out_dir / "MANIFEST.json").write_text(
-              json.dumps(merged_manifest, indent=2) + "\n", encoding="utf-8"
-          )
-          PY
+          cargo run --locked -p local-sandbox-xtask -- merge-runtime-sources \
+            --arm64-dir source-arm64 \
+            --x86-64-dir source-x86_64 \
+            --output-dir source-dist \
+            --build-key "$BUILD_KEY" \
+            --runtime-repository "$OCI_REPOSITORY" \
+            --source-repository "$SOURCE_OCI_REPOSITORY" \
+            --recipe-sha256 "$RECIPE_SHA256" \
+            --source-revision "$SOURCE_REVISION"
           (cd source-dist && sha256sum -c SHA256SUMS)
       - name: Publish Corresponding Source OCI artifact
         working-directory: source-dist
