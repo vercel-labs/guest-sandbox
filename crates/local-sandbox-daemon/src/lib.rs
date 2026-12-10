@@ -723,6 +723,10 @@ async fn check_linux_and_network(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::unused_async)
+)]
 async fn run_owned(
     explicit_image: Option<PathBuf>,
     vz_runner: Option<PathBuf>,
