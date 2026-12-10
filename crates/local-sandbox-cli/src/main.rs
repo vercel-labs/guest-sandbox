@@ -8,6 +8,18 @@ mod runtime_image;
 use anyhow::{bail, Context};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(target_os = "linux")]
+use local_sandbox_core::runtime::default_sandboxes_dir;
+#[cfg(any(target_os = "macos", test))]
+use local_sandbox_core::runtime::DEFAULT_VZ_RUNNER_FILENAME;
+use local_sandbox_core::runtime::{
+    canonicalize_normalized, check_legacy_vfkit_env, default_images_dir, default_kernel_filename,
+    default_runtime_dir, host_native_architecture, validate_ext4_disk_image,
+    DEFAULT_BASE_IMAGE_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY,
+    ENV_VZ_RUNNER,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use local_sandbox_core::runtime::{default_base_image_path, default_initrd_filename};
 use local_sandbox_core::{
     CommandStatus, CommandWait, CreateCommandRequest, CreateSandboxRequest, FileWrite,
     ReadFileRequest, SandboxArchitecture, SandboxId, SandboxInfo, SandboxProvider, SandboxStatus,
@@ -15,24 +27,17 @@ use local_sandbox_core::{
 };
 #[cfg(target_os = "linux")]
 use local_sandbox_linux::{
-    check_linux_host_readiness, default_sandboxes_dir, host_native_architecture,
-    probe_firecracker_version, unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig,
-    LinuxImageResolver, LinuxProvider, UnpackOciRequest as LinuxUnpackOciRequest,
-    DEFAULT_VMM_BINARY_FILENAME,
+    check_linux_host_readiness, probe_firecracker_version,
+    unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig, LinuxImageResolver, LinuxProvider,
+    UnpackOciRequest as LinuxUnpackOciRequest, DEFAULT_VMM_BINARY_FILENAME,
 };
-use local_sandbox_linux::{default_initrd_filename, default_kernel_filename, ENV_VMM_BINARY};
-use local_sandbox_oci::{OciClientConfig, RuntimeComponent, RuntimeInstallPaths, RuntimeInstaller};
-#[cfg(any(target_os = "macos", test))]
-use local_sandbox_vz::DEFAULT_VZ_RUNNER_FILENAME;
-use local_sandbox_vz::{
-    check_legacy_vfkit_env, default_images_dir, default_runtime_dir, is_default_image_alias,
-    validate_ext4_disk_image, OciImageConfig, OciLayerInput, DEFAULT_BASE_IMAGE_FILENAME,
-    DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL,
-    ENV_VZ_RUNNER,
+use local_sandbox_oci::{
+    is_default_image_alias, OciClientConfig, OciImageConfig, OciLayerInput, RuntimeComponent,
+    RuntimeInstallPaths, RuntimeInstaller, DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL,
 };
 #[cfg(target_os = "macos")]
 use local_sandbox_vz::{
-    default_base_image_path, query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
+    query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
     UnpackOciRequest as VzUnpackOciRequest, VzConfig, VzImageResolver, VzProvider,
 };
 use std::{
@@ -553,7 +558,7 @@ async fn run_image_pull_command(
     offline: bool,
 ) -> anyhow::Result<()> {
     let requested_arch = parse_cli_architecture(arch.as_deref())?;
-    let native_arch = local_sandbox_linux::host_native_architecture();
+    let native_arch = host_native_architecture();
     if is_default_image_alias(&image) {
         if let Some(req) = requested_arch {
             if req != native_arch {
@@ -652,7 +657,7 @@ async fn run_image_pull_command(
         .await?;
         let resolver = LinuxImageResolver::new(
             default_images_dir(),
-            local_sandbox_linux::default_base_image_path(),
+            default_base_image_path(),
             vmm,
             kernel,
             initrd,
@@ -922,6 +927,7 @@ fn cli_runtime_installer() -> anyhow::Result<RuntimeInstaller> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 async fn resolve_or_pull_runtime_file(
     explicit: Option<PathBuf>,
     filename: &str,
@@ -936,8 +942,7 @@ async fn resolve_or_pull_runtime_file(
         if let Some(parent) = exe.parent() {
             let sibling = parent.join(filename);
             if sibling.is_file() {
-                return sibling
-                    .canonicalize()
+                return canonicalize_normalized(&sibling)
                     .with_context(|| format!("canonicalize sibling path {}", sibling.display()));
             }
         }
@@ -984,8 +989,7 @@ fn resolve_runtime_file(
                 path.display()
             );
         }
-        return path
-            .canonicalize()
+        return canonicalize_normalized(&path)
             .with_context(|| format!("canonicalize {flag} path {}", path.display()));
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1419,6 +1423,8 @@ mod tests {
         )
         .unwrap();
         assert!(resolved.is_absolute());
-        assert_eq!(resolved, file.canonicalize().unwrap());
+        assert_eq!(resolved, canonicalize_normalized(&file).unwrap());
+        #[cfg(windows)]
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
     }
 }

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Black-box integration tests for `local_sandbox_net::network`.
 
 #![allow(clippy::too_many_lines)]

@@ -36,5 +36,8 @@ zeroize.workspace = true
 libc.workspace = true
 rustix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+local-sandbox-win32 = { path = "../local-sandbox-win32" }
+
 [dev-dependencies]
 tempfile.workspace = true

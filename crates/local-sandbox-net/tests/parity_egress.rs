@@ -32,6 +32,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -624,6 +625,8 @@ fn test_authority_writes_only_the_public_certificate() {
     assert_eq!(entries.len(), 1, "authority published unexpected files");
 
     let meta = fs::metadata(&path).expect("stat");
+    assert!(meta.is_file());
+    #[cfg(unix)]
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
     let content = fs::read_to_string(&path).expect("read public pem");
@@ -850,6 +853,8 @@ async fn test_load_or_create_cert_authority_persists_and_reloads() {
     assert_eq!(entries[0].file_name(), "egress-ca-keypair.pem");
 
     let meta = fs::metadata(&keypair_path).expect("stat keypair");
+    assert!(meta.is_file());
+    #[cfg(unix)]
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
     let second =
@@ -883,6 +888,7 @@ async fn test_load_or_create_cert_authority_persists_and_reloads() {
     assert_eq!(pub_bytes, first.ca_pem());
 }
 
+#[cfg(unix)]
 #[test]
 fn test_load_or_create_cert_authority_rejects_insecure_permissions() {
     let dir = tempdir().expect("tempdir");
@@ -906,6 +912,7 @@ fn test_load_or_create_cert_authority_rejects_insecure_permissions() {
     let _ = fs::set_permissions(&keypair_path, fs::Permissions::from_mode(0o600));
 }
 
+#[cfg(unix)]
 #[test]
 fn test_load_or_create_cert_authority_rejects_symlink_and_invalid_files() {
     assert!(
@@ -1020,6 +1027,7 @@ fn test_load_or_create_cert_authority_rejects_symlink_and_invalid_files() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn test_write_public_pem_refuses_symlink_without_modifying_target() {
     let authority = EgressAuthority::generate().expect("generate authority");
@@ -1059,6 +1067,7 @@ fn test_load_or_create_cert_authority_creates_and_syncs_nested_directories() {
     // Regular file in parent path must fail cleanly.
     let file_as_dir = base.path().join("not-a-dir");
     fs::write(&file_as_dir, b"x").expect("write file");
+    #[cfg(unix)]
     fs::set_permissions(&file_as_dir, fs::Permissions::from_mode(0o600)).expect("chmod");
     assert!(
         EgressAuthority::load_or_create_cert_authority(&file_as_dir.join("sub").join("ca.pem"))

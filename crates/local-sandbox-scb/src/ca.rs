@@ -528,16 +528,28 @@ fn check_file_security(path: &Path, meta: &fs::Metadata) -> Result<(), ScbError>
 }
 
 fn open_regular_no_follow(path: &Path) -> Result<fs::File, ScbError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    opts.open(path).map_err(|err| {
-        ScbError::new(
-            ErrorCode::UpstreamFailed,
-            format!("failed to open CA keypair '{}': {err}", path.display()),
-        )
-    })
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::open_file_verified_owner_only(path).map_err(|err| {
+            ScbError::new(
+                ErrorCode::UpstreamFailed,
+                format!("failed to open CA keypair '{}': {err}", path.display()),
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts.open(path).map_err(|err| {
+            ScbError::new(
+                ErrorCode::UpstreamFailed,
+                format!("failed to open CA keypair '{}': {err}", path.display()),
+            )
+        })
+    }
 }
 
 #[cfg(test)]

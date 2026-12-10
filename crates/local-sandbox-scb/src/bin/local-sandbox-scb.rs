@@ -5,7 +5,9 @@
 //! `HTTP CONNECT` and plaintext-refusal proxy.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -224,16 +226,21 @@ fn render_merged_env(
 }
 
 fn load_grants_json(path: &Path) -> Result<Vec<Value>, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
+    #[cfg(windows)]
+    let file = local_sandbox_win32::open_regular_file_nofollow(path)
         .map_err(|err| format!("failed to open grants file '{}': {err}", path.display()))?;
+    #[cfg(not(windows))]
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path)
+            .map_err(|err| format!("failed to open grants file '{}': {err}", path.display()))?
+    };
     let meta = file
         .metadata()
         .map_err(|err| format!("failed to stat grants file '{}': {err}", path.display()))?;

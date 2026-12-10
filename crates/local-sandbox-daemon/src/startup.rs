@@ -116,6 +116,10 @@ pub(crate) fn prepare_image(
 
 /// Variant of [`prepare_image`] that additionally enforces `expected_digest_pin`
 /// (from `runtime-lock.json` when booting the auto-pulled default image).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn prepare_image_with_expected(
     installed: &Path,
     instance: &Path,
@@ -123,7 +127,7 @@ pub(crate) fn prepare_image_with_expected(
     startup: &Startup,
 ) -> anyhow::Result<(PathBuf, String)> {
     let phase = startup.phase("inspect_image")?;
-    local_sandbox_vz::validate_ext4_disk_image(installed)
+    local_sandbox_core::runtime::validate_ext4_disk_image(installed)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let from_files = inspect_image_expectations(installed)?;
     let normalized_pin = expected_digest_pin.map(str::to_ascii_lowercase);
@@ -260,7 +264,7 @@ fn pin_instance_image(
             );
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            local_sandbox_vz::copy_base_image(installed, &pinned)?;
+            local_sandbox_core::runtime::copy_base_image(installed, &pinned)?;
         }
         Err(error) => return Err(error.into()),
     }

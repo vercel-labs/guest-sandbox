@@ -46,6 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         package:
+          - local-sandbox-win32
           - local-sandbox-core
           - local-sandbox-net
           - local-sandbox-oci
@@ -227,6 +228,48 @@ jobs:
           ls -la /dev/kvm 2>&1 || true
           getfacl /dev/kvm 2>&1 || true
           id
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        shell: bash
+        run: |
+          cargo clippy --all-targets \
+            -p local-sandbox-win32 \
+            -p local-sandbox-protocol \
+            -p local-sandbox-scb \
+            -p local-sandbox-core \
+            -p local-sandbox-net \
+            -p local-sandbox-oci \
+            -p local-sandbox-daemon \
+            -p local-sandbox-cli \
+            -- -D warnings
+      - name: Test
+        shell: bash
+        run: |
+          cargo test --all-targets \
+            -p local-sandbox-win32 \
+            -p local-sandbox-protocol \
+            -p local-sandbox-scb \
+            -p local-sandbox-core \
+            -p local-sandbox-net \
+            -p local-sandbox-oci \
+            -p local-sandbox-daemon \
+            -p local-sandbox-cli
 
   rust:
     name: Rust

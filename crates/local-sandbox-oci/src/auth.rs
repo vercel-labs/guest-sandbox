@@ -248,9 +248,10 @@ fn resolve_docker_config_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(env_dir) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(env_dir));
     }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".docker"))
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    home.map(|home| PathBuf::from(home).join(".docker"))
 }
 
 fn docker_registry_keys(registry: &str) -> Vec<String> {
@@ -346,6 +347,8 @@ async fn invoke_docker_credential_helper(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(local_sandbox_win32::CREATE_NO_WINDOW_FLAG);
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(server_url.as_bytes()).await;
@@ -373,6 +376,8 @@ async fn query_gh_auth_token() -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(local_sandbox_win32::CREATE_NO_WINDOW_FLAG);
     let child = cmd.spawn().ok()?;
     let output = timeout(CREDENTIAL_HELPER_TIMEOUT, child.wait_with_output())
         .await

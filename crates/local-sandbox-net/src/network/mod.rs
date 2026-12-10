@@ -14,7 +14,6 @@ pub use dns::{
     build_query_bytes, DnsServer, HostLookup, LookedUpAddr, PolicyResolver, SystemHostLookup,
     DEFAULT_DNS_UDP_PAYLOAD, DNS_TCP_TIMEOUT, LOCAL_DNS_TTL_SECS, MAX_DNS_TCP_MSG_BYTES,
 };
-#[cfg(unix)]
 pub use frame_tap::FrameTap;
 #[cfg(unix)]
 pub use net_fd::{allocate_network_socketpair, ensure_net_fd_buffers, validate_net_fd, NetFdTap};
@@ -28,9 +27,7 @@ pub use tap::{
     create_interface, poll_interface, FilteredEndpoint, TapDevice, BROADCAST_IP, GATEWAY_IP,
     GATEWAY_MAC, GUEST_SUBNET, HOST_IP, HOST_LOOPBACK_IP, HOST_MAC, TAP_MTU,
 };
-pub use vsock_frames::VSOCK_MAX_FRAME_LEN;
-#[cfg(unix)]
-pub use vsock_frames::{bind_vsock_frame_listener, VsockFrameTap};
+pub use vsock_frames::{bind_vsock_frame_listener, VsockFrameTap, VSOCK_MAX_FRAME_LEN};
 
 use crate::egress::{
     ConnectionRegistry, CustomDialerFn, EgressAuthority, EgressProxy, EgressTimeouts, FlowCloser,
@@ -677,12 +674,11 @@ impl NetBackend {
         self.serve_tap(tap, ready).await
     }
 
-    /// Serves raw Ethernet frames accepted from `listener` over Firecracker hybrid
+    /// Serves raw Ethernet frames accepted from `listener` over Firecracker/`OpenVMM` hybrid
     /// vsock framing (`u16` little-endian length prefix, `14..=1514` bytes) until shutdown.
-    #[cfg(unix)]
     pub async fn serve_vsock_listener(
         self: &Arc<Self>,
-        listener: std::os::unix::net::UnixListener,
+        listener: local_sandbox_core::runtime::StdLocalListener,
         ready: Option<oneshot::Sender<()>>,
     ) -> NetResult<()> {
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -691,7 +687,6 @@ impl NetBackend {
     }
 
     /// Serves raw Ethernet frames from `tap` over `smoltcp` until shutdown.
-    #[cfg(unix)]
     pub async fn serve_tap<T: FrameTap>(
         self: &Arc<Self>,
         tap: T,

@@ -8,7 +8,6 @@ use crate::egress::{
 use crate::error::{NetError, NetResult};
 use crate::network::dhcp::DhcpServer;
 use crate::network::dns::DnsServer;
-#[cfg(unix)]
 use crate::network::frame_tap::FrameTap;
 use crate::network::tap::{
     create_interface, gateway_smoltcp_ip, FilteredEndpoint, TapDevice, GATEWAY_IP, HOST_IP,
@@ -354,7 +353,6 @@ struct UdpListenerEntry {
 
 /// Runs the single-owner `smoltcp` reactor loop over `tap` until `shutdown_rx` signals or
 /// the underlying frame transport closes.
-#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_reactor<T: FrameTap>(
     backend: Arc<NetBackend>,
@@ -726,7 +724,6 @@ impl TapPushTxExt for TapDevice {
     }
 }
 
-#[cfg(unix)]
 async fn flush_tap_tx<T: FrameTap>(
     tap_dev: &mut TapDevice,
     tap: &T,

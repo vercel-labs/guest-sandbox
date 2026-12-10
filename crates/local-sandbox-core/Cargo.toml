@@ -13,6 +13,7 @@ workspace = true
 base64.workspace = true
 local-sandbox-protocol = { path = "../local-sandbox-protocol" }
 local-sandbox-scb = { path = "../local-sandbox-scb" }
+rcgen.workspace = true
 rustls = { workspace = true, features = ["ring"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,12 +26,17 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+tokio-rustls.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rcgen.workspace = true
 rustix.workspace = true
-tokio-rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+async-io.workspace = true
+local-sandbox-win32 = { path = "../local-sandbox-win32" }
+socket2.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio.workspace = true

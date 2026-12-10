@@ -2,6 +2,7 @@
 //! single-flight leaf minting, wrapping `local_sandbox_scb::CertAuthority`.
 
 use crate::error::{NetError, NetResult};
+use local_sandbox_core::runtime::rename_atomic;
 use local_sandbox_scb::CertAuthority as ScbCertAuthority;
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -15,7 +16,9 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
 #[cfg(unix)]
@@ -405,7 +408,7 @@ impl EgressAuthority {
             .map_err(|err| NetError::Backend(format!("egress: sync public cert: {err}")))?;
         drop(file);
 
-        fs::rename(&tmp_path, path)
+        rename_atomic(&tmp_path, path)
             .map_err(|err| NetError::Backend(format!("egress: publish public cert: {err}")))?;
         tmp_guard.defuse();
         Ok(())
@@ -595,6 +598,14 @@ fn load_cert_authority(path: &Path) -> Result<EgressAuthority, LoadError> {
     let mut file = open_keypair_nofollow(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             LoadError::NotFound
+        } else if matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+        ) {
+            LoadError::Other(NetError::InvalidInput(format!(
+                "egress: open CA keypair '{}': {err}",
+                path.display()
+            )))
         } else {
             LoadError::Other(NetError::Backend(format!(
                 "egress: open CA keypair '{}': {err}",
@@ -671,13 +682,20 @@ fn check_keypair_file_info(path: &Path, meta: &fs::Metadata) -> NetResult<()> {
 }
 
 fn open_keypair_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        local_sandbox_win32::open_file_verified_owner_only(path)
     }
-    opts.open(path)
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path)
+    }
 }
 
 fn split_combined_pem(combined_pem: &str) -> NetResult<(String, Zeroizing<String>)> {
@@ -774,27 +792,42 @@ fn persist_cert_authority(path: &Path, authority: EgressAuthority) -> NetResult<
 }
 
 fn create_0600_file(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::create_file_owner_only(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(path)
+    }
 }
 
 fn mkdir_all_0700(dir: &Path) -> NetResult<()> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        local_sandbox_win32::create_dir_all_owner_only(dir)
+            .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
     }
-    builder
-        .create(dir)
-        .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
+    }
 }
 
 fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
@@ -834,13 +867,19 @@ fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
     }
 
     for target in to_create.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&target) {
+        #[cfg(windows)]
+        let created = local_sandbox_win32::create_dir_owner_only(&target);
+        #[cfg(not(windows))]
+        let created = {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&target)
+        };
+        match created {
             Ok(()) => {
                 if let Some(parent) = target.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -873,6 +912,7 @@ fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> NetResult<()> {
     let target = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -891,6 +931,12 @@ fn sync_dir(dir: &Path) -> NetResult<()> {
             target.display()
         ))
     })
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn sync_dir(_dir: &Path) -> NetResult<()> {
+    Ok(())
 }
 
 struct TempFileGuard {

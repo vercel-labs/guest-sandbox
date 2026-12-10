@@ -2,6 +2,10 @@
 
 use anyhow::bail;
 use clap::Args;
+use local_sandbox_core::runtime::{
+    default_images_dir, default_runtime_dir, default_sandboxes_dir, DEFAULT_BASE_IMAGE_FILENAME,
+};
+#[cfg(target_os = "linux")]
 use local_sandbox_linux::{KvmStatus, ReflinkStatus};
 use local_sandbox_oci::{
     ArtifactCacheState, OciClientConfig, OciError, RuntimeArtifactStatus, RuntimeInstallPaths,
@@ -26,6 +30,7 @@ pub(crate) struct DoctorArgs {
 pub(crate) struct VirtualizationCheck {
     pub(crate) status: String,
     pub(crate) detail: String,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) kvm: Option<KvmStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +47,7 @@ pub(crate) struct StorageCheck {
     pub(crate) data_dir: PathBuf,
     pub(crate) status: String,
     pub(crate) detail: String,
+    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reflink: Option<ReflinkStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,10 +76,7 @@ pub(crate) struct DoctorReport {
 }
 
 pub(crate) fn run(args: &DoctorArgs) -> anyhow::Result<()> {
-    let data_dir = args
-        .data_dir
-        .clone()
-        .unwrap_or_else(local_sandbox_linux::default_sandboxes_dir);
+    let data_dir = args.data_dir.clone().unwrap_or_else(default_sandboxes_dir);
     let report = collect_report(&data_dir);
 
     if args.json {
@@ -161,7 +164,6 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             data_dir: data_dir.to_path_buf(),
             status: "ok".to_string(),
             detail: "macOS uses copy-on-write `cp -c` clones on APFS".to_string(),
-            reflink: None,
             warning: None,
         };
         ("vz".to_string(), ready, virtualization, storage)
@@ -182,7 +184,6 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
             VirtualizationCheck {
                 status: "fail".to_string(),
                 detail,
-                kvm: None,
                 is_wsl: None,
                 rosetta_available: None,
                 save_restore_supported: None,
@@ -191,7 +192,6 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
                 data_dir: data_dir.to_path_buf(),
                 status: "info".to_string(),
                 detail: "filesystem clone probing is not available on this OS".to_string(),
-                reflink: None,
                 warning: None,
             },
         )
@@ -225,7 +225,6 @@ fn check_macos_virtualization() -> (bool, VirtualizationCheck, Vec<String>) {
                     "macOS Virtualization.framework provider requires Apple Silicon (arm64); detected {}",
                     std::env::consts::ARCH
                 ),
-                kvm: None,
                 is_wsl: None,
                 rosetta_available: None,
                 save_restore_supported: None,
@@ -249,7 +248,6 @@ fn check_macos_virtualization() -> (bool, VirtualizationCheck, Vec<String>) {
                     VirtualizationCheck {
                         status: "ok".to_string(),
                         detail,
-                        kvm: None,
                         is_wsl: None,
                         rosetta_available: Some(caps.rosetta_available),
                         save_restore_supported: Some(caps.save_restore_supported),
@@ -266,7 +264,6 @@ fn check_macos_virtualization() -> (bool, VirtualizationCheck, Vec<String>) {
                             "failed probing Virtualization.framework via {}: {error}",
                             runner.display()
                         ),
-                        kvm: None,
                         is_wsl: None,
                         rosetta_available: None,
                         save_restore_supported: None,
@@ -284,7 +281,6 @@ fn check_macos_virtualization() -> (bool, VirtualizationCheck, Vec<String>) {
         VirtualizationCheck {
             status: "ok".to_string(),
             detail: "Apple Silicon macOS detected; Virtualization.framework runner will be auto-pulled on first start (or run `local-sandbox runtime pull`)".to_string(),
-            kvm: None,
             is_wsl: None,
             rosetta_available: None,
             save_restore_supported: None,
@@ -317,9 +313,9 @@ fn find_local_vz_runner() -> Option<PathBuf> {
 
 fn check_runtime_artifacts() -> RuntimeArtifactsCheck {
     let paths = RuntimeInstallPaths {
-        runtime_dir: local_sandbox_linux::default_runtime_dir(),
-        images_dir: local_sandbox_linux::default_images_dir(),
-        default_image_filename: local_sandbox_linux::DEFAULT_BASE_IMAGE_FILENAME.to_string(),
+        runtime_dir: default_runtime_dir(),
+        images_dir: default_images_dir(),
+        default_image_filename: DEFAULT_BASE_IMAGE_FILENAME.to_string(),
     };
     let installer = match RuntimeInstaller::with_embedded_lock(paths, OciClientConfig::default()) {
         Ok(installer) => installer,
@@ -450,6 +446,7 @@ mod tests {
             virtualization: VirtualizationCheck {
                 status: "fail".to_string(),
                 detail: "/dev/kvm exists but is not readable/writable".to_string(),
+                #[cfg(target_os = "linux")]
                 kvm: Some(KvmStatus::PermissionDenied {
                     detail: "/dev/kvm permission denied".to_string(),
                     remediation: vec!["sudo usermod -aG kvm \"$USER\"".to_string()],
@@ -462,6 +459,7 @@ mod tests {
                 data_dir: PathBuf::from("/tmp/sandboxes"),
                 status: "info".to_string(),
                 detail: "ext4 sparse fallback".to_string(),
+                #[cfg(target_os = "linux")]
                 reflink: Some(ReflinkStatus::UnsupportedFallback {
                     detail: "ext4 sparse fallback".to_string(),
                 }),

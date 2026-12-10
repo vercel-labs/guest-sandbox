@@ -2,17 +2,14 @@
 
 #[cfg(unix)]
 use crate::network::net_fd::NetFdTap;
-#[cfg(unix)]
 use std::future::Future;
-#[cfg(unix)]
 use std::io;
 
 /// Cancel-safe Layer-2 Ethernet frame transport consumed by the `smoltcp` reactor.
 ///
-/// Implementations include [`NetFdTap`] (`AF_UNIX` `SOCK_DGRAM` socketpairs on macOS) and
+/// Implementations include `NetFdTap` (`AF_UNIX` `SOCK_DGRAM` socketpairs on macOS) and
 /// [`crate::network::VsockFrameTap`] (length-prefixed `AF_UNIX` `SOCK_STREAM` frames bridged
-/// over Firecracker `virtio-vsock` on Linux).
-#[cfg(unix)]
+/// over Firecracker or `OpenVMM` `virtio-vsock`).
 pub trait FrameTap: Send {
     /// Receives one raw Ethernet frame into `buf`, discarding runt frames shorter than
     /// [`crate::network::ETHERNET_MIN_LEN`] (14 bytes).

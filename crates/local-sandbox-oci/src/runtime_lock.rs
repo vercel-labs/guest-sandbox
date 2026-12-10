@@ -38,6 +38,8 @@ pub(crate) fn host_target_for(rust_os: &str, rust_arch: &str) -> OciResult<&'sta
         ("macos" | "darwin", "aarch64" | "arm64") => Ok("darwin-arm64"),
         ("linux", "x86_64" | "amd64") => Ok("linux-x86_64"),
         ("linux", "aarch64" | "arm64") => Ok("linux-arm64"),
+        ("windows", "x86_64" | "amd64") => Ok("windows-x86_64"),
+        ("windows", "aarch64" | "arm64") => Ok("windows-arm64"),
         (os, arch) => Err(OciError::PlatformNotFound {
             reference: "runtime-lock.json".to_string(),
             detail: format!("unsupported host target {os}-{arch}"),
@@ -499,6 +501,14 @@ mod tests {
         assert_eq!(host_target_for("macos", "aarch64").unwrap(), "darwin-arm64");
         assert_eq!(host_target_for("linux", "x86_64").unwrap(), "linux-x86_64");
         assert_eq!(host_target_for("linux", "aarch64").unwrap(), "linux-arm64");
-        assert!(host_target_for("windows", "x86_64").is_err());
+        assert_eq!(
+            host_target_for("windows", "x86_64").unwrap(),
+            "windows-x86_64"
+        );
+        assert_eq!(
+            host_target_for("windows", "aarch64").unwrap(),
+            "windows-arm64"
+        );
+        assert!(host_target_for("freebsd", "x86_64").is_err());
     }
 }

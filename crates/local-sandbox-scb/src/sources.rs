@@ -388,6 +388,11 @@ fn spawn_op_child(program: &Path, uri: &str) -> Result<std::process::Child, ScbE
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(local_sandbox_win32::CREATE_NO_WINDOW_FLAG);
+        }
         cmd.spawn()
     };
 

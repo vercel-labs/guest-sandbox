@@ -9,6 +9,8 @@ pub mod agent;
 pub mod disk;
 pub mod egress_trust;
 mod engine;
+pub mod host;
+pub mod local_socket;
 pub mod network;
 mod policy;
 pub mod process;
@@ -35,6 +37,17 @@ pub use egress_trust::{
     egress_ca_keypair_path, validate_persisted_egress_ca_file, EgressTrustPaths,
 };
 pub use engine::ManagedSandboxProvider;
+pub use host::{
+    canonicalize_normalized, check_legacy_vfkit_env, check_legacy_vfkit_env_from,
+    default_base_image_path, default_cache_root_dir, default_images_dir, default_initrd_filename,
+    default_initrd_path, default_kernel_filename, default_kernel_path, default_runtime_dir,
+    default_sandboxes_dir, host_native_architecture, rename_atomic, validate_ext4_disk_image,
+    DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD,
+    ENV_KERNEL, ENV_ROOT_DIR, ENV_VMM_BINARY, ENV_VZ_RUNNER, LEGACY_VFKIT_ENV_PREFIX,
+};
+pub use local_socket::{
+    LocalListener, LocalStream, OwnedReadHalf, OwnedWriteHalf, StdLocalListener,
+};
 #[cfg(unix)]
 pub use network::{prepare_unix_socket_path, UnixSocketPathGuard};
 pub use network::{
@@ -43,13 +56,11 @@ pub use network::{
 };
 pub use policy::policy_from_request;
 pub use process::{
-    retry_interrupted_io, unix_process_definitely_dead, DiskBootMode, NoopProcessSpawner,
-    ProcessHandle, ProcessSpawner, ProcessSpec, RunningProcess, VmResources, DEFAULT_MEMORY_MIB,
-    DEFAULT_VCPUS, MAX_MEMORY_MIB, MAX_VCPUS, MIN_MEMORY_MIB, MIN_VCPUS,
+    host_process_definitely_dead, retry_interrupted_io, unix_process_definitely_dead, DiskBootMode,
+    NoopProcessSpawner, ProcessHandle, ProcessSpawner, ProcessSpec, RunningProcess, VmResources,
+    DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MAX_MEMORY_MIB, MAX_VCPUS, MIN_MEMORY_MIB, MIN_VCPUS,
 };
-#[cfg(unix)]
-pub use proxy::AgentPortProxy;
-pub use proxy::{FakePortProxy, PortProxy, ServiceEndpoint};
+pub use proxy::{AgentPortProxy, FakePortProxy, PortProxy, ServiceEndpoint};
 pub use routes::{
     diff_routes, listener_port, loopback_http_listener_port, protocol_scheme, LocalRouteAllocator,
     RouteAllocator, RouteDiff,
@@ -193,16 +204,7 @@ impl RuntimeComponents {
             process,
             agent: Arc::new(DefaultAgent::default()),
             routes: Arc::new(LocalRouteAllocator::new(config.route_host.clone())),
-            proxy: {
-                #[cfg(unix)]
-                {
-                    Arc::new(AgentPortProxy::default())
-                }
-                #[cfg(not(unix))]
-                {
-                    Arc::new(FakePortProxy::default())
-                }
-            },
+            proxy: Arc::new(AgentPortProxy::default()),
             clock: Arc::new(SystemClock),
             images: None,
         }

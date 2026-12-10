@@ -278,7 +278,10 @@ fn read_runtime_config_secure(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         }
         file
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = local_sandbox_win32::open_file_verified_owner_only(path)
+        .with_context(|| format!("open daemon runtime config {}", path.display()))?;
+    #[cfg(not(any(unix, windows)))]
     let file = std::fs::File::open(path)
         .with_context(|| format!("open daemon runtime config {}", path.display()))?;
 

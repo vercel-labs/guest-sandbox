@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Black-box contract tests for `SmoltcpNetworkManager` and `SmoltcpNetworkSession`
 //! against `local_sandbox_core::runtime::{NetworkManager, NetworkSession}`.
 
