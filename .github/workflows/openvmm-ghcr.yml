@@ -1,0 +1,488 @@
+name: OpenVMM GHCR publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      oci_repository:
+        description: OCI repository without tag or digest
+        required: true
+        default: ghcr.io/vercel-labs/local-sandbox/openvmm
+        type: string
+      publish:
+        description: Publish artifact to GHCR (set false for a dry-run build)
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  OPENVMM_VERSION: "v0.6.0"
+  OPENVMM_REPO: "https://github.com/microsoft/openvmm.git"
+  OPENVMM_COMMIT: "f5fbeb5b0eacb8540bdf2a7103d747e756260b65"
+  OPENVMM_VENDOR_URL: "https://github.com/microsoft/openvmm/releases/download/openvmm-v0.6.0/openvmm-0.6.0-vendor.tar.gz"
+  OPENVMM_VENDOR_SHA256: "4d29b406976d0d15c6711d2613361878208a33974b29380d49f4b00ba37eaa92"
+  PROTOC_VERSION: "v37.0"
+  PROTOC_URL: "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/protoc-37.0-win64.zip"
+  PROTOC_SHA256: "52c6d9c7e3172f1b4fdd4fe4701f6f743acd95a0cb8cbc8d780cf540ce98ec54"
+  OPENVMM_RUST_TOOLCHAIN: "1.97.0"
+
+jobs:
+  plan:
+    name: Compute build identity
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      build_key: ${{ steps.identity.outputs.build_key }}
+      source_revision: ${{ steps.identity.outputs.source_revision }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Compute identity
+        id: identity
+        run: |
+          set -euo pipefail
+          source_hash=$(
+            LC_ALL=C sha256sum \
+              .github/workflows/openvmm-ghcr.yml \
+              scripts/generate-third-party-notices.py \
+              | sha256sum \
+              | cut -d' ' -f1
+          )
+          source_revision=$(git log -1 --format=%H -- \
+            .github/workflows/openvmm-ghcr.yml \
+            scripts/generate-third-party-notices.py)
+          {
+            echo "build_key=openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
+            echo "source_revision=$source_revision"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build OpenVMM (windows-x86_64)
+    needs: plan
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain for OpenVMM
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.OPENVMM_RUST_TOOLCHAIN }}
+      - name: Fetch pinned OpenVMM source, vendor archive, and protoc
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ProgressPreference = 'SilentlyContinue'
+
+          New-Item -ItemType Directory -Force -Path work\openvmm, work\protoc, dist | Out-Null
+
+          git init -q work\openvmm
+          git -C work\openvmm fetch --depth 1 $env:OPENVMM_REPO $env:OPENVMM_COMMIT
+          git -C work\openvmm checkout -q --detach FETCH_HEAD
+          $head = (git -C work\openvmm rev-parse HEAD).Trim()
+          if ($head -ne $env:OPENVMM_COMMIT) {
+            throw "Expected OpenVMM commit $env:OPENVMM_COMMIT, got $head"
+          }
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 $env:OPENVMM_VENDOR_URL -o work\openvmm-vendor.tar.gz
+          $vendorSha = (Get-FileHash -Algorithm SHA256 -Path work\openvmm-vendor.tar.gz).Hash.ToLowerInvariant()
+          if ($vendorSha -ne $env:OPENVMM_VENDOR_SHA256) {
+            throw "OpenVMM vendor tarball SHA-256 mismatch: expected $env:OPENVMM_VENDOR_SHA256, got $vendorSha"
+          }
+
+          tar.exe -xzf work\openvmm-vendor.tar.gz -C work\openvmm
+          if (-not (Test-Path work\openvmm\vendor)) {
+            throw "Expected extracted vendor/ directory in work\openvmm\vendor"
+          }
+          if (-not (Test-Path work\openvmm\cargo_config)) {
+            throw "Expected extracted cargo_config in work\openvmm\cargo_config"
+          }
+
+          $cargoConfigDir = Join-Path work\openvmm '.cargo'
+          New-Item -ItemType Directory -Force -Path $cargoConfigDir | Out-Null
+          $cargoConfigPath = Join-Path $cargoConfigDir 'config.toml'
+          $vendorConfig = Get-Content -Raw -Path work\openvmm\cargo_config
+          Add-Content -Path $cargoConfigPath -Value ("`n" + $vendorConfig) -Encoding utf8NoBOM
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 $env:PROTOC_URL -o work\protoc.zip
+          $protocSha = (Get-FileHash -Algorithm SHA256 -Path work\protoc.zip).Hash.ToLowerInvariant()
+          if ($protocSha -ne $env:PROTOC_SHA256) {
+            throw "protoc archive SHA-256 mismatch: expected $env:PROTOC_SHA256, got $protocSha"
+          }
+
+          Expand-Archive -Path work\protoc.zip -DestinationPath work\protoc -Force
+          $protocExe = (Resolve-Path work\protoc\bin\protoc.exe).Path
+          & $protocExe --version
+          "PROTOC=$protocExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+      - name: Build OpenVMM (virt_whp, static CRT, offline)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          # Explicitly override the parent repository's rust-toolchain.toml (1.95.0).
+          $env:RUSTUP_TOOLCHAIN = $env:OPENVMM_RUST_TOOLCHAIN
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+
+          rustc --version
+          cargo --version
+
+          Push-Location work\openvmm
+          try {
+            cargo build --release --frozen --offline -p openvmm --no-default-features --features virt_whp
+          } finally {
+            Pop-Location
+          }
+
+          $openvmmExe = (Resolve-Path work\openvmm\target\release\openvmm.exe).Path
+          & $openvmmExe --help | Out-Null
+      - name: Verify PE imports (static CRT gate)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          if (-not $vsPath) {
+            throw "Visual Studio VC Tools installation not found via vswhere.exe"
+          }
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe (Hostx64\x64) not found under $vsPath"
+          }
+
+          $openvmmExe = (Resolve-Path work\openvmm\target\release\openvmm.exe).Path
+          $output = & $dumpbin.FullName /dependents $openvmmExe
+          $output | ForEach-Object { Write-Host $_ }
+
+          $dlls = @()
+          $inDeps = $false
+          foreach ($line in $output) {
+            if ($line -match 'Image has the following (delay load )?dependencies:') {
+              $inDeps = $true
+              continue
+            }
+            if ($inDeps) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^Summary$') {
+                $inDeps = $false
+                continue
+              }
+              if ($trimmed -match '\.dll$') {
+                $dlls += $trimmed
+              }
+            }
+          }
+          if ($dlls.Count -eq 0) {
+            throw "Failed to parse any DLL imports from dumpbin /dependents output"
+          }
+
+          $forbidden = $dlls | Where-Object {
+            $_ -match '^(?i)(VCRUNTIME|MSVCP|CONCRT|ucrtbased)'
+          }
+          if ($forbidden) {
+            throw "Forbidden MSVC runtime DLL imports found in openvmm.exe: $($forbidden -join ', ')"
+          }
+
+          $system32 = Join-Path $env:SystemRoot 'System32'
+          $unexpected = @()
+          foreach ($dll in $dlls) {
+            if ($dll -match '^(?i)(api-ms-win-|ext-ms-win-)') {
+              continue
+            }
+            if (-not (Test-Path (Join-Path $system32 $dll))) {
+              $unexpected += $dll
+            }
+          }
+          if ($unexpected.Count -gt 0) {
+            throw "Non-System32 DLL imports found in openvmm.exe: $($unexpected -join ', ')"
+          }
+
+          Write-Host "PE import gate passed ($($dlls.Count) System32/API-set DLLs): $($dlls -join ', ')"
+      - name: Compress binary, copy LICENSE, and generate THIRD_PARTY_NOTICES.txt
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $zstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
+          if ($zstdCmd) {
+            $zstd = $zstdCmd.Source
+          } elseif (Test-Path 'C:\Program Files\Git\usr\bin\zstd.exe') {
+            $zstd = 'C:\Program Files\Git\usr\bin\zstd.exe'
+          } elseif (Test-Path 'C:\msys64\usr\bin\zstd.exe') {
+            $zstd = 'C:\msys64\usr\bin\zstd.exe'
+          } else {
+            choco install zstd --no-progress -y
+            $zstd = (Get-Command zstd).Source
+          }
+          & $zstd --version
+
+          $openvmmExe = (Resolve-Path work\openvmm\target\release\openvmm.exe).Path
+          $uncompressedSha = (Get-FileHash -Algorithm SHA256 -Path $openvmmExe).Hash.ToLowerInvariant()
+          $uncompressedSize = (Get-Item $openvmmExe).Length
+
+          $compressedPath = Join-Path (Resolve-Path dist).Path 'openvmm-windows-x86_64.exe.zst'
+          & $zstd -19 --force $openvmmExe -o $compressedPath
+          & $zstd -t $compressedPath
+
+          $compressedSha = (Get-FileHash -Algorithm SHA256 -Path $compressedPath).Hash.ToLowerInvariant()
+          $compressedSize = (Get-Item $compressedPath).Length
+
+          Copy-Item -Path work\openvmm\LICENSE -Destination dist\LICENSE -Force
+          if ((Get-Item dist\LICENSE).Length -eq 0) {
+            throw "dist\LICENSE is empty"
+          }
+          $licenseSha = (Get-FileHash -Algorithm SHA256 -Path dist\LICENSE).Hash.ToLowerInvariant()
+
+          # Override parent rust-toolchain.toml so `cargo metadata` runs under Rust 1.97.0.
+          $env:RUSTUP_TOOLCHAIN = $env:OPENVMM_RUST_TOOLCHAIN
+          $python = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
+          & $python --version
+          & $python scripts/generate-third-party-notices.py `
+            --manifest-path work\openvmm\Cargo.toml `
+            --offline `
+            --package openvmm `
+            --target x86_64-pc-windows-msvc `
+            --title "OPENVMM $($env:OPENVMM_VERSION) (windows-x86_64) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" `
+            --upstream-header "This binary distribution includes OpenVMM $($env:OPENVMM_VERSION) (https://github.com/microsoft/openvmm, commit $($env:OPENVMM_COMMIT)), licensed under the MIT License (Copyright (c) Microsoft Corporation; see the accompanying LICENSE file), together with the third-party Rust components listed below." `
+            --output dist\THIRD_PARTY_NOTICES.txt
+
+          if ((Get-Item dist\THIRD_PARTY_NOTICES.txt).Length -eq 0) {
+            throw "dist\THIRD_PARTY_NOTICES.txt is empty"
+          }
+          $noticesSha = (Get-FileHash -Algorithm SHA256 -Path dist\THIRD_PARTY_NOTICES.txt).Hash.ToLowerInvariant()
+
+          $metadata = [ordered]@{
+            version             = $env:OPENVMM_VERSION
+            commit              = $env:OPENVMM_COMMIT
+            build_key           = $env:BUILD_KEY
+            rust_toolchain      = $env:OPENVMM_RUST_TOOLCHAIN
+            target              = 'windows-x86_64'
+            file                = 'openvmm-windows-x86_64.exe.zst'
+            compressed_sha256   = $compressedSha
+            compressed_size     = [int64]$compressedSize
+            uncompressed_sha256 = $uncompressedSha
+            uncompressed_size   = [int64]$uncompressedSize
+            license_sha256      = $licenseSha
+            notices_sha256      = $noticesSha
+          }
+          $metadata | ConvertTo-Json -Depth 4 | Set-Content -Path dist\build-metadata.json -Encoding utf8NoBOM
+
+          @(
+            "### Built OpenVMM (windows-x86_64)"
+            ""
+            "- Version: ``$($env:OPENVMM_VERSION)`` (commit ``$($env:OPENVMM_COMMIT)``)"
+            "- Build key: ``$($env:BUILD_KEY)``"
+            "- Uncompressed ``openvmm.exe``: ``$uncompressedSha`` ($uncompressedSize bytes)"
+            "- Compressed ``openvmm-windows-x86_64.exe.zst``: ``$compressedSha`` ($compressedSize bytes)"
+            "- ``LICENSE`` SHA-256: ``$licenseSha``"
+            "- ``THIRD_PARTY_NOTICES.txt`` SHA-256: ``$noticesSha``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
+      - name: Upload OpenVMM build bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openvmm-windows-x86_64
+          path: |
+            dist/openvmm-windows-x86_64.exe.zst
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.txt
+            dist/build-metadata.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish OCI artifact
+    needs: [plan, build]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify main matches the planned build
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          set -euo pipefail
+          source_hash=$(
+            LC_ALL=C sha256sum \
+              .github/workflows/openvmm-ghcr.yml \
+              scripts/generate-third-party-notices.py \
+              | sha256sum \
+              | cut -d' ' -f1
+          )
+          main_build_key="openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
+          main_source_revision=$(git log -1 --format=%H -- \
+            .github/workflows/openvmm-ghcr.yml \
+            scripts/generate-third-party-notices.py)
+          if [ "$BUILD_KEY" != "$main_build_key" ] || [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
+            echo "::error::planned openvmm build does not match current main; rerun the workflow from main"
+            exit 1
+          fi
+      - name: Install ORAS
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
+      - name: Install verification tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd jq
+      - name: Download OpenVMM bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openvmm-windows-x86_64
+          path: dist
+      - name: Validate artifact authority
+        env:
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+        run: |
+          set -euo pipefail
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/openvmm"
+          if [ "$OCI_REPOSITORY" != "$expected" ]; then
+            echo "::error::OCI repository must be $expected"
+            exit 1
+          fi
+      - name: Publish OCI artifact
+        id: push
+        working-directory: dist
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          GHCR_TOKEN: ${{ github.token }}
+          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
+        run: |
+          set -euo pipefail
+
+          expected_zst=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
+          expected_raw=$(jq -er '.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
+          expected_license=$(jq -er '.license_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
+          expected_notices=$(jq -er '.notices_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
+
+          test "$(sha256sum openvmm-windows-x86_64.exe.zst | cut -d' ' -f1)" = "$expected_zst"
+          test "$(zstd -dc openvmm-windows-x86_64.exe.zst | sha256sum | cut -d' ' -f1)" = "$expected_raw"
+          test "$(sha256sum LICENSE | cut -d' ' -f1)" = "$expected_license"
+          test "$(sha256sum THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)" = "$expected_notices"
+
+          mkdir -p "$HOME/.docker"
+          if [ ! -f "$HOME/.docker/config.json" ]; then
+            printf '{}\n' > "$HOME/.docker/config.json"
+          fi
+          echo "$GHCR_TOKEN" | oras login --registry-config "$HOME/.docker/config.json" ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          reference="$OCI_REPOSITORY:$BUILD_KEY"
+          oras push --registry-config "$HOME/.docker/config.json" "$reference" \
+            --artifact-type application/vnd.vercel.local-sandbox.openvmm.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --annotation "org.opencontainers.image.version=$OPENVMM_VERSION" \
+            --annotation "org.opencontainers.image.licenses=MIT" \
+            --annotation "org.vercel.local-sandbox.build-key=$BUILD_KEY" \
+            "openvmm-windows-x86_64.exe.zst:application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd" \
+            "LICENSE:text/plain; charset=utf-8" \
+            "THIRD_PARTY_NOTICES.txt:text/plain; charset=utf-8"
+
+          digest=$(oras manifest fetch --registry-config "$HOME/.docker/config.json" --descriptor "$reference" | \
+            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ inputs.oci_repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Pull with workflow credentials and verify artifacts
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+        run: |
+          set -euo pipefail
+          mkdir verify
+          oras pull --registry-config "$HOME/.docker/config.json" "$DIGEST_REFERENCE" -o verify
+
+          compressed_sha=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          compressed_size=$(jq -er '.compressed_size' dist/build-metadata.json)
+          uncompressed_sha=$(jq -er '.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          uncompressed_size=$(jq -er '.uncompressed_size' dist/build-metadata.json)
+          license_sha=$(jq -er '.license_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          notices_sha=$(jq -er '.notices_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+
+          test -s verify/openvmm-windows-x86_64.exe.zst
+          test "$(sha256sum verify/openvmm-windows-x86_64.exe.zst | cut -d' ' -f1)" = "$compressed_sha"
+          test "$(stat -c '%s' verify/openvmm-windows-x86_64.exe.zst)" = "$compressed_size"
+
+          zstd -dc verify/openvmm-windows-x86_64.exe.zst > verify/openvmm.exe
+          test "$(sha256sum verify/openvmm.exe | cut -d' ' -f1)" = "$uncompressed_sha"
+          test "$(stat -c '%s' verify/openvmm.exe)" = "$uncompressed_size"
+
+          test -s verify/LICENSE
+          test "$(sha256sum verify/LICENSE | cut -d' ' -f1)" = "$license_sha"
+
+          test -s verify/THIRD_PARTY_NOTICES.txt
+          test "$(sha256sum verify/THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)" = "$notices_sha"
+
+          snippet=$(jq -n \
+            --arg reference "$DIGEST_REFERENCE" \
+            --arg version "$OPENVMM_VERSION" \
+            --arg build_key "$BUILD_KEY" \
+            --arg compressed_sha "$compressed_sha" \
+            --argjson compressed_size "$compressed_size" \
+            --arg uncompressed_sha "$uncompressed_sha" \
+            --argjson uncompressed_size "$uncompressed_size" \
+            '{
+              openvmm: {
+                reference: $reference,
+                version: $version,
+                build_key: $build_key,
+                binaries: {
+                  "windows-x86_64": {
+                    file: "openvmm-windows-x86_64.exe.zst",
+                    compressed_sha256: $compressed_sha,
+                    compressed_size: $compressed_size,
+                    uncompressed_sha256: $uncompressed_sha,
+                    uncompressed_size: $uncompressed_size
+                  }
+                }
+              }
+            }')
+
+          echo "Published verified OpenVMM artifact: $DIGEST_REFERENCE"
+          {
+            echo "### Published OpenVMM OCI artifact"
+            echo ""
+            echo "- Reference: \`$DIGEST_REFERENCE\`"
+            echo "- Version: \`$OPENVMM_VERSION\` (commit \`$OPENVMM_COMMIT\`)"
+            echo "- Build key: \`$BUILD_KEY\`"
+            echo "- \`openvmm-windows-x86_64.exe.zst\` compressed SHA-256: \`$compressed_sha\` ($compressed_size bytes)"
+            echo "- \`openvmm.exe\` uncompressed SHA-256: \`$uncompressed_sha\` ($uncompressed_size bytes)"
+            echo ""
+            echo "#### \`runtime-lock.json\` snippet (\`runners.openvmm\`)"
+            echo ""
+            echo '```json'
+            echo "$snippet"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

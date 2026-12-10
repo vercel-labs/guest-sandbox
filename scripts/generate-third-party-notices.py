@@ -55,6 +55,40 @@ SKIP_EXTENSIONS = {
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "COPYRIGHT")
 
+DEFAULT_UPSTREAM_HEADER = (
+    "This binary distribution includes first-party software licensed under the MIT License\n"
+    "(Copyright (c) 2026 Vercel, Inc.; see the accompanying LICENSE file) together with\n"
+    "the third-party Rust components listed below."
+)
+
+TOKEN_MARKERS: dict[str, tuple[str, ...]] = {
+    "MIT": ("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE",),
+    "MIT-0": ("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE", "MIT NO ATTRIBUTION"),
+    "APACHE-2.0": ("APACHE LICENSE",),
+    "APACHE-2.0 WITH LLVM-EXCEPTION": ("LLVM EXCEPTION", "APACHE LICENSE"),
+    "LLVM-EXCEPTION": ("LLVM EXCEPTION",),
+    "BSD-2-CLAUSE": ("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS",),
+    "BSD-3-CLAUSE": ("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS",),
+    "ISC": ("PERMISSION TO USE, COPY, MODIFY",),
+    "ZLIB": ("ZLIB", "THIS SOFTWARE IS PROVIDED 'AS-IS'"),
+    "0BSD": ("ZERO-CLAUSE BSD", "PERMISSION TO USE, COPY, MODIFY, AND/OR DISTRIBUTE"),
+    "UNICODE-3.0": ("UNICODE",),
+    "UNICODE-DFS-2016": ("UNICODE",),
+    "MPL-2.0": ("MOZILLA PUBLIC LICENSE",),
+    "CC0-1.0": ("CC0 1.0", "CREATIVE COMMONS"),
+    "UNLICENSE": (
+        "UNLICENSE",
+        "FREE AND UNENCUMBERED SOFTWARE RELEASED INTO THE PUBLIC DOMAIN",
+    ),
+    "BSL-1.0": ("BOOST SOFTWARE LICENSE",),
+    "CDLA-PERMISSIVE-2.0": (
+        "COMMUNITY DATA LICENSE AGREEMENT",
+        "CDLA-PERMISSIVE-2.0",
+    ),
+    "NCSA": ("UNIVERSITY OF ILLINOIS/NCSA OPEN SOURCE LICENSE",),
+    "OPENSSL": ("OPENSSL LICENSE",),
+}
+
 
 @dataclass(frozen=True)
 class CrateTextFile:
@@ -178,10 +212,10 @@ def collect_crate_files(pkg: dict) -> tuple[list[CrateTextFile], list[CrateTextF
 
 def spdx_tokens(expr: str) -> list[str]:
     cleaned = re.sub(r"[()]", " ", expr)
-    tokens = []
-    for part in re.split(r"\s+|/", cleaned):
-        tok = part.strip()
-        if not tok or tok.upper() in {"AND", "OR", "WITH"}:
+    tokens: list[str] = []
+    for part in re.split(r"(?i)\s+(?:AND|OR)\s+|/", cleaned):
+        tok = re.sub(r"\s+", " ", part).strip()
+        if not tok:
             continue
         tokens.append(tok)
     return tokens
@@ -192,15 +226,36 @@ def load_third_party_crates(
     target: str | None,
     include_dev: bool,
     offline: bool,
+    manifest_path: str | Path | None = None,
+    no_default_features: bool = False,
+    features: str | None = None,
 ) -> list[dict]:
     cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    cwd: Path | None = None
+    if manifest_path is not None:
+        resolved_manifest = Path(manifest_path).resolve()
+        if not resolved_manifest.is_file():
+            raise SystemExit(f"error: Cargo manifest not found: {resolved_manifest}")
+        cmd.extend(["--manifest-path", str(resolved_manifest)])
+        # Run Cargo from the manifest directory so it discovers local `.cargo/config.toml`
+        # (such as vendored source replacements for `--offline` builds).
+        cwd = resolved_manifest.parent
     if target:
         cmd.extend(["--filter-platform", target])
+    if no_default_features:
+        cmd.append("--no-default-features")
+    if features:
+        cmd.extend(["--features", features])
     if offline:
         cmd.append("--offline")
 
     try:
-        raw = subprocess.check_output(cmd, text=True)
+        raw = subprocess.check_output(
+            cmd,
+            cwd=cwd,
+            text=True,
+            encoding="utf-8",
+        )
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"error: `{' '.join(cmd)}` failed with exit code {exc.returncode}")
 
@@ -233,7 +288,11 @@ def load_third_party_crates(
             if include_dev or not kinds or None in kinds or "build" in kinds:
                 stack.append(dep["pkg"])
 
-    third_party = [pkgs_by_id[pid] for pid in visited if pid not in ws_ids]
+    third_party = [
+        pkgs_by_id[pid]
+        for pid in visited
+        if pid not in ws_ids and pkgs_by_id[pid].get("source") is not None
+    ]
     third_party.sort(key=lambda p: (p["name"], p["version"], p["id"]))
     return third_party
 
@@ -243,6 +302,7 @@ def format_notices_document(
     packages: list[str],
     target: str | None,
     crates: list[dict],
+    upstream_header: str | None = None,
 ) -> tuple[str, dict]:
     all_notices: list[CrateTextFile] = []
     license_groups: dict[str, tuple[str, list[str]]] = {}
@@ -287,28 +347,27 @@ def format_notices_document(
     # Sanity-check that any crate omitting packaged license files uses licenses already
     # represented by verbatim license texts in this bundle.
     bundled_blob = "\n".join(license_groups[h][0].upper() for h in license_order)
-    token_markers = {
-        "MIT": "PERMISSION IS HEREBY GRANTED, FREE OF CHARGE",
-        "APACHE-2.0": "APACHE LICENSE",
-        "BSD-2-CLAUSE": "REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS",
-        "BSD-3-CLAUSE": "REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS",
-        "ISC": "PERMISSION TO USE, COPY, MODIFY",
-        "ZLIB": "ZLIB",
-        "0BSD": "ZERO-CLAUSE BSD",
-        "UNICODE-3.0": "UNICODE",
-    }
     for pkg in missing_license_files:
         spdx = (pkg.get("license") or "").strip()
         tokens = spdx_tokens(spdx)
         covered = any(
-            token_markers.get(tok.upper(), tok.upper()) in bundled_blob
+            marker in bundled_blob
             for tok in tokens
+            for marker in TOKEN_MARKERS.get(tok.upper(), (tok.upper(),))
         )
         if not covered:
             raise SystemExit(
                 f"error: crate {pkg['name']} {pkg['version']} ({spdx}) omits a packaged "
                 "license file and no matching license text was bundled"
             )
+
+    if upstream_header is None:
+        header_lines = DEFAULT_UPSTREAM_HEADER.split("\n")
+    else:
+        normalized_header = normalize_text(upstream_header).rstrip("\n")
+        if not normalized_header.strip():
+            raise SystemExit("error: --upstream-header must not be empty")
+        header_lines = normalized_header.split("\n")
 
     sep = "=" * 80
     subsep = "-" * 80
@@ -318,13 +377,7 @@ def format_notices_document(
     out.append(title)
     out.append(sep)
     out.append("")
-    out.append(
-        "This binary distribution includes first-party software licensed under the MIT License"
-    )
-    out.append(
-        "(Copyright (c) 2026 Vercel, Inc.; see the accompanying LICENSE file) together with"
-    )
-    out.append("the third-party Rust components listed below.")
+    out.extend(header_lines)
     out.append("")
     out.append(f"Workspace packages : {', '.join(packages)}")
     out.append(f"Target platform    : {target or 'all-targets'}")
@@ -421,8 +474,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--packages",
-        required=True,
+        default=None,
         help="Comma-separated list of workspace package names (e.g. local-sandbox-daemon,local-sandbox-cli)",
+    )
+    parser.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        help="Workspace package name (may be repeated; alternative to --packages)",
+    )
+    parser.add_argument(
+        "--manifest-path",
+        default=None,
+        help="Optional path to Cargo.toml passed to `cargo metadata --manifest-path`",
     )
     parser.add_argument(
         "--target",
@@ -445,9 +509,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Document header title",
     )
     parser.add_argument(
+        "--upstream-header",
+        default=None,
+        help="Optional header text replacing the default first-party copyright attribution",
+    )
+    parser.add_argument(
         "--include-dev",
         action="store_true",
         help="Include dev-dependencies (disabled by default)",
+    )
+    parser.add_argument(
+        "--no-default-features",
+        action="store_true",
+        help="Pass --no-default-features to cargo metadata",
+    )
+    parser.add_argument(
+        "--features",
+        default=None,
+        help="Optional feature list passed to `cargo metadata --features`",
     )
     parser.add_argument(
         "--offline",
@@ -459,34 +538,44 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    packages = [p.strip() for p in args.packages.split(",") if p.strip()]
+    raw_packages: list[str] = []
+    if args.packages:
+        raw_packages.extend(p.strip() for p in args.packages.split(",") if p.strip())
+    for item in args.package:
+        raw_packages.extend(p.strip() for p in item.split(",") if p.strip())
+    packages = list(dict.fromkeys(raw_packages))
     if not packages:
-        raise SystemExit("error: --packages must specify at least one workspace package")
+        raise SystemExit(
+            "error: must specify at least one workspace package via --packages or --package"
+        )
 
     crates = load_third_party_crates(
         packages=packages,
         target=args.target,
         include_dev=args.include_dev,
         offline=args.offline,
+        manifest_path=args.manifest_path,
+        no_default_features=args.no_default_features,
+        features=args.features,
     )
     document, manifest = format_notices_document(
         title=args.title,
         packages=packages,
         target=args.target,
         crates=crates,
+        upstream_header=args.upstream_header,
     )
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(document, encoding="utf-8")
+    with out_path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(document)
 
     if args.manifest_json:
         manifest_path = Path(args.manifest_json)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=False) + "\n",
-            encoding="utf-8",
-        )
+        with manifest_path.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(manifest, indent=2, sort_keys=False) + "\n")
 
     sha256 = hashlib.sha256(document.encode("utf-8")).hexdigest()
     print(
