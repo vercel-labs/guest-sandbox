@@ -1,6 +1,6 @@
 # RFC 0013: Rootless Linux KVM Virtualization with Firecracker
 
-Status: stage-1
+Status: stage-2
 Date: 2026-12-08
 Updated: 2026-12-09
 
@@ -604,19 +604,50 @@ We validated all four Phase 0 gates on Fedora Linux 44 (`x86_64`, Linux 7.2.11,
   `vsock.sock_1025`, and independently injecting distinct SCB secrets in each
   fork.
 
-With Phase 0 cleared on `x86_64`, implementation proceeds in three stages:
-Phase 1 lands `local-sandbox-linux`, `VsockFrameTap`,
-`AgentSocketHandle::connect()` for both `ProtocolAgent` and `AgentPortProxy`,
-Linux `clone_image`, the shared arch-aware `image_cache` and `vsock` OCI
-unpacker, `runtime-lock.json` v2, multi-arch GHCR builds, `local-sandbox
-doctor`, and Linux KVM CI; Phase 2 wires `persistent: "processes"`
-(`SandboxFeature::ProcessPersistence`, including multi-pause sparse `Diff`
-overlaying) and runs the full qualification suite on Linux KVM; Phase 3
-validates Windows 11 WSL2 end to end and enables the Linux provider in
-downstream consumers such as `maintainer`. Cross-platform `Sandbox.fork()`
-(currently `501 unsupported` on macOS as well) remains a separate
-cross-platform follow-up once both macOS and Linux support
-`ProcessPersistence`.
+### Implementation status and field findings
+
+Phases 1 and 2 are implemented and merged on `main` (PRs #6–#12), with multi-arch
+GHCR artifacts published for `firecracker`, `kernel` (including both `arm64` and
+`x86_64` initramfs images), `runtime-node24`, and `daemon` (`darwin-arm64`,
+`linux-x86_64`, and `linux-arm64`). Running the live Firecracker KVM
+qualification suite on GitHub Actions `ubuntu-24.04` exposed two real-world
+behaviors that are now built into the implementation and CI:
+
+- **Firecracker vsock half-close (`PR #12`):** Upstream Firecracker's vsock UDS
+  mux (`src/vmm/src/devices/virtio/vsock/csm/connection.rs`) ignores write-only
+  `VSOCK_OP_SHUTDOWN` (`VSOCK_FLAGS_SHUTDOWN_SEND`) packets from the guest and
+  only drains and closes the host Unix socket once both `RCV` and `SEND` flags
+  are set. Using `tokio::io::copy_bidirectional` in `local-sandbox-guest-agent`
+  deadlocked port-forwarded `Connection: close` responses (and any
+  server-closes-first TCP protocol). Replacing it with `relay_connect_stream`
+  (returning once the guest TCP peer finishes writing) and issuing `SHUT_RDWR`
+  in `AsyncVsockStream::drop` resolved the deadlock while keeping client
+  half-close (`nc -N`) working on macOS VZ.
+- **Persistent `kvm` group membership in CI (`PR #11`):** Standard GitHub
+  Actions `ubuntu-24.04` runners expose `/dev/kvm` (`crw-rw---- 1 root kvm`).
+  An ephemeral `setfacl` entry on `/dev/kvm` sufficed for a single cold boot,
+  then failed with `EACCES` on a subsequent `PUT /snapshot/load` restore after
+  the first microVM exited. Adding the runner user to the `kvm` group and
+  executing under `sg kvm`—matching what `local-sandbox doctor` recommends on
+  Linux hosts—kept `/dev/kvm` accessible across consecutive VM lifetimes.
+
+With those fixes in place, the live Firecracker KVM E2E qualification suite
+(`crates/local-sandbox-linux/tests/kvm_e2e.rs`) runs on every PR against real
+`/dev/kvm` on `ubuntu-24.04` (~26 s end to end), verifying cold boot
+(`Firecracker v1.18.0`, Node `v24.23.0`, `eth0 192.168.64.2/24`), port
+forwarding over the `CONNECT 1024` mux, `eth0` ↔ `vsock.sock_1025` ↔ `smoltcp`
+with Stage B TLS MITM and SCB secret substitution, two consecutive
+`persistent: "processes"` pause/resume cycles (`179 MiB` / `2048 MiB` at 8%
+allocated on first pause, `194 MiB` / `2048 MiB` at 9% after post-restore RAM
+and disk mutation overlaid via `SEEK_DATA` onto `active-base.mem`), two-pass
+`vsock.sock_1026` OCI unpacking with `.wh.` whiteouts (`975 ms`), and zero
+leaked Firecracker processes.
+
+Phase 3 is now in progress: enabling multi-arch/Linux `local-sandbox` support
+in downstream consumers (`maintainer`), while live Windows 11 WSL2 and native
+`linux-arm64` KVM hardware validation remain open verification items.
+Cross-platform `Sandbox.fork()` (currently `501 unsupported` on macOS as well)
+remains a separate cross-platform follow-up.
 
 ## Drawbacks
 
@@ -711,27 +742,22 @@ supporting Firecracker on `amd64` and `arm64`.
 
 ## Unresolved questions
 
-- **Linux `arm64` KVM validation:** Phase 0 validated `x86_64` end to end;
+- **Linux `arm64` KVM hardware validation:** Phases 0–2 validated `x86_64`
+  end to end on bare-metal Fedora and GitHub Actions `ubuntu-24.04`, and
+  multi-arch `linux-arm64` artifacts compile and publish cleanly, but live
   `arm64` Linux KVM (`ttyAMA0`, PSCI `SYSTEM_OFF`, and Firecracker `aarch64`
-  snapshot/restore with Kata `4.4.0` `Image`) still needs live hardware
-  verification before advertising `linux-arm64` support.
-- **Multi-pause `Diff` overlay verification:** Phase 0 verified first-pause
-  sparse `Diff` (`201.7 ms`, `205.1 MiB` allocated) and dual concurrent
-  restore; Phase 2 should validate repeated pause → resume → mutate → pause
-  cycles using `SEEK_DATA` overlay onto the cloned base `vm.mem`.
+  snapshot/restore with Kata `4.4.0` `Image`) still needs real hardware
+  verification before declaring `linux-arm64` production-ready.
+- **Windows 11 WSL2 live validation:** The provider targets WSL2 (`ext4`
+  storage, `nestedVirtualization=true`, `/dev/kvm` diagnostics), but end-to-end
+  testing on a real Windows 11 WSL2 host remains to be run.
 - **Guest-side SHA-256 verification during `vsock` unpack:** Since `OciClient`
   already verifies blob SHA-256 on the host, should `unpacker.rs` re-verify
   SHA-256 during Pass 1 (adding a `sha2` dependency to
   `local-sandbox-guest-agent`) for defense in depth?
-- **Unifying macOS OCI unpacking onto `vsock`:** Once two-pass `vsock`
-  unpacking is proven in production on Linux, should macOS migrate off
+- **Unifying macOS OCI unpacking onto `vsock`:** Now that two-pass `vsock`
+  unpacking is running in live KVM CI on Linux, should macOS migrate off
   `virtio-fs` so both platforms share a single unpacker transport?
-- **`runtime-lock.json` compatibility:** Since `runtime-lock.json` is embedded
-  in the daemon binary rather than user-authored, can `schema_version: 2`
-  replace `schema_version: 1` cleanly without dual-read code?
-- **GitHub Actions nested KVM availability:** Do standard `ubuntu-24.04`
-  GitHub-hosted runners expose `/dev/kvm` reliably enough for our KVM
-  qualification suite, or do we need larger or self-hosted runners?
 
 ## Future possibilities
 
