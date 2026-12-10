@@ -1,0 +1,167 @@
+name: OpenVMM Phase 0 build spike (Windows)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/openvmm-phase0-spike.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OPENVMM_VERSION: "v0.6.0"
+  OPENVMM_REPO: "https://github.com/microsoft/openvmm.git"
+  OPENVMM_COMMIT: "f5fbeb5b0eacb8540bdf2a7103d747e756260b65"
+  OPENVMM_VENDOR_URL: "https://github.com/microsoft/openvmm/releases/download/openvmm-v0.6.0/openvmm-0.6.0-vendor.tar.gz"
+  OPENVMM_VENDOR_SHA256: "4d29b406976d0d15c6711d2613361878208a33974b29380d49f4b00ba37eaa92"
+  PROTOC_URL: "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/protoc-37.0-win64.zip"
+  PROTOC_SHA256: "52c6d9c7e3172f1b4fdd4fe4701f6f743acd95a0cb8cbc8d780cf540ce98ec54"
+
+jobs:
+  build-x86_64:
+    name: Build OpenVMM v0.6.0 offline (windows-x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout local-sandbox
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Rust 1.97.0
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.97.0
+
+      - name: Fetch pinned OpenVMM source, vendor archive, and protoc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path work\openvmm, work\protoc, work\vendor-extract, dist | Out-Null
+
+          # 1. Exact OpenVMM commit checkout
+          git init work\openvmm
+          git -C work\openvmm remote add origin $env:OPENVMM_REPO
+          git -C work\openvmm fetch --depth 1 origin $env:OPENVMM_COMMIT
+          git -C work\openvmm checkout --detach FETCH_HEAD
+          $head = (git -C work\openvmm rev-parse HEAD).Trim()
+          if ($head -ne $env:OPENVMM_COMMIT) {
+            throw "Expected commit $env:OPENVMM_COMMIT, got $head"
+          }
+
+          # 2. Download and SHA-256 verify OpenVMM vendor archive
+          curl.exe -fsSL --retry 3 --retry-delay 5 $env:OPENVMM_VENDOR_URL -o work\vendor.tar.gz
+          $vendorHash = (Get-FileHash -Algorithm SHA256 work\vendor.tar.gz).Hash.ToLowerInvariant()
+          if ($vendorHash -ne $env:OPENVMM_VENDOR_SHA256) {
+            throw "Vendor SHA-256 mismatch: expected $env:OPENVMM_VENDOR_SHA256, got $vendorHash"
+          }
+          tar.exe -xzf work\vendor.tar.gz -C work\vendor-extract
+          Get-ChildItem work\vendor-extract | Format-Table Name, Mode
+
+          if (Test-Path work\vendor-extract\vendor) {
+            Move-Item work\vendor-extract\vendor work\openvmm\vendor
+          } else {
+            throw "Expected vendor/ directory inside openvmm-0.6.0-vendor.tar.gz"
+          }
+
+          # Wire vendored cargo_config into .cargo/config.toml
+          $vendorConfig = Get-ChildItem -Path work\vendor-extract -Filter "*config*" -File | Select-Object -First 1
+          if ($vendorConfig) {
+            Write-Host "Appending vendor config from $($vendorConfig.Name):"
+            Get-Content $vendorConfig.FullName
+            Add-Content -Path work\openvmm\.cargo\config.toml -Value "`n# --- Phase 0 vendored sources ---`n"
+            Get-Content $vendorConfig.FullName | Add-Content -Path work\openvmm\.cargo\config.toml
+          } else {
+            $fallback = @"
+
+          [source.crates-io]
+          replace-with = "vendored-sources"
+
+          [source.vendored-sources]
+          directory = "vendor"
+          "@
+            Add-Content -Path work\openvmm\.cargo\config.toml -Value $fallback
+          }
+
+          # 3. Download and SHA-256 verify pinned protoc
+          curl.exe -fsSL --retry 3 --retry-delay 5 $env:PROTOC_URL -o work\protoc.zip
+          $protocHash = (Get-FileHash -Algorithm SHA256 work\protoc.zip).Hash.ToLowerInvariant()
+          if ($protocHash -ne $env:PROTOC_SHA256) {
+            throw "protoc SHA-256 mismatch: expected $env:PROTOC_SHA256, got $protocHash"
+          }
+          Expand-Archive -Path work\protoc.zip -DestinationPath work\protoc -Force
+          & (Resolve-Path work\protoc\bin\protoc.exe) --version
+
+      - name: Build openvmm.exe offline with +crt-static
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PROTOC = (Resolve-Path work\protoc\bin\protoc.exe).Path
+          $env:PROTOC_INCLUDE = (Resolve-Path work\protoc\include).Path
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+
+          Push-Location work\openvmm
+          try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            cargo build --release --frozen --offline -p openvmm --no-default-features --features virt_whp
+            $sw.Stop()
+            Write-Host "Build succeeded in $($sw.Elapsed.ToString())"
+          } finally {
+            Pop-Location
+          }
+
+          Copy-Item work\openvmm\target\release\openvmm.exe dist\openvmm-windows-x86_64.exe
+
+      - name: Verify PE imports (dumpbin /dependents), sizes, and CLI flags
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path dist\openvmm-windows-x86_64.exe).Path
+          $sizeBytes = (Get-Item $exe).Length
+          $sha256 = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          Write-Host ("openvmm.exe size: {0:N0} bytes ({1:N2} MiB)" -f $sizeBytes, ($sizeBytes / 1MB))
+          Write-Host "openvmm.exe sha256: $sha256"
+
+          # Check zstd-compressed size (zstd is installed or available via tar --zstd)
+          if (Get-Command zstd.exe -ErrorAction SilentlyContinue) {
+            zstd.exe -19 --keep -f $exe -o dist\openvmm-windows-x86_64.exe.zst
+            $zstSize = (Get-Item dist\openvmm-windows-x86_64.exe.zst).Length
+            Write-Host ("openvmm.exe.zst (-19) size: {0:N0} bytes ({1:N2} MiB)" -f $zstSize, ($zstSize / 1MB))
+          }
+
+          # Locate dumpbin.exe via vswhere
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            throw "Could not locate dumpbin.exe under $vsPath"
+          }
+
+          $depsOutput = & $dumpbin /dependents $exe
+          $depsOutput | Out-File -Encoding utf8 dist\dumpbin-dependents.txt
+          $depsOutput | Write-Host
+
+          $dlls = $depsOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9._-]+\.dll$' }
+          Write-Host "Detected PE DLL imports:"
+          $dlls | ForEach-Object { Write-Host "  - $_" }
+
+          $forbidden = $dlls | Where-Object { $_ -match '^(VCRUNTIME|MSVCP|CONCRT|ucrtbased)' }
+          if ($forbidden) {
+            throw "Forbidden non-System32 CRT DLL imports detected: $($forbidden -join ', ')"
+          }
+
+          # Capture CLI --help to pin exact Phase 0/1 flags
+          & $exe --help | Out-File -Encoding utf8 dist\openvmm-help.txt
+          Write-Host "=== Selected OpenVMM CLI flags ==="
+          Select-String -Path dist\openvmm-help.txt -Pattern 'virtio-blk|virtio-vsock|com1|kernel|initrd|cmdline|memory|rpc|restore-snapshot' -Context 0,3
+
+      - name: Upload Phase 0 spike artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openvmm-v0.6.0-windows-x86_64
+          path: |
+            dist/openvmm-windows-x86_64.exe
+            dist/dumpbin-dependents.txt
+            dist/openvmm-help.txt
+          retention-days: 14
