@@ -556,6 +556,7 @@ fn open_regular_no_follow(path: &Path) -> Result<fs::File, ScbError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_test_dir(tag: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(&format!("scb-ca-test-{tag}-"))
