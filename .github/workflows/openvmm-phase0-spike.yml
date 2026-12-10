@@ -36,6 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path work\openvmm, work\protoc, work\vendor-extract, dist | Out-Null
 
           # 1. Exact OpenVMM commit checkout
@@ -95,12 +96,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTUP_TOOLCHAIN = "1.97.0"
           $env:PROTOC = (Resolve-Path work\protoc\bin\protoc.exe).Path
           $env:PROTOC_INCLUDE = (Resolve-Path work\protoc\include).Path
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
 
           Push-Location work\openvmm
           try {
+            rustc --version
+            cargo --version
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             cargo build --release --frozen --offline -p openvmm --no-default-features --features virt_whp
             $sw.Stop()
@@ -115,6 +120,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $exe = (Resolve-Path dist\openvmm-windows-x86_64.exe).Path
           $sizeBytes = (Get-Item $exe).Length
           $sha256 = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
