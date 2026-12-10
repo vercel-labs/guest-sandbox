@@ -15,6 +15,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Build and test local-sandbox-vz
         run: ./tools/local-sandbox-vz/test.sh
 
@@ -57,6 +63,7 @@ jobs:
           - local-sandbox-linux
           - local-sandbox-daemon
           - local-sandbox-cli
+          - local-sandbox-xtask
     steps:
       - name: Checkout
         uses: actions/checkout@v4

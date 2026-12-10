@@ -61,6 +61,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Build runner binary
         working-directory: tools/local-sandbox-vz
         env:
@@ -132,59 +138,8 @@ jobs:
             rcodesign_bin="$rcodesign_dir/rcodesign"
             "$rcodesign_bin" --version
 
-            SIGNING_DIR="$signing_dir" python3 - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          signing_dir = Path(os.environ["SIGNING_DIR"])
-
-          def write_private(path: Path, data: bytes) -> None:
-              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-              try:
-                  os.write(fd, data)
-              finally:
-                  os.close(fd)
-
-          p12 = base64.b64decode(os.environ["APPLE_CERT_DATA"].strip(), validate=True)
-          if not p12:
-              raise SystemExit("APPLE_CERT_DATA decoded to empty bytes")
-          write_private(signing_dir / "developer-id.p12", p12)
-          write_private(
-              signing_dir / "p12-password",
-              os.environ["APPLE_CERT_PASSWORD"].encode("utf-8"),
-          )
-
-          raw_api_key = os.environ["APPLE_API_KEY"].strip()
-          candidates = []
-          if raw_api_key:
-              candidates.append(raw_api_key)
-              try:
-                  candidates.append(base64.b64decode(raw_api_key).decode("utf-8"))
-              except Exception:
-                  pass
-          parsed_api_key = None
-          for candidate in candidates:
-              try:
-                  obj = json.loads(candidate)
-              except Exception:
-                  continue
-              if (
-                  isinstance(obj, dict)
-                  and all(
-                      isinstance(obj.get(field), str) and obj.get(field)
-                      for field in ("key_id", "issuer_id", "private_key")
-                  )
-              ):
-                  parsed_api_key = candidate
-                  break
-          if parsed_api_key is None:
-              raise SystemExit(
-                  "APPLE_API_KEY is not rcodesign JSON with key_id, issuer_id, and private_key"
-              )
-          write_private(signing_dir / "api-key.json", parsed_api_key.encode("utf-8"))
-          PY
+            cargo run --locked --manifest-path ../../Cargo.toml -p local-sandbox-xtask -- \
+              prepare-apple-signing --signing-dir "$signing_dir"
 
             cert_info="$("$rcodesign_bin" analyze-certificate \
               --p12-file "$signing_dir/developer-id.p12" \
@@ -262,16 +217,13 @@ jobs:
           chmod +x "$binary"
           version_json="$("$binary" --version-json)"
           echo "$version_json"
-          protocol_version="$(python3 -c '
-          import json, os, sys
-          data = json.load(sys.stdin)
-          assert data["protocol_version"] == 1, data
-          b = data["build"]
-          assert b["version"] == os.environ["VERSION"], b
-          assert b["build_key"] == os.environ["BUILD_KEY"], b
-          assert b["source_revision"] == os.environ["SOURCE_REVISION"], b
-          print(data["protocol_version"])
-          ' <<< "$version_json")"
+          protocol_version="$(
+            cargo run --locked -q --manifest-path ../../Cargo.toml -p local-sandbox-xtask -- \
+              verify-vz-version \
+              --version "$VERSION" \
+              --build-key "$BUILD_KEY" \
+              --source-revision "$SOURCE_REVISION" <<< "$version_json"
+          )"
           echo "protocol_version=$protocol_version" >> "$GITHUB_OUTPUT"
           ./test.sh --binary "$binary"
           shasum -a 256 "$binary" | awk '{print $1 "  local-sandbox-vz-darwin-arm64"}' \

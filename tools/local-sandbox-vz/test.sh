@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BINARY=""
 TMP_DIR=""
 
@@ -49,4 +50,5 @@ if [[ -z "$BINARY" ]]; then
   "$SCRIPT_DIR/build.sh" --output "$BINARY"
 fi
 
-python3 "$SCRIPT_DIR/tests/runner_test.py" "$BINARY"
+cargo run --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p local-sandbox-xtask -- \
+  test-vz-runner "$BINARY"

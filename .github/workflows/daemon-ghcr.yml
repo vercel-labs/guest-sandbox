@@ -30,13 +30,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
       - name: Compute identity
         id: identity
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)
           tree=$(git rev-parse 'HEAD^{tree}')
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/local-sandbox-daemon/Cargo.toml", "rb"))["package"]["version"])')
+          version=$(cargo run --locked -q -p local-sandbox-xtask -- crate-version crates/local-sandbox-daemon/Cargo.toml)
           build_key="v${version}-${commit:0:12}"
           {
             echo "build_key=$build_key"
@@ -112,7 +118,7 @@ jobs:
           set -euo pipefail
           cp LICENSE dist/LICENSE
           notices_file="THIRD_PARTY_NOTICES-${TARGET}.txt"
-          python3 scripts/generate-third-party-notices.py \
+          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices \
             --packages local-sandbox-daemon,local-sandbox-cli \
             --target "$RUST_TARGET" \
             --title "LOCAL-SANDBOX DAEMON AND CLI (${TARGET}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
