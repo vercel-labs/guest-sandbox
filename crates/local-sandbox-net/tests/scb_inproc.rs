@@ -1,6 +1,7 @@
-#![cfg(unix)]
 //! End-to-end in-process `ScbProxy` tests over a real `smoltcp` `AF_UNIX` `SOCK_DGRAM`
 //! socketpair with a guest-side `smoltcp` TCP/TLS/HTTP client.
+
+#![cfg(unix)]
 
 #![allow(missing_docs, clippy::too_many_lines)]
 

@@ -1,6 +1,7 @@
-#![cfg(unix)]
 //! Black-box contract tests for `SmoltcpNetworkManager` and `SmoltcpNetworkSession`
 //! against `local_sandbox_core::runtime::{NetworkManager, NetworkSession}`.
+
+#![cfg(unix)]
 
 #![allow(missing_docs, clippy::too_many_lines)]
 

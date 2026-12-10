@@ -1,5 +1,6 @@
-#![cfg(unix)]
 //! Gate 2 empirical challenger regression tests for `crates/local-sandbox-net`.
+
+#![cfg(unix)]
 
 #![allow(missing_docs, clippy::too_many_lines)]
 

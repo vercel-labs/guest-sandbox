@@ -1,8 +1,9 @@
-#![cfg(unix)]
 //! In-process `SmoltcpNetworkManager` + `ManagedSandboxProvider` + `DaemonState`
 //! end-to-end integration test exercising zero-helper pure-Rust networking,
 //! direct `embedded_scb_proxy` binding, `0600` CA persistence outside `runtime_dir`,
 //! Stage B credential substitution, and fail-closed grant revocation.
+
+#![cfg(unix)]
 
 use axum::{
     body::Body,
