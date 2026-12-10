@@ -55,102 +55,135 @@ pub fn bind_vsock_frame_listener(
 ) -> NetResult<(StdLocalListener, PathBuf)> {
     #[cfg(unix)]
     {
-        let path_guard = prepare_unix_socket_path(dir, file_name)
-            .map_err(|err| NetError::InvalidInput(err.to_string()))?;
-        let target_path = path_guard.target_path().to_path_buf();
-
-        match fs::symlink_metadata(&target_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(NetError::InvalidInput(format!(
-                        "refusing to bind vsock frame listener over symlink '{}'",
-                        target_path.display()
-                    )));
-                }
-                fs::remove_file(&target_path).map_err(|err| {
-                    NetError::Backend(format!(
-                        "remove stale vsock frame listener '{}': {err}",
-                        target_path.display()
-                    ))
-                })?;
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(NetError::Backend(format!(
-                    "inspect vsock frame listener path '{}': {err}",
-                    target_path.display()
-                )));
-            }
-        }
-
-        let listener = StdLocalListener::bind(path_guard.bind_path()).map_err(|err| {
-            NetError::Backend(format!(
-                "bind vsock frame listener '{}' (via '{}'): {err}",
-                target_path.display(),
-                path_guard.bind_path().display()
-            ))
-        })?;
-
-        if let Err(err) =
-            fs::set_permissions(path_guard.bind_path(), fs::Permissions::from_mode(0o600))
-        {
-            drop(listener);
-            let _ = fs::remove_file(&target_path);
-            return Err(NetError::Backend(format!(
-                "chmod 0600 vsock frame listener '{}': {err}",
-                target_path.display()
-            )));
-        }
-
-        // `bind()` already created and bound the socket inode inside `dir`; dropping `path_guard`
-        // immediately removes any temporary `0700` short-symlink directory.
-        drop(path_guard);
-        Ok((listener, target_path))
+        bind_vsock_frame_listener_unix(dir, file_name)
     }
 
     #[cfg(windows)]
     {
-        use std::path::Component;
-        if file_name.is_empty()
-            || file_name == "."
-            || file_name == ".."
-            || file_name.contains(['/', '\\', '\0'])
-        {
-            return Err(NetError::InvalidInput(format!(
-                "invalid vsock socket filename '{file_name}'"
-            )));
-        }
-        if dir.as_os_str().is_empty()
-            || dir
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(NetError::InvalidInput(format!(
-                "invalid vsock socket directory '{}'",
-                dir.display()
-            )));
-        }
-        let target_path = dir.join(file_name);
-        validate_unix_socket_path(&target_path)
-            .map_err(|err| NetError::InvalidInput(err.to_string()))?;
-        local_sandbox_win32::remove_stale_unix_socket(&target_path).map_err(|err| {
-            if err.kind() == io::ErrorKind::InvalidInput {
-                NetError::InvalidInput(err.to_string())
-            } else {
+        bind_vsock_frame_listener_windows(dir, file_name)
+    }
+}
+
+#[cfg(unix)]
+fn bind_vsock_frame_listener_unix(
+    dir: &Path,
+    file_name: &str,
+) -> NetResult<(StdLocalListener, PathBuf)> {
+    let path_guard = prepare_unix_socket_path(dir, file_name)
+        .map_err(|err| NetError::InvalidInput(err.to_string()))?;
+    let target_path = path_guard.target_path().to_path_buf();
+
+    match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(NetError::InvalidInput(format!(
+                    "refusing to bind vsock frame listener over symlink '{}'",
+                    target_path.display()
+                )));
+            }
+            fs::remove_file(&target_path).map_err(|err| {
                 NetError::Backend(format!(
                     "remove stale vsock frame listener '{}': {err}",
                     target_path.display()
                 ))
-            }
-        })?;
-        let listener = StdLocalListener::bind(&target_path).map_err(|err| {
+            })?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(NetError::Backend(format!(
+                "inspect vsock frame listener path '{}': {err}",
+                target_path.display()
+            )));
+        }
+    }
+
+    let listener = StdLocalListener::bind(path_guard.bind_path()).map_err(|err| {
+        NetError::Backend(format!(
+            "bind vsock frame listener '{}' (via '{}'): {err}",
+            target_path.display(),
+            path_guard.bind_path().display()
+        ))
+    })?;
+
+    if let Err(err) = fs::set_permissions(path_guard.bind_path(), fs::Permissions::from_mode(0o600))
+    {
+        drop(listener);
+        let _ = fs::remove_file(&target_path);
+        return Err(NetError::Backend(format!(
+            "chmod 0600 vsock frame listener '{}': {err}",
+            target_path.display()
+        )));
+    }
+
+    // `bind()` already created and bound the socket inode inside `dir`; dropping `path_guard`
+    // immediately removes any temporary `0700` short-symlink directory.
+    drop(path_guard);
+    Ok((listener, target_path))
+}
+
+#[cfg(windows)]
+fn bind_vsock_frame_listener_windows(
+    dir: &Path,
+    file_name: &str,
+) -> NetResult<(StdLocalListener, PathBuf)> {
+    use std::path::Component;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(NetError::InvalidInput(format!(
+            "invalid vsock socket filename '{file_name}'"
+        )));
+    }
+    if dir.as_os_str().is_empty()
+        || dir
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(NetError::InvalidInput(format!(
+            "invalid vsock socket directory '{}'",
+            dir.display()
+        )));
+    }
+    let target_path = dir.join(file_name);
+    validate_unix_socket_path(&target_path)
+        .map_err(|err| NetError::InvalidInput(err.to_string()))?;
+    local_sandbox_win32::verify_dir_owner_only(dir).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            NetError::InvalidInput(err.to_string())
+        } else {
             NetError::Backend(format!(
-                "bind vsock frame listener '{}': {err}",
+                "verify vsock socket directory '{}': {err}",
+                dir.display()
+            ))
+        }
+    })?;
+    local_sandbox_win32::remove_stale_unix_socket(&target_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            NetError::InvalidInput(err.to_string())
+        } else {
+            NetError::Backend(format!(
+                "remove stale vsock frame listener '{}': {err}",
                 target_path.display()
             ))
-        })?;
-        Ok((listener, target_path))
+        }
+    })?;
+    let listener = StdLocalListener::bind(&target_path).map_err(|err| {
+        NetError::Backend(format!(
+            "bind vsock frame listener '{}': {err}",
+            target_path.display()
+        ))
+    })?;
+    if let Err(err) = local_sandbox_win32::set_unix_socket_owner_only(&target_path) {
+        drop(listener);
+        let _ = local_sandbox_win32::remove_stale_unix_socket(&target_path);
+        return Err(NetError::Backend(format!(
+            "restrict vsock frame listener DACL '{}': {err}",
+            target_path.display()
+        )));
     }
+    Ok((listener, target_path))
 }
 
 /// Cancel-safe, single-active-stream Layer-2 Ethernet tap backed by a host `LocalListener`.
@@ -593,11 +626,26 @@ mod tests {
         frame
     }
 
+    fn owner_only_test_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let sock_dir = dir.path().join("sock");
+            local_sandbox_win32::create_dir_owner_only(&sock_dir).unwrap();
+            (dir, sock_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            let sock_dir = dir.path().to_path_buf();
+            (dir, sock_dir)
+        }
+    }
+
     #[tokio::test]
     async fn vsock_frame_tap_is_cancel_safe_across_select_with_split_frames() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
@@ -648,9 +696,9 @@ mod tests {
 
     #[tokio::test]
     async fn vsock_frame_tap_enforces_single_active_stream_and_recovers_after_eof() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
@@ -716,9 +764,9 @@ mod tests {
 
     #[tokio::test]
     async fn vsock_frame_tap_closes_stream_on_invalid_length_and_accepts_reconnect() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
@@ -746,9 +794,9 @@ mod tests {
 
     #[tokio::test]
     async fn net_backend_serves_icmp_round_trip_over_vsock_frame_tap() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
 
         let policies = Arc::new(PolicyStore::new());
         let backend = NetBackend::new(policies, NetOptions::default()).unwrap();
@@ -824,5 +872,25 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bind_vsock_frame_listener_rejects_non_owner_only_dir() {
+        let (_dir, sock_dir) = owner_only_test_dir();
+        let status = std::process::Command::new("icacls")
+            .arg(&sock_dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .status()
+            .expect("run icacls to broaden DACL");
+        assert!(status.success(), "icacls grant failed: {status}");
+
+        let err = bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025")
+            .expect_err("must reject directory readable by BUILTIN\\Users");
+        assert!(
+            matches!(err, NetError::Backend(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(!sock_dir.join("vsock.sock_1025").exists());
     }
 }

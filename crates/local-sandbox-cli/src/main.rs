@@ -798,7 +798,7 @@ fn parse_cli_architecture(raw: Option<&str>) -> anyhow::Result<Option<SandboxArc
 }
 
 #[allow(clippy::cast_precision_loss)]
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn format_bytes_human(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;

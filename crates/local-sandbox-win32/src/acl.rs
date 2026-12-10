@@ -14,8 +14,9 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SetEntriesInAclW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
@@ -23,15 +24,15 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorDacl, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
     DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
-    TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, CREATE_NEW,
     FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
-    OPEN_EXISTING, READ_CONTROL,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, IO_REPARSE_TAG_AF_UNIX,
@@ -188,7 +189,7 @@ fn well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> io::Result<[u64; SID_WORDS]>
 
 struct OwnerSecurityDescriptor {
     _allowlist: OwnerAllowlist,
-    _dacl_guard: LocalAllocGuard,
+    dacl_guard: LocalAllocGuard,
     descriptor: SECURITY_DESCRIPTOR,
 }
 
@@ -274,9 +275,13 @@ impl OwnerSecurityDescriptor {
 
         Ok(Self {
             _allowlist: allowlist,
-            _dacl_guard: dacl_guard,
+            dacl_guard,
             descriptor,
         })
+    }
+
+    fn dacl_ptr(&self) -> *const ACL {
+        self.dacl_guard.0.cast::<ACL>().cast_const()
     }
 
     fn with_security_attributes<R>(&self, f: impl FnOnce(&SECURITY_ATTRIBUTES) -> R) -> R {
@@ -843,6 +848,75 @@ pub fn remove_stale_unix_socket(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Apply and verify a protected owner-only NTFS DACL (`{TokenUser, SYSTEM,
+/// BuiltinAdministrators}`) on an existing Windows `AF_UNIX` socket file
+/// (`IO_REPARSE_TAG_AF_UNIX`) via an open reparse-point handle.
+///
+/// Rejects directories, regular files, symlinks, and mount points without
+/// modifying their ACLs.
+pub fn set_unix_socket_owner_only(path: &Path) -> io::Result<()> {
+    let wide = wide_null(path)?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT`
+    // opens the AF_UNIX reparse point itself without traversing symlinks.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` succeeded and returned an owned valid handle.
+    #[allow(unsafe_code)]
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+    let info = query_attribute_tag(owned.as_raw_handle())?;
+    if (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        || info.ReparseTag != IO_REPARSE_TAG_AF_UNIX
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to set ACL on non-AF_UNIX path '{}' (attributes={:#x}, reparse_tag={:#x})",
+                path.display(),
+                info.FileAttributes,
+                info.ReparseTag
+            ),
+        ));
+    }
+
+    let sd = OwnerSecurityDescriptor::new(NO_INHERITANCE)?;
+    // SAFETY: `owned` is a valid file handle with `WRITE_DAC` and `sd.dacl_ptr()`
+    // points to a valid `ACL` kept alive by `sd` across the call.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        SetSecurityInfo(
+            owned.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            sd.dacl_ptr(),
+            null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(status).unwrap_or(5),
+        ));
+    }
+
+    verify_handle_dacl_owner_only(owned.as_raw_handle(), path)
 }
 
 #[cfg(test)]

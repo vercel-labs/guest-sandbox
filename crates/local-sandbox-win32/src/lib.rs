@@ -28,7 +28,8 @@ mod sparse;
 pub use acl::{
     create_dir_all_owner_only, create_dir_owner_only, create_file_owner_only,
     open_file_verified_owner_only, open_or_create_lock_file_owner_only, open_regular_file_nofollow,
-    reject_symlink_or_mount_point, remove_stale_unix_socket, verify_dir_owner_only,
+    reject_symlink_or_mount_point, remove_stale_unix_socket, set_unix_socket_owner_only,
+    verify_dir_owner_only,
 };
 #[cfg(windows)]
 pub use path::{rename_with_retry, strip_verbatim_prefix};

@@ -767,13 +767,22 @@ fn prepare_reactor_transport(
                     Some(sandbox_sock_dir),
                 )
             } else {
-                if !runtime_dir.as_os_str().is_empty() && !runtime_dir.exists() {
-                    fs::create_dir_all(runtime_dir).map_err(|err| {
-                        SandboxError::provider(format!(
-                            "create runtime directory '{}': {err}",
-                            runtime_dir.display()
-                        ))
-                    })?;
+                #[cfg(windows)]
+                {
+                    if !runtime_dir.as_os_str().is_empty() {
+                        create_owner_only_socket_dir(runtime_dir)?;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if !runtime_dir.as_os_str().is_empty() && !runtime_dir.exists() {
+                        fs::create_dir_all(runtime_dir).map_err(|err| {
+                            SandboxError::provider(format!(
+                                "create runtime directory '{}': {err}",
+                                runtime_dir.display()
+                            ))
+                        })?;
+                    }
                 }
                 (
                     runtime_dir.to_path_buf(),
@@ -1657,5 +1666,36 @@ mod tests {
             Path::new(r"C:\Foo\Bar"),
             Path::new(r"c:\foo\bar"),
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vsock_frames_existing_runtime_dir_rejects_non_owner_only_dacl() {
+        let base = tempfile::tempdir().unwrap();
+        let runtime_dir = base.path().join("shared-rt");
+        local_sandbox_win32::create_dir_owner_only(&runtime_dir).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&runtime_dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .status()
+            .expect("run icacls to broaden DACL");
+        assert!(status.success(), "icacls grant failed: {status}");
+
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT),
+            ..SmoltcpNetworkConfig::default()
+        });
+        let err = mgr
+            .start_with_options(SandboxId::new(), &runtime_dir, None, false)
+            .expect_err("must reject existing runtime_dir with broadened DACL");
+        assert!(
+            matches!(err, SandboxError::Provider { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(!runtime_dir
+            .join(format!(
+                "{DEFAULT_VSOCK_SOCKET_NAME}_{DEFAULT_VSOCK_FRAMES_PORT}"
+            ))
+            .exists());
     }
 }
