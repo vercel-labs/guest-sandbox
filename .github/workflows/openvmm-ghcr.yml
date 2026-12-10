@@ -395,6 +395,8 @@ jobs:
 
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push --registry-config "$HOME/.docker/config.json" "$reference" \
+            --format json \
+            --export-manifest ../pushed-manifest.json \
             --artifact-type application/vnd.vercel.local-sandbox.openvmm.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
@@ -403,22 +405,15 @@ jobs:
             --annotation "org.vercel.local-sandbox.build-key=$BUILD_KEY" \
             "openvmm-windows-x86_64.exe.zst:application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd" \
             "LICENSE:text/plain; charset=utf-8" \
-            "THIRD_PARTY_NOTICES.txt:text/plain; charset=utf-8"
+            "THIRD_PARTY_NOTICES.txt:text/plain; charset=utf-8" \
+            > ../push-result.json
 
-          digest=$(oras manifest fetch --registry-config "$HOME/.docker/config.json" --descriptor "$reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' ../push-result.json)
+          exported_digest="sha256:$(sha256sum ../pushed-manifest.json | cut -d' ' -f1)"
+          test "$digest" = "$exported_digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          subject-name: ${{ inputs.oci_repository }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
-      - name: Pull with workflow credentials and verify artifacts
-        env:
-          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+      - name: Pull by immutable digest and verify artifacts before attestation
         run: |
           set -euo pipefail
           mkdir verify
@@ -444,6 +439,22 @@ jobs:
 
           test -s verify/THIRD_PARTY_NOTICES.txt
           test "$(sha256sum verify/THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)" = "$notices_sha"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ inputs.oci_repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Write runtime-lock.json summary
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+        run: |
+          set -euo pipefail
+          compressed_sha=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          compressed_size=$(jq -er '.compressed_size' dist/build-metadata.json)
+          uncompressed_sha=$(jq -er '.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          uncompressed_size=$(jq -er '.uncompressed_size' dist/build-metadata.json)
 
           snippet=$(jq -n \
             --arg reference "$DIGEST_REFERENCE" \
