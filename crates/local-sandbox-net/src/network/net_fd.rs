@@ -2,6 +2,7 @@
 //! and runt-frame filtering.
 
 use crate::error::{NetError, NetResult};
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};

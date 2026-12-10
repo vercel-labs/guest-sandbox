@@ -59,7 +59,7 @@ pub fn sha256_file_hex(path: &Path) -> OciResult<String> {
 pub fn open_regular_nofollow(path: &Path) -> OciResult<File> {
     #[cfg(windows)]
     {
-        return local_sandbox_win32::open_regular_file_nofollow(path).map_err(OciError::Io);
+        local_sandbox_win32::open_regular_file_nofollow(path).map_err(OciError::Io)
     }
     #[cfg(not(windows))]
     {

@@ -565,15 +565,22 @@ mod tests {
     fn resolves_connection_from_runtime_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("runtime.json");
-        std::fs::write(
-            &cfg_path,
-            r#"{"endpoint":"http://127.0.0.1:4567","token":"tok-123"}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
+        let payload = br#"{"endpoint":"http://127.0.0.1:4567","token":"tok-123"}"#;
+        #[cfg(windows)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            use std::io::Write as _;
+            let mut f = local_sandbox_win32::create_file_owner_only(&cfg_path).unwrap();
+            f.write_all(payload).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(&cfg_path, payload).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
         }
 
         let conn = resolve_connection(None, None, Some(&cfg_path)).unwrap();
