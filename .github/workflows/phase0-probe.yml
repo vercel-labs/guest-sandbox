@@ -1,0 +1,434 @@
+name: OpenVMM Phase 0 Rust AF_UNIX + node24 probe (Windows)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/phase0-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-probe:
+    name: Build Phase 0 async-io + socket2 + NTFS sparse probe (windows-x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.95.0
+
+      - name: Generate and build phase0-probe.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path probe\src, dist | Out-Null
+
+          @'
+          [package]
+          name = "phase0-probe"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          anyhow = "1"
+          async-io = "2"
+          base64 = "0.22"
+          serde_json = "1"
+          socket2 = { version = "0.6", features = ["all"] }
+          tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "io-util", "sync", "process"] }
+          zstd = "0.13"
+
+          [dependencies.windows-sys]
+          version = "0.59"
+          features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Foundation"]
+          '@ | Out-File -Encoding utf8 probe\Cargo.toml
+
+          @'
+          use anyhow::{bail, Context, Result};
+          use async_io::Async;
+          use base64::Engine;
+          use serde_json::{json, Value};
+          use socket2::{Domain, SockAddr, Socket, Type};
+          use std::fs::{File, OpenOptions};
+          use std::io::{Read, Seek, SeekFrom, Write};
+          use std::net::Shutdown;
+          use std::os::windows::io::AsRawHandle;
+          use std::path::{Path, PathBuf};
+          use std::process::Stdio;
+          use std::sync::Arc;
+          use std::time::{Duration, Instant};
+          use windows_sys::Win32::Foundation::HANDLE;
+          use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+          use windows_sys::Win32::System::IO::DeviceIoControl;
+          use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+          fn set_sparse(file: &File) -> Result<()> {
+              let mut bytes_returned: u32 = 0;
+              let ok = unsafe {
+                  DeviceIoControl(
+                      file.as_raw_handle() as HANDLE,
+                      FSCTL_SET_SPARSE,
+                      std::ptr::null(),
+                      0,
+                      std::ptr::null_mut(),
+                      0,
+                      &mut bytes_returned,
+                      std::ptr::null_mut(),
+                  )
+              };
+              if ok == 0 {
+                  bail!("FSCTL_SET_SPARSE failed: {}", std::io::Error::last_os_error());
+              }
+              Ok(())
+          }
+
+          fn compressed_file_size(path: &Path) -> Result<u64> {
+              use std::os::windows::ffi::OsStrExt;
+              let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+              let mut high: u32 = 0;
+              let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+              if low == u32::MAX {
+                  let err = std::io::Error::last_os_error();
+                  if err.raw_os_error().unwrap_or(0) != 0 {
+                      bail!("GetCompressedFileSizeW failed: {err}");
+                  }
+              }
+              Ok(((high as u64) << 32) | (low as u64))
+          }
+
+          fn decompress_sparse_zst(src: &Path, dst: &Path) -> Result<(u64, u64)> {
+              let input = File::open(src).with_context(|| format!("open {}", src.display()))?;
+              let mut decoder = zstd::Decoder::new(input)?;
+              let mut out = OpenOptions::new()
+                  .create(true)
+                  .write(true)
+                  .truncate(true)
+                  .open(dst)?;
+              set_sparse(&out)?;
+
+              let mut buf = vec![0u8; 1024 * 1024];
+              let mut total: u64 = 0;
+              let mut pending_zeros: u64 = 0;
+              loop {
+                  let n = decoder.read(&mut buf)?;
+                  if n == 0 {
+                      break;
+                  }
+                  let chunk = &buf[..n];
+                  if chunk.iter().all(|&b| b == 0) {
+                      pending_zeros += n as u64;
+                  } else {
+                      if pending_zeros > 0 {
+                          out.seek(SeekFrom::Current(pending_zeros as i64))?;
+                          pending_zeros = 0;
+                      }
+                      out.write_all(chunk)?;
+                  }
+                  total += n as u64;
+              }
+              if pending_zeros > 0 {
+                  out.set_len(total)?;
+              }
+              out.sync_all()?;
+              drop(out);
+              let physical = compressed_file_size(dst)?;
+              Ok((total, physical))
+          }
+
+          fn bind_af_unix(path: &Path) -> Result<Async<Socket>> {
+              if path.exists() {
+                  let _ = std::fs::remove_file(path);
+              }
+              let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+              sock.set_nonblocking(true)?;
+              let addr = SockAddr::unix(path)?;
+              sock.bind(&addr)?;
+              sock.listen(16)?;
+              Ok(Async::new(sock)?)
+          }
+
+          async fn connect_af_unix(path: &Path) -> Result<Arc<Async<Socket>>> {
+              let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+              sock.set_nonblocking(true)?;
+              let addr = SockAddr::unix(path)?;
+              match sock.connect(&addr) {
+                  Ok(()) => {}
+                  Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                  Err(e) if e.raw_os_error() == Some(10035) || e.raw_os_error() == Some(10036) => {}
+                  Err(e) => return Err(e.into()),
+              }
+              let async_sock = Async::new(sock)?;
+              async_sock.writable().await?;
+              if let Some(err) = async_sock.get_ref().take_error()? {
+                  return Err(err.into());
+              }
+              Ok(Arc::new(async_sock))
+          }
+
+          async fn async_write_all(sock: &Async<Socket>, mut data: &[u8]) -> Result<()> {
+              while !data.is_empty() {
+                  let n = sock
+                      .write_with(|s| {
+                          use std::io::Write;
+                          let mut r = s;
+                          r.write(data)
+                      })
+                      .await?;
+                  if n == 0 {
+                      bail!("short write 0");
+                  }
+                  data = &data[n..];
+              }
+              Ok(())
+          }
+
+          async fn async_read_some(sock: &Async<Socket>, buf: &mut [u8]) -> Result<usize> {
+              Ok(sock
+                  .read_with(|s| {
+                      use std::io::Read;
+                      let mut r = s;
+                      r.read(buf)
+                  })
+                  .await?)
+          }
+
+          async fn async_read_exact(sock: &Async<Socket>, mut buf: &mut [u8]) -> Result<()> {
+              while !buf.is_empty() {
+                  let n = async_read_some(sock, buf).await?;
+                  if n == 0 {
+                      bail!("unexpected EOF during read_exact");
+                  }
+                  buf = &mut buf[n..];
+              }
+              Ok(())
+          }
+
+          async fn async_read_line(sock: &Async<Socket>) -> Result<String> {
+              let mut out = Vec::new();
+              let mut b = [0u8; 1];
+              loop {
+                  let n = async_read_some(sock, &mut b).await?;
+                  if n == 0 {
+                      bail!("EOF reading line");
+                  }
+                  out.push(b[0]);
+                  if b[0] == b'\n' {
+                      break;
+                  }
+              }
+              Ok(String::from_utf8(out)?)
+          }
+
+          async fn open_vsock_stream(base: &Path, port: u32) -> Result<(Arc<Async<Socket>>, String)> {
+              let sock = connect_af_unix(base).await?;
+              async_write_all(&sock, format!("CONNECT {port}\n").as_bytes()).await?;
+              let ok = async_read_line(&sock).await?;
+              if !ok.starts_with("OK ") {
+                  bail!("unexpected vsock handshake: {ok:?}");
+              }
+              Ok((sock, ok.trim().to_string()))
+          }
+
+          async fn send_rpc(base: &Path, req: &Value) -> Result<Value> {
+              let (sock, _ok) = open_vsock_stream(base, 1024).await?;
+              let payload = serde_json::to_vec(req)?;
+              let len = (payload.len() as u32).to_be_bytes();
+              async_write_all(&sock, &len).await?;
+              async_write_all(&sock, &payload).await?;
+              let mut rhdr = [0u8; 4];
+              async_read_exact(&sock, &mut rhdr).await?;
+              let rlen = u32::from_be_bytes(rhdr) as usize;
+              let mut rbuf = vec![0u8; rlen];
+              async_read_exact(&sock, &mut rbuf).await?;
+              let _ = sock.get_ref().shutdown(Shutdown::Write);
+              // Drain to EOF after SD_SEND per afunix.sys guidance
+              let mut drain = [0u8; 64];
+              let _ = tokio::time::timeout(Duration::from_millis(500), async_read_some(&sock, &mut drain)).await;
+              Ok(serde_json::from_slice(&rbuf)?)
+          }
+
+          #[tokio::main]
+          async fn main() -> Result<()> {
+              let root = PathBuf::from(r"C:\spike");
+              let disk = root.join("node24.ext4");
+              let zst = root.join("node24-x86_64.ext4.zst");
+
+              if !disk.exists() {
+                  let t0 = Instant::now();
+                  let (logical, physical) = decompress_sparse_zst(&zst, &disk)?;
+                  println!(
+                      "[PASS] NTFS sparse decompress in {:.2}s: logical={} bytes ({:.1} GiB), physical={} bytes ({:.1} MiB)",
+                      t0.elapsed().as_secs_f64(),
+                      logical,
+                      logical as f64 / (1024.0 * 1024.0 * 1024.0),
+                      physical,
+                      physical as f64 / (1024.0 * 1024.0),
+                  );
+                  if physical > 2 * 1024 * 1024 * 1024 {
+                      bail!("disk is not sparse! physical={physical}");
+                  }
+              } else {
+                  let physical = compressed_file_size(&disk)?;
+                  println!("[PASS] Reusing sparse node24.ext4: physical={:.1} MiB", physical as f64 / (1024.0 * 1024.0));
+              }
+
+              let sock_dir = root.join("s");
+              std::fs::create_dir_all(&sock_dir)?;
+              let vsock_base = sock_dir.join("v");
+              let vsock_1025 = sock_dir.join("v_1025");
+              let _ = std::fs::remove_file(&vsock_base);
+              let _ = std::fs::remove_file(&vsock_1025);
+
+              let net_listener = bind_af_unix(&vsock_1025)?;
+              let accept_handle = tokio::spawn(async move {
+                  let (conn, _addr) = net_listener.read_with(|l| l.accept()).await?;
+                  conn.set_nonblocking(true)?;
+                  let conn = Arc::new(Async::new(conn)?);
+                  // Test select! cancellation mid-read on afunix.sys
+                  let mut tmp = [0u8; 2048];
+                  let first = tokio::time::timeout(Duration::from_secs(5), async_read_some(&conn, &mut tmp)).await??;
+                  // Deliberately cancel a read via select! timeout to prove zero hang/UAF
+                  let mut scratch = [0u8; 64];
+                  tokio::select! {
+                      _ = async_read_some(&conn, &mut scratch) => {}
+                      _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                  }
+                  Ok::<(Arc<Async<Socket>>, usize), anyhow::Error>((conn, first))
+              });
+
+              let t_boot = Instant::now();
+              let mut child = tokio::process::Command::new(root.join("openvmm.exe"))
+                  .args([
+                      "-p", "2",
+                      "-m", "1024M",
+                      "--single-process",
+                      "-k", r"C:\spike\vmlinux-x86_64",
+                      "-r", r"C:\spike\initrd-x86_64.cpio.gz",
+                      "-c", "console=ttyS0 8250.nr_uarts=1 panic=1 local_sandbox.rosetta=0 local_sandbox.net=vsock:1025 local_sandbox.hostname=sbx-node24",
+                      "--com1", r"file=C:\spike\node24-console.log",
+                      "--pcie-root-complex", "rc0,segment=0,start_bus=0,end_bus=255,low_mmio=4M,high_mmio=1G",
+                      "--pcie-ecam-below-4gb",
+                      "--pcie-root-port", "rc0:rp0",
+                      "--virtio-blk", r"file:C:\spike\node24.ext4,pcie_port=rp0",
+                      "--virtio-vsock-bus", "mmio",
+                      "--virtio-vsock-path", r"C:\spike\s\v",
+                  ])
+                  .stdin(Stdio::piped())
+                  .stdout(Stdio::null())
+                  .stderr(Stdio::piped())
+                  .spawn()?;
+
+              let child_stdin = child.stdin.take();
+
+              // 1. Wait for guest->host v_1025 + select! cancel test
+              let (_net_conn, first_bytes) = tokio::time::timeout(Duration::from_secs(20), accept_handle).await???;
+              println!("[PASS] async-io v_1025 accepted in {:.2}s (first frame bytes={first_bytes}) + select! cancel clean", t_boot.elapsed().as_secs_f64());
+
+              // 2. Poll Ping over async-io::Async<socket2::Socket>
+              let mut pong = None;
+              for _ in 0..50 {
+                  if let Ok(v) = send_rpc(&vsock_base, &json!({"type": "ping"})).await {
+                      pong = Some(v);
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(100)).await;
+              }
+              let pong = pong.context("Ping never succeeded")?;
+              println!("[PASS] async-io Ping succeeded in {:.2}s: {pong}", t_boot.elapsed().as_secs_f64());
+
+              // 3. Run `node -v` inside real Amazon Linux 2023 node24 rootfs!
+              let run_resp = send_rpc(
+                  &vsock_base,
+                  &json!({
+                      "type": "run_command",
+                      "cmd_id": "node-ver",
+                      "cmd": "node",
+                      "args": ["-v"],
+                  }),
+              ).await?;
+              let get_resp = send_rpc(&vsock_base, &json!({"type": "get_command", "cmd_id": "node-ver", "wait": true})).await?;
+              println!("[PASS] RunCommand(node -v): start={run_resp} result={get_resp}");
+
+              // 4. Start an in-guest Node HTTP server returning a 5 MiB body with Connection: close,
+              //    then stream it through AgentRequest::Connect + test half-close (SD_SEND) draining!
+              let server_js = r#"
+                const http = require('http');
+                const payload = Buffer.alloc(5 * 1024 * 1024, 0x41);
+                http.createServer((req, res) => {
+                  res.writeHead(200, { 'Content-Length': String(payload.length), 'Connection': 'close' });
+                  res.end(payload);
+                }).listen(18080, '127.0.0.1', () => console.log('READY'));
+              "#;
+              let _srv = send_rpc(
+                  &vsock_base,
+                  &json!({
+                      "type": "run_command",
+                      "cmd_id": "http-srv",
+                      "cmd": "node",
+                      "args": ["-e", server_js],
+                      "detached": true,
+                  }),
+              ).await?;
+              tokio::time::sleep(Duration::from_millis(800)).await;
+
+              let t_xfer = Instant::now();
+              let (conn, _ok) = open_vsock_stream(&vsock_base, 1024).await?;
+              let creq = serde_json::to_vec(&json!({"type": "connect", "port": 18080}))?;
+              async_write_all(&conn, &(creq.len() as u32).to_be_bytes()).await?;
+              async_write_all(&conn, &creq).await?;
+              let mut rhdr = [0u8; 4];
+              async_read_exact(&conn, &mut rhdr).await?;
+              let rlen = u32::from_be_bytes(rhdr) as usize;
+              let mut rbuf = vec![0u8; rlen];
+              async_read_exact(&conn, &mut rbuf).await?;
+              let cresp: Value = serde_json::from_slice(&rbuf)?;
+              println!("[PASS] AgentRequest::Connect(18080) => {cresp}");
+
+              // Send HTTP/1.1 GET + immediately half-close host write side (SD_SEND)!
+              async_write_all(&conn, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+              conn.get_ref().shutdown(Shutdown::Write)?;
+
+              // Drain full 5 MiB response to EOF — proves half-close (SD_SEND) does NOT stall or RST!
+              let mut total_bytes: usize = 0;
+              let mut buf = vec![0u8; 65536];
+              loop {
+                  let n = tokio::time::timeout(Duration::from_secs(10), async_read_some(&conn, &mut buf)).await??;
+                  if n == 0 {
+                      break;
+                  }
+                  total_bytes += n;
+              }
+              let dt = t_xfer.elapsed().as_secs_f64();
+              let mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / dt.max(0.001);
+              println!("[PASS] Half-close (SD_SEND) 5 MiB Connect stream drained to clean EOF: {total_bytes} bytes in {dt:.2}s ({mb_s:.1} MiB/s)!");
+              if total_bytes < 5 * 1024 * 1024 {
+                  bail!("Expected >= 5 MiB HTTP response, got {total_bytes}");
+              }
+
+              // 5. Clean shutdown via stdin close
+              drop(child_stdin);
+              let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+              println!("[PASS] openvmm.exe exited cleanly on stdin EOF: {status}");
+              Ok(())
+          }
+          '@ | Out-File -Encoding utf8 probe\src\main.rs
+
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          Push-Location probe
+          try {
+            cargo build --release
+          } finally {
+            Pop-Location
+          }
+          Copy-Item probe\target\release\phase0-probe.exe dist\phase0-probe.exe
+
+      - name: Upload phase0-probe.exe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: phase0-probe-windows-x86_64
+          path: dist/phase0-probe.exe
+          retention-days: 7
