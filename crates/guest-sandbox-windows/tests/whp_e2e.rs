@@ -677,13 +677,15 @@ srv.listen(8080, "127.0.0.1");
         eth0_out.contains("host-echo:GET /ping-whp HTTP/1.1"),
         "unexpected host echo output: {eth0_out}"
     );
+    // `egress_ca_keypair_path` is only persisted for `persistent: "processes"` (RAM snapshot
+    // restore); cold-boot `persistent: true` generates a fresh ephemeral CA per boot.
     assert!(
         provider
             .egress_ca_keypair_path(sandbox.id)
             .await
             .expect("egress_ca_keypair_path")
-            .is_some(),
-        "persistent sandbox must persist egress CA keypair"
+            .is_none(),
+        "cold-boot persistent: true sandbox uses a fresh ephemeral egress CA per boot"
     );
 
     // -------------------------------------------------------------------------
