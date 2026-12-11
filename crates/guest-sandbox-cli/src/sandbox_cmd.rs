@@ -408,8 +408,11 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
                 })
             })
             .unwrap_or("ephemeral");
-        let routes = routes_by_sandbox
-            .get(id)
+        let routes = sbx
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .and_then(|k| routes_by_sandbox.get(k))
+            .or_else(|| routes_by_sandbox.get(id))
             .or_else(|| {
                 sbx.get("id")
                     .and_then(Value::as_str)
@@ -820,9 +823,14 @@ async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &str) -> Strin
     let path = format!("/v2/sandboxes/sessions/{session_id}");
     if let Ok(resp) = request_json(conn, Method::GET, &path, None).await {
         if let Some(cwd) = resp
-            .get("sandbox")
+            .get("session")
             .and_then(|s| s.get("cwd"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                resp.get("sandbox")
+                    .and_then(|s| s.get("cwd"))
+                    .and_then(Value::as_str)
+            })
             .or_else(|| resp.get("cwd").and_then(Value::as_str))
         {
             if cwd.starts_with('/') {
