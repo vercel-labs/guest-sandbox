@@ -7,11 +7,11 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Platform matrix
 
-| Platform                  | Architecture      | Hypervisor                                              | Networking                                       | Process persistence (`persistent: "processes"`)                                                   |
-| ------------------------- | ----------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| **macOS** (Apple Silicon) | `arm64`           | Apple `Virtualization.framework` via `guest-sandbox-vz` | In-process `smoltcp` over inherited `socketpair` | Supported (live VM memory save/restore)                                                           |
-| **Linux** (and WSL2)      | `x86_64`, `arm64` | Rootless Firecracker KVM                                | In-process `smoltcp` over `AF_VSOCK`             | Supported (Firecracker `Diff` snapshot + sparse overlay)                                          |
-| **Windows 11**            | `x86_64`          | OpenVMM on Windows Hypervisor Platform (WHP)            | In-process `smoltcp` over hybrid `AF_UNIX` vsock | Disk persistence (`persistent: true`, matching `@vercel/sandbox`); live memory checkpoint planned |
+| Platform                  | Arch          | Hypervisor               | Persistence                          |
+| ------------------------- | ------------- | ------------------------ | ------------------------------------ |
+| **macOS** (Apple Silicon) | arm64         | Apple Virtualization     | Disk + live process snapshots        |
+| **Linux** (and WSL2)      | x86_64, arm64 | Rootless Firecracker KVM | Disk + live process snapshots        |
+| **Windows 11**            | x86_64        | OpenVMM on WHP           | Disk snapshots (live memory planned) |
 
 ## macOS (Apple Silicon)
 
