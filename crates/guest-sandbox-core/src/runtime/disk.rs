@@ -392,8 +392,7 @@ pub trait DiskManager: Send + Sync {
             }
         }
         if let Err(error) = self.save_sandbox_record(&handle, record) {
-            if !matches!(error, SandboxError::Provider { ref message } if message == "disk manager does not persist records")
-            {
+            if error != records_unsupported() {
                 let _ = self.cleanup(&handle);
                 return Err(error);
             }

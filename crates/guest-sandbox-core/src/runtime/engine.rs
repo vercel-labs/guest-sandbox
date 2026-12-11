@@ -446,15 +446,9 @@ impl ManagedSandboxProvider {
         if let Err(error) = self.attach_disk(fork_id, &disk) {
             return Err(self.abort_runtime(fork_id, cleanup, error));
         }
-        if let Err(error) = self.persist_current(fork_id) {
-            return Err(self.abort_runtime(fork_id, cleanup, error));
-        }
         if let Err(error) = self.advance(fork_id, SandboxStatus::Starting, None) {
             return Err(self.abort_runtime(fork_id, cleanup, error));
         }
-
-        let architecture = source_info.architecture;
-        let runtime = source_runtime;
 
         let initial_policy = Some(SetNetworkPolicyRequest::from_policy(
             request
@@ -465,8 +459,8 @@ impl ManagedSandboxProvider {
         let booted = self.boot_runtime(
             fork_id,
             &BootPlan {
-                architecture,
-                runtime,
+                architecture: source_info.architecture,
+                runtime: source_runtime,
                 disk: &disk,
                 source_image_path: source_base_image,
                 resources: Some(requested_resources),

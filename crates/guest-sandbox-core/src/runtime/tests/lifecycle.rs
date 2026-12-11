@@ -2272,3 +2272,85 @@ fn validate_persisted_egress_ca_file_accepts_valid_and_rejects_expired() {
     let err = crate::runtime::validate_persisted_egress_ca_file(&expired_path).unwrap_err();
     assert!(err.to_string().contains("expired"), "{err}");
 }
+
+#[tokio::test]
+async fn managed_fork_stages_disk_atomically_defaults_deny_all_and_cleans_staging_orphans() {
+    let config = disk_root_config();
+    let root = config.root_dir.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let base_img = root.join("base.ext4");
+    std::fs::write(&base_img, b"base-disk-bytes").unwrap();
+    let config = RuntimeConfig {
+        base_image_path: base_img,
+        ..config
+    };
+
+    // Seed a stale `.fork-staging-*` dir and orphaned CA keypair to verify startup sweep.
+    let stale_staging = root.join(".fork-staging-stale");
+    std::fs::create_dir_all(&stale_staging).unwrap();
+    std::fs::write(stale_staging.join("disk.img"), b"partial").unwrap();
+    let ca_dir = root.join("egress-ca-keypairs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let orphan_ca = ca_dir.join(format!("{}.pem", SandboxId::new()));
+    std::fs::write(&orphan_ca, b"orphan-ca").unwrap();
+
+    let process = Arc::new(FakeProcess::default());
+    let network = Arc::new(FakeNetwork::default());
+    let provider = disk_backed_parts(
+        config.clone(),
+        process,
+        network,
+        Arc::new(ClockRecordingAgent::default()),
+    );
+    provider.recover_persisted().unwrap();
+    assert!(
+        !stale_staging.exists(),
+        "startup sweep must remove stale .fork-staging-* directories"
+    );
+    assert!(
+        !orphan_ca.exists(),
+        "startup sweep must remove orphaned egress-ca-keypairs/*.pem files"
+    );
+
+    let source = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("managed-src".to_string()),
+            persistent: true,
+            labels: [("env".to_string(), "prod".to_string())].into(),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let source_disk = root.join(source.id.to_string()).join("disk.img");
+    std::fs::write(&source_disk, b"mutated-source-disk").unwrap();
+
+    let forked = provider
+        .fork_sandbox(
+            source.id,
+            crate::ForkSandboxRequest {
+                name: Some("managed-fork".to_string()),
+                ..crate::ForkSandboxRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked.name.as_deref(), Some("managed-fork"));
+    assert_eq!(forked.status, SandboxStatus::Running);
+    assert!(forked.persistent);
+    assert_eq!(forked.labels.get("env").map(String::as_str), Some("prod"));
+    assert_eq!(
+        forked.network_policy.as_ref().map(|p| p.mode),
+        Some(crate::RedactedNetworkPolicyMode::DenyAll)
+    );
+    let fork_disk = root.join(forked.id.to_string()).join("disk.img");
+    assert_eq!(std::fs::read(&fork_disk).unwrap(), b"mutated-source-disk");
+
+    // Mutating the fork disk leaves the source disk untouched.
+    std::fs::write(&fork_disk, b"fork-only-write").unwrap();
+    assert_eq!(std::fs::read(&source_disk).unwrap(), b"mutated-source-disk");
+
+    // Clean up test root.
+    let _ = provider.delete_sandbox(forked.id).await;
+    let _ = provider.delete_sandbox(source.id).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
