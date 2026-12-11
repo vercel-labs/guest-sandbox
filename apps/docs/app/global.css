@@ -9,13 +9,17 @@
 #nd-docs-layout {
   padding-inline: clamp(24px, 3vw, 56px);
 }
-/* Keep inline code inside Markdown tables crisp monospace without noisy pill boxes. */
+/* Keep inline code identifiers intact on one line, and strip noisy pill boxes inside tables. */
+.prose :not(pre) > code {
+  white-space: nowrap;
+}
 table code {
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
   border-radius: 0 !important;
   font-size: 0.85em;
+  white-space: normal !important;
 }
 table th,
 table td {
