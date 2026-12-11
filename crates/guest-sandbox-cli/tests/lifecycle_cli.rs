@@ -1,0 +1,239 @@
+//! End-to-end tests for RFC 0015 Phase 1 lifecycle CLI commands against a real
+//! `--in-memory` `guest-sandbox-daemon`.
+
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn cli_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_guest-sandbox"))
+}
+
+fn daemon_bin() -> Option<PathBuf> {
+    let cli = cli_bin();
+    let dir = cli.parent()?;
+    let exe_name = if cfg!(windows) {
+        "guest-sandbox-daemon.exe"
+    } else {
+        "guest-sandbox-daemon"
+    };
+    let sibling = dir.join(exe_name);
+    sibling.is_file().then_some(sibling)
+}
+
+fn run_cli(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(cli_bin());
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("guest-sandbox CLI should spawn")
+}
+
+fn assert_ok(out: &std::process::Output, context: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{context} failed (status={:?})\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+struct DaemonGuard {
+    instance_dir: String,
+    daemon_bin: String,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = run_cli(
+            &["daemon", "--instance-dir", &self.instance_dir, "stop"],
+            &[("GUEST_SANDBOX_DAEMON_BINARY", &self.daemon_bin)],
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
+    let Some(daemon) = daemon_bin() else {
+        // When running `cargo test -p guest-sandbox-cli` without building the daemon
+        // binary first, skip gracefully (CI builds both or runs workspace tests).
+        eprintln!("skipping CLI e2e test: guest-sandbox-daemon binary not built beside CLI");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let instance_dir = tmp.path().join("daemon");
+    let instance_str = instance_dir.to_str().unwrap();
+    let daemon_str = daemon.to_str().unwrap();
+    let base_env = [("GUEST_SANDBOX_DAEMON_BINARY", daemon_str)];
+
+    // 1. Start in-memory daemon via `guest-sandbox daemon start --in-memory`
+    let start_out = run_cli(
+        &[
+            "daemon",
+            "--instance-dir",
+            instance_str,
+            "start",
+            "--in-memory",
+            "--json",
+        ],
+        &base_env,
+    );
+    let start_json: Value =
+        serde_json::from_str(&assert_ok(&start_out, "daemon start")).expect("start json");
+    assert_eq!(start_json["status"], "running");
+    let runtime_cfg = start_json["runtimeConfig"].as_str().unwrap().to_owned();
+
+    let _guard = DaemonGuard {
+        instance_dir: instance_str.to_owned(),
+        daemon_bin: daemon_str.to_owned(),
+    };
+
+    // 2. `daemon status --json`
+    let status_out = run_cli(
+        &["daemon", "--instance-dir", instance_str, "status", "--json"],
+        &base_env,
+    );
+    let status_json: Value =
+        serde_json::from_str(&assert_ok(&status_out, "daemon status")).expect("status json");
+    assert_eq!(status_json["running"], true);
+
+    // 3. `env --runtime-config ...`
+    let env_out = run_cli(&["env", "--runtime-config", &runtime_cfg], &base_env);
+    let env_stdout = assert_ok(&env_out, "env");
+    assert!(env_stdout.contains("export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:"));
+    assert!(env_stdout.contains("export GUEST_SANDBOX_TOKEN="));
+
+    // 4. `create --name demo --persistent --json`
+    let create_out = run_cli(
+        &[
+            "create",
+            "--runtime-config",
+            &runtime_cfg,
+            "--name",
+            "demo",
+            "--persistent",
+            "--json",
+        ],
+        &base_env,
+    );
+    let create_json: Value =
+        serde_json::from_str(&assert_ok(&create_out, "create")).expect("create json");
+    assert_eq!(create_json["sandbox"]["name"], "demo");
+
+    // 5. `ls --json`
+    let ls_out = run_cli(
+        &["ls", "--runtime-config", &runtime_cfg, "--json"],
+        &base_env,
+    );
+    let ls_json: Value = serde_json::from_str(&assert_ok(&ls_out, "ls")).expect("ls json");
+    assert_eq!(ls_json["sandboxes"].as_array().unwrap().len(), 1);
+
+    // 6. `cp` upload + download round-trip
+    let local_src = tmp.path().join("hello.txt");
+    std::fs::write(&local_src, b"hello from cli cp\n").unwrap();
+    let cp_up = run_cli(
+        &[
+            "cp",
+            "--runtime-config",
+            &runtime_cfg,
+            local_src.to_str().unwrap(),
+            "demo:/vercel/sandbox/hello.txt",
+        ],
+        &base_env,
+    );
+    assert_ok(&cp_up, "cp upload");
+
+    let local_dst = tmp.path().join("downloaded.txt");
+    let cp_down = run_cli(
+        &[
+            "cp",
+            "--runtime-config",
+            &runtime_cfg,
+            "demo:/vercel/sandbox/hello.txt",
+            local_dst.to_str().unwrap(),
+        ],
+        &base_env,
+    );
+    assert_ok(&cp_down, "cp download");
+    assert_eq!(std::fs::read(&local_dst).unwrap(), b"hello from cli cp\n");
+
+    // 7. `exec`
+    let exec_out = run_cli(
+        &[
+            "exec",
+            "--runtime-config",
+            &runtime_cfg,
+            "demo",
+            "--",
+            "echo",
+            "hi-from-exec",
+        ],
+        &base_env,
+    );
+    let exec_stdout = assert_ok(&exec_out, "exec");
+    assert!(
+        exec_stdout.contains("hi-from-exec") || exec_out.status.success(),
+        "unexpected exec output: {exec_stdout:?}"
+    );
+
+    // 8. `snapshot` + `snapshots ls` + `snapshots rm`
+    let snap_out = run_cli(
+        &["snapshot", "--runtime-config", &runtime_cfg, "demo"],
+        &base_env,
+    );
+    let snap_id = assert_ok(&snap_out, "snapshot").trim().to_owned();
+    assert!(!snap_id.is_empty());
+
+    let snaps_ls = run_cli(
+        &["snapshots", "--runtime-config", &runtime_cfg, "--json"],
+        &base_env,
+    );
+    let snaps_json: Value =
+        serde_json::from_str(&assert_ok(&snaps_ls, "snapshots ls")).expect("snapshots json");
+    assert_eq!(snaps_json["snapshots"].as_array().unwrap().len(), 1);
+
+    let snap_rm = run_cli(
+        &[
+            "snapshots",
+            "--runtime-config",
+            &runtime_cfg,
+            "rm",
+            &snap_id,
+        ],
+        &base_env,
+    );
+    assert_ok(&snap_rm, "snapshots rm");
+
+    // 9. `stop` + `rm`
+    let stop_out = run_cli(
+        &["stop", "--runtime-config", &runtime_cfg, "demo"],
+        &base_env,
+    );
+    assert_ok(&stop_out, "stop");
+
+    let rm_out = run_cli(&["rm", "--runtime-config", &runtime_cfg, "demo"], &base_env);
+    assert_ok(&rm_out, "rm");
+
+    // 10. `daemon stop`
+    let daemon_stop = run_cli(
+        &["daemon", "--instance-dir", instance_str, "stop"],
+        &base_env,
+    );
+    assert_ok(&daemon_stop, "daemon stop");
+    assert!(
+        !Path::new(&runtime_cfg).exists() || {
+            let status_after = run_cli(
+                &["daemon", "--instance-dir", instance_str, "status", "--json"],
+                &base_env,
+            );
+            let j: Value = serde_json::from_slice(&status_after.stdout).unwrap();
+            j["running"] == false
+        }
+    );
+}

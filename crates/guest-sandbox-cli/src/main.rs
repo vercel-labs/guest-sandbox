@@ -1,9 +1,11 @@
 //! guest-sandbox command-line interface.
 
+mod daemon_client;
 mod doctor;
 mod grants;
 mod image_bundle;
 mod runtime_image;
+mod sandbox_cmd;
 
 use anyhow::{bail, Context};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -96,6 +98,27 @@ enum Command {
     },
     /// Manage per-sandbox credential-binding grants on a running daemon.
     Grants(grants::GrantsArgs),
+    /// Manage the per-user default `guest-sandbox-daemon` (`start`, `status`, `stop`).
+    Daemon(sandbox_cmd::DaemonArgs),
+    /// Print shell `export` lines for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.
+    Env(sandbox_cmd::EnvArgs),
+    /// Create a new sandbox on the local daemon.
+    Create(sandbox_cmd::CreateArgs),
+    /// List sandboxes on the local daemon.
+    #[command(alias = "ls")]
+    List(sandbox_cmd::ListArgs),
+    /// Execute a command in an existing sandbox.
+    Exec(sandbox_cmd::ExecArgs),
+    /// Stop a running sandbox.
+    Stop(sandbox_cmd::SandboxIdArgs),
+    /// Delete a sandbox.
+    Rm(sandbox_cmd::SandboxIdArgs),
+    /// Copy files between the host and a sandbox (`<local>` <-> `<sandbox>:<path>`).
+    Cp(sandbox_cmd::CpArgs),
+    /// Create a snapshot of an existing sandbox.
+    Snapshot(sandbox_cmd::SnapshotCreateArgs),
+    /// List or delete sandbox snapshots.
+    Snapshots(sandbox_cmd::SnapshotsArgs),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -269,6 +292,23 @@ async fn main() -> anyhow::Result<()> {
         Command::Image { command } => run_image_command(command, offline).await?,
         Command::RuntimeImage { command } => runtime_image::run(command)?,
         Command::Grants(grants_args) => grants::run(grants_args).await?,
+        Command::Daemon(daemon_args) => sandbox_cmd::run_daemon(daemon_args, offline).await?,
+        Command::Env(env_args) => sandbox_cmd::run_env(env_args, offline).await?,
+        Command::Create(create_args) => sandbox_cmd::run_create(create_args, offline).await?,
+        Command::List(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
+        Command::Exec(exec_args) => {
+            let code = sandbox_cmd::run_exec(exec_args, offline).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Command::Stop(stop_args) => sandbox_cmd::run_stop(stop_args, offline).await?,
+        Command::Rm(rm_args) => sandbox_cmd::run_rm(rm_args, offline).await?,
+        Command::Cp(cp_args) => sandbox_cmd::run_cp(cp_args, offline).await?,
+        Command::Snapshot(snap_args) => {
+            sandbox_cmd::run_snapshot_create(snap_args, offline).await?;
+        }
+        Command::Snapshots(snaps_args) => sandbox_cmd::run_snapshots(snaps_args, offline).await?,
     }
 
     Ok(())
