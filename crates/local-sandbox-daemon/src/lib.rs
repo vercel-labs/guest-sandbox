@@ -7,6 +7,8 @@ mod scb;
 mod startup;
 #[cfg(target_os = "macos")]
 mod vz_runtime;
+#[cfg(target_os = "windows")]
+mod windows_runtime;
 
 #[cfg(target_os = "linux")]
 pub use linux_runtime::{prepare_linux_runtime, LinuxRuntimeArtifacts};
@@ -14,6 +16,8 @@ pub use local_sandbox_core::runtime::{ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, EN
 pub use local_sandbox_core::{network_policy_to_dial_policy, redacted_policy_to_dial_policy};
 #[cfg(target_os = "macos")]
 pub use vz_runtime::{prepare_vz_runtime, VzRuntimeArtifacts};
+#[cfg(target_os = "windows")]
+pub use windows_runtime::{prepare_windows_runtime, WindowsRuntimeArtifacts};
 
 use anyhow::Context;
 use axum::{
@@ -36,6 +40,8 @@ use local_sandbox_core::{
 use local_sandbox_linux::{LinuxConfig, LinuxProvider};
 #[cfg(target_os = "macos")]
 use local_sandbox_vz::{VzConfig, VzProvider};
+#[cfg(target_os = "windows")]
+use local_sandbox_windows::{WindowsConfig, WindowsProvider};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -80,7 +86,7 @@ pub struct DaemonConfig {
     pub image: Option<PathBuf>,
     /// Optional explicit path to a protocol-1 `local-sandbox-vz` Swift runner binary (macOS).
     pub vz_runner: Option<PathBuf>,
-    /// Optional explicit path to a Linux Firecracker VMM binary (Linux).
+    /// Optional explicit path to a VMM binary (`firecracker` on Linux, `openvmm.exe` on Windows).
     pub vmm_binary: Option<PathBuf>,
     /// Optional explicit path to the guest Linux kernel (`vmlinux-<arch>`).
     pub kernel: Option<PathBuf>,
@@ -338,8 +344,9 @@ impl DaemonState {
     }
 }
 
-/// Run a standalone VM-backed daemon (`VzProvider` on macOS, `LinuxProvider` on Linux)
-/// until `shutdown` completes and all owned sandboxes have been stopped cleanly.
+/// Run a standalone VM-backed daemon (`VzProvider` on macOS, `LinuxProvider` on Linux,
+/// `WindowsProvider` on Windows) until `shutdown` completes and all owned sandboxes
+/// have been stopped cleanly.
 pub async fn run<F>(config: DaemonConfig, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -355,7 +362,7 @@ where
         .transpose()?;
     let vmm_binary = config
         .vmm_binary
-        .map(|path| canonicalize_normalized(&path).context("resolve firecracker VMM binary"))
+        .map(|path| canonicalize_normalized(&path).context("resolve VMM binary"))
         .transpose()?;
     let kernel = config
         .kernel
@@ -722,9 +729,96 @@ async fn check_linux_and_network(
     Ok((linux, runtime_artifacts, network_helper_json))
 }
 
+#[cfg(target_os = "windows")]
+async fn ensure_windows_runtime_and_image_with_cancel(
+    explicit_image: Option<&FsPath>,
+    vmm_binary: Option<&FsPath>,
+    kernel: Option<&FsPath>,
+    initrd: Option<&FsPath>,
+    offline: bool,
+    startup: &Startup,
+) -> anyhow::Result<windows_runtime::WindowsDaemonRuntimePrep> {
+    let runtime_pull_phase = startup.phase("ensure_runtime_artifacts")?;
+    let cancel_token = startup.cancellation();
+    let ensure_future = windows_runtime::ensure_windows_daemon_runtime_and_image(
+        explicit_image,
+        vmm_binary,
+        kernel,
+        initrd,
+        offline,
+    );
+    let prep = tokio::select! {
+        () = cancel_token.cancelled() => return Err(StartupCancelled.into()),
+        res = ensure_future => res?,
+    };
+    runtime_pull_phase.complete()?;
+    Ok(prep)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+async fn check_windows_and_network(
+    instance: &FsPath,
+    pinned_image: PathBuf,
+    vmm_binary: Option<PathBuf>,
+    cached_vmm_binary: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    cached_kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    cached_initrd: Option<PathBuf>,
+    offline: bool,
+    startup: &Startup,
+) -> anyhow::Result<(
+    WindowsConfig,
+    windows_runtime::WindowsRuntimeArtifacts,
+    Value,
+)> {
+    let runtime_phase = startup.phase("check_windows_runtime")?;
+    let guests_dir = instance.join("guests");
+    let check_dir = guests_dir.clone();
+    let runtime_artifacts = tokio::task::spawn_blocking(move || {
+        windows_runtime::prepare_windows_runtime_with_cached_paths(
+            vmm_binary,
+            cached_vmm_binary,
+            kernel,
+            cached_kernel,
+            initrd,
+            cached_initrd,
+            &check_dir,
+        )
+    })
+    .await??;
+    startup.check_cancelled()?;
+    runtime_phase.complete()?;
+
+    let windows = WindowsConfig {
+        root_dir: guests_dir,
+        base_image_path: pinned_image,
+        vmm_binary: runtime_artifacts.vmm_binary.clone(),
+        kernel_path: runtime_artifacts.kernel.clone(),
+        initrd_path: runtime_artifacts.initrd.clone(),
+        offline,
+        initial_deny_all: true,
+        credential_broker: true,
+        command_deadlines: true,
+        host_service_tcp_ports: Vec::new(),
+        ..WindowsConfig::default()
+    };
+
+    let network_phase = startup.phase("check_networking")?;
+    startup.check_cancelled()?;
+    let network_helper_json = json!({
+        "source": "in_process_smoltcp",
+        "transport": "vsock_frames",
+    });
+    network_phase.complete()?;
+
+    Ok((windows, runtime_artifacts, network_helper_json))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     allow(clippy::unused_async)
 )]
 async fn run_owned(
@@ -765,7 +859,21 @@ async fn run_owned(
         )
         .await
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = vz_runner;
+        run_owned_windows(
+            explicit_image,
+            vmm_binary,
+            kernel,
+            initrd,
+            offline,
+            instance,
+            startup,
+        )
+        .await
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (
             explicit_image,
@@ -778,7 +886,7 @@ async fn run_owned(
             startup,
         );
         anyhow::bail!(
-            "VM-backed local-sandbox daemon is only supported on macOS and Linux (current OS: {}); \
+            "VM-backed local-sandbox daemon is only supported on macOS, Linux, and Windows (current OS: {}); \
              use `--in-memory` for API testing",
             std::env::consts::OS
         )
@@ -991,8 +1099,111 @@ async fn run_owned_linux(
     .await
 }
 
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+async fn run_owned_windows(
+    explicit_image: Option<PathBuf>,
+    vmm_binary: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    offline: bool,
+    instance: PathBuf,
+    startup: Startup,
+) -> anyhow::Result<()> {
+    let prep = ensure_windows_runtime_and_image_with_cancel(
+        explicit_image.as_deref(),
+        vmm_binary.as_deref(),
+        kernel.as_deref(),
+        initrd.as_deref(),
+        offline,
+        &startup,
+    )
+    .await?;
+    let image = prep.image_path;
+    let expected_image_sha256 = prep.expected_image_sha256;
+
+    let image_startup = startup.clone();
+    let image_instance = instance.clone();
+    let (pinned_image, image_digest) = tokio::task::spawn_blocking(move || {
+        startup::prepare_image_with_expected(
+            &image,
+            &image_instance,
+            expected_image_sha256.as_deref(),
+            &image_startup,
+        )
+    })
+    .await??;
+    verify_instance_identity(&instance, &image_digest)?;
+
+    let (windows, runtime_artifacts, network_helper_json) = check_windows_and_network(
+        &instance,
+        pinned_image,
+        vmm_binary,
+        prep.cached_vmm_binary,
+        kernel,
+        prep.cached_kernel,
+        initrd,
+        prep.cached_initrd,
+        offline,
+        &startup,
+    )
+    .await?;
+
+    let listener_phase = startup.phase("start_listener")?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind daemon HTTP listener")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let state =
+        DaemonState::new(WindowsProvider::open(windows).context("open windows whp provider")?)
+            .with_metadata(DaemonMetadata {
+                image_digest: Some(image_digest.clone()),
+            });
+    let config_path = instance.join("runtime.json");
+    replace_private(
+        &config_path,
+        &json!({
+            "endpoint": endpoint,
+            "token": token,
+            "instanceDir": instance,
+            "imageDigest": image_digest,
+            "networkHelper": network_helper_json,
+            "openvmm": {
+                "source": runtime_artifacts.vmm_binary_source,
+                "version": runtime_artifacts.openvmm_version,
+            },
+            "storage": runtime_artifacts.doctor_report.storage_status,
+        }),
+    )?;
+    listener_phase.complete()?;
+    write_owner(&instance, "running", Some(&endpoint))?;
+    println!(
+        "{}",
+        json!({
+            "event": "local-sandbox-daemon-ready",
+            "endpoint": endpoint,
+            "config": config_path,
+            "imageDigest": image_digest,
+            "pid": std::process::id(),
+        })
+    );
+    serve_owned(
+        listener,
+        state,
+        token,
+        Some(instance),
+        startup.cancellation().cancelled_owned(),
+    )
+    .await
+}
+
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     allow(dead_code)
 )]
 fn verify_instance_identity(instance: &FsPath, image_digest: &str) -> anyhow::Result<()> {

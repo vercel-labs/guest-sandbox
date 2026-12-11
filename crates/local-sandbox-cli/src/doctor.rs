@@ -1,4 +1,4 @@
-//! Host readiness diagnostics for `local-sandbox doctor` (macOS and Linux).
+//! Host readiness diagnostics for `local-sandbox doctor` (macOS, Linux, and Windows).
 
 use anyhow::bail;
 use clap::Args;
@@ -11,6 +11,8 @@ use local_sandbox_oci::{
     ArtifactCacheState, OciClientConfig, OciError, RuntimeArtifactStatus, RuntimeInstallPaths,
     RuntimeInstaller,
 };
+#[cfg(target_os = "windows")]
+use local_sandbox_windows::{SparseStorageStatus, WhpStatus};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +35,9 @@ pub(crate) struct VirtualizationCheck {
     #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) kvm: Option<KvmStatus>,
+    #[cfg(target_os = "windows")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) whp: Option<WhpStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) is_wsl: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +55,9 @@ pub(crate) struct StorageCheck {
     #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reflink: Option<ReflinkStatus>,
+    #[cfg(target_os = "windows")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sparse_storage: Option<SparseStorageStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) warning: Option<String>,
 }
@@ -148,6 +156,57 @@ fn collect_linux_report(
     )
 }
 
+#[cfg(target_os = "windows")]
+fn collect_windows_report(
+    data_dir: &Path,
+    remediation: &mut Vec<String>,
+) -> (String, bool, VirtualizationCheck, StorageCheck) {
+    let win = local_sandbox_windows::check_windows_host_readiness(data_dir);
+    let ready = win.is_ready();
+    remediation.extend(win.remediation().iter().cloned());
+
+    let (virt_status, virt_detail) = match &win.whp_status {
+        WhpStatus::Ready => (
+            "ok".to_string(),
+            "Windows Hypervisor Platform (WinHvPlatform.dll) is ready for unprivileged OpenVMM microVMs"
+                .to_string(),
+        ),
+        WhpStatus::FeatureDisabled { detail, .. }
+        | WhpStatus::HardwareVirtualizationDisabled { detail, .. }
+        | WhpStatus::UnsupportedArchitecture { detail, .. }
+        | WhpStatus::Unavailable { detail, .. } => ("fail".to_string(), detail.clone()),
+    };
+
+    let (storage_status, storage_detail) = match &win.storage_status {
+        SparseStorageStatus::Supported { filesystem } => (
+            "ok".to_string(),
+            format!("{filesystem} supports sparse ext4 disk images"),
+        ),
+        SparseStorageStatus::Unsupported { detail, .. } => ("warn".to_string(), detail.clone()),
+        SparseStorageStatus::Unavailable { detail } => ("info".to_string(), detail.clone()),
+    };
+
+    (
+        "whp-openvmm".to_string(),
+        ready,
+        VirtualizationCheck {
+            status: virt_status,
+            detail: virt_detail,
+            whp: Some(win.whp_status),
+            is_wsl: None,
+            rosetta_available: None,
+            save_restore_supported: Some(false),
+        },
+        StorageCheck {
+            data_dir: win.data_dir,
+            status: storage_status,
+            detail: storage_detail,
+            sparse_storage: Some(win.storage_status),
+            warning: win.dev_drive_tip,
+        },
+    )
+}
+
 pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
     let runtime_artifacts = check_runtime_artifacts();
     let mut remediation = Vec::new();
@@ -155,6 +214,10 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
     #[cfg(target_os = "linux")]
     let (provider, ready, virtualization, storage) =
         collect_linux_report(data_dir, &mut remediation);
+
+    #[cfg(target_os = "windows")]
+    let (provider, ready, virtualization, storage) =
+        collect_windows_report(data_dir, &mut remediation);
 
     #[cfg(target_os = "macos")]
     let (provider, ready, virtualization, storage) = {
@@ -169,14 +232,14 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
         ("vz".to_string(), ready, virtualization, storage)
     };
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let (provider, ready, virtualization, storage) = {
         let detail = format!(
-            "local-sandbox VM providers require macOS (Apple Silicon) or Linux with KVM (current OS: {})",
+            "local-sandbox VM providers require macOS (Apple Silicon), Linux with KVM, or Windows (x86_64) with WHP (current OS: {})",
             std::env::consts::OS
         );
         remediation.push(
-            "Use `--in-memory` on unsupported hosts, or run on Linux with /dev/kvm or Apple Silicon macOS.".to_string(),
+            "Use `--in-memory` on unsupported hosts, or run on Apple Silicon macOS, Linux with /dev/kvm, or Windows (x86_64) with WHP.".to_string(),
         );
         (
             "unsupported".to_string(),
@@ -400,6 +463,11 @@ pub(crate) fn render_human(report: &DoctorReport) -> String {
         report.storage.detail,
         report.storage.data_dir.display()
     );
+    if let Some(tip) = report.storage.warning.as_deref() {
+        if tip != report.storage.detail {
+            let _ = writeln!(out, "  storage tip:    [info] {tip}");
+        }
+    }
     let _ = writeln!(
         out,
         "  runtime cache:  [{}] {}",
@@ -451,6 +519,8 @@ mod tests {
                     detail: "/dev/kvm permission denied".to_string(),
                     remediation: vec!["sudo usermod -aG kvm \"$USER\"".to_string()],
                 }),
+                #[cfg(target_os = "windows")]
+                whp: None,
                 is_wsl: Some(false),
                 rosetta_available: None,
                 save_restore_supported: None,
@@ -463,6 +533,8 @@ mod tests {
                 reflink: Some(ReflinkStatus::UnsupportedFallback {
                     detail: "ext4 sparse fallback".to_string(),
                 }),
+                #[cfg(target_os = "windows")]
+                sparse_storage: None,
                 warning: None,
             },
             runtime_artifacts: RuntimeArtifactsCheck {
@@ -483,5 +555,68 @@ mod tests {
         let json = serde_json::to_string(&not_ready).unwrap();
         assert!(json.contains("\"ready\":false"), "{json}");
         assert!(json.contains("\"kvm-firecracker\""), "{json}");
+    }
+
+    #[test]
+    fn renders_human_and_json_report_for_windows_whp_host() {
+        let win_report = DoctorReport {
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            provider: "whp-openvmm".to_string(),
+            ready: false,
+            virtualization: VirtualizationCheck {
+                status: "fail".to_string(),
+                detail: "WinHvPlatform.dll is not installed".to_string(),
+                #[cfg(target_os = "linux")]
+                kvm: None,
+                #[cfg(target_os = "windows")]
+                whp: Some(WhpStatus::FeatureDisabled {
+                    detail: "WinHvPlatform.dll is not installed".to_string(),
+                    remediation: vec![
+                        "dism /online /enable-feature /featurename:HypervisorPlatform /all"
+                            .to_string(),
+                    ],
+                }),
+                is_wsl: None,
+                rosetta_available: None,
+                save_restore_supported: Some(false),
+            },
+            storage: StorageCheck {
+                data_dir: PathBuf::from(r"C:\Users\alice\.cache\local-sandbox\sandboxes"),
+                status: "ok".to_string(),
+                detail: "NTFS supports sparse ext4 disk images".to_string(),
+                #[cfg(target_os = "linux")]
+                reflink: None,
+                #[cfg(target_os = "windows")]
+                sparse_storage: Some(SparseStorageStatus::Supported {
+                    filesystem: "NTFS".to_string(),
+                }),
+                warning: Some(
+                    "For peak disk I/O throughput, point LOCAL_SANDBOX_ROOT_DIR at a Windows 11 Dev Drive."
+                        .to_string(),
+                ),
+            },
+            runtime_artifacts: RuntimeArtifactsCheck {
+                status: "info".to_string(),
+                detail: "0/3 verified".to_string(),
+                artifacts: Vec::new(),
+            },
+            remediation: vec![
+                "dism /online /enable-feature /featurename:HypervisorPlatform /all".to_string(),
+            ],
+        };
+
+        let human = render_human(&win_report);
+        assert!(human.contains("whp-openvmm"), "{human}");
+        assert!(human.contains("storage tip:    [info]"), "{human}");
+        assert!(human.contains("Dev Drive"), "{human}");
+        assert!(
+            human.contains("dism /online /enable-feature /featurename:HypervisorPlatform /all"),
+            "{human}"
+        );
+
+        let json = serde_json::to_string(&win_report).unwrap();
+        assert!(json.contains("\"whp-openvmm\""), "{json}");
+        assert!(json.contains("\"saveRestoreSupported\":false"), "{json}");
     }
 }
