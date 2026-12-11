@@ -409,9 +409,14 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
             })
             .unwrap_or("ephemeral");
         let routes = sbx
-            .get("sessionId")
+            .get("currentSessionId")
             .and_then(Value::as_str)
             .and_then(|k| routes_by_sandbox.get(k))
+            .or_else(|| {
+                sbx.get("sessionId")
+                    .and_then(Value::as_str)
+                    .and_then(|k| routes_by_sandbox.get(k))
+            })
             .or_else(|| routes_by_sandbox.get(id))
             .or_else(|| {
                 sbx.get("id")
@@ -605,9 +610,13 @@ pub(crate) async fn resolve_session_id(
     if let Ok(resp) = request_json(conn, Method::GET, &path, None).await {
         if let Some(session_id) = resp
             .get("sandbox")
-            .and_then(|s| s.get("sessionId"))
+            .and_then(|s| s.get("currentSessionId").or_else(|| s.get("sessionId")))
             .and_then(Value::as_str)
-            .or_else(|| resp.get("sessionId").and_then(Value::as_str))
+            .or_else(|| {
+                resp.get("currentSessionId")
+                    .or_else(|| resp.get("sessionId"))
+                    .and_then(Value::as_str)
+            })
             .or_else(|| {
                 resp.get("sandbox")
                     .and_then(|s| s.get("id"))

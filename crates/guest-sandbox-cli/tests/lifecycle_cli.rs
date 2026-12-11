@@ -135,7 +135,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     assert!(env_stdout.contains("export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:"));
     assert!(env_stdout.contains("export GUEST_SANDBOX_TOKEN="));
 
-    // 4. `create --name demo --persistent --json`
+    // 4. `create --name demo --persistent -p 3000 --json`
     let create_out = run_cli(
         &[
             "create",
@@ -144,6 +144,8 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "--name",
             "demo",
             "--persistent",
+            "-p",
+            "3000",
             "--json",
         ],
         &base_env,
@@ -152,7 +154,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         serde_json::from_str(&assert_ok(&create_out, "create")).expect("create json");
     assert_eq!(create_json["sandbox"]["name"], "demo");
 
-    // 5. `ls --json`
+    // 5. `ls --json` and human `ls` (assert published port route is rendered)
     let ls_out = run_cli(
         &["ls", "--runtime-config", &runtime_cfg, "--json"],
         &base_env,
@@ -160,7 +162,16 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     let ls_json: Value = serde_json::from_str(&assert_ok(&ls_out, "ls")).expect("ls json");
     assert_eq!(ls_json["sandboxes"].as_array().unwrap().len(), 1);
 
-    // 6. `cp` upload + download round-trip
+    let ls_human = assert_ok(
+        &run_cli(&["ls", "--runtime-config", &runtime_cfg], &base_env),
+        "ls human",
+    );
+    assert!(
+        ls_human.contains("3000->http://127.0.0.1:"),
+        "expected published port 3000 route in `ls` output, got:\n{ls_human}"
+    );
+
+    // 6. `cp` upload + download round-trip (relative path resolves against session cwd)
     let local_src = tmp.path().join("hello.txt");
     std::fs::write(&local_src, b"hello from cli cp\n").unwrap();
     let cp_up = run_cli(
@@ -169,11 +180,11 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "--runtime-config",
             &runtime_cfg,
             local_src.to_str().unwrap(),
-            "demo:/vercel/sandbox/hello.txt",
+            "demo:hello.txt",
         ],
         &base_env,
     );
-    assert_ok(&cp_up, "cp upload");
+    assert_ok(&cp_up, "cp upload (relative)");
 
     let local_dst = tmp.path().join("downloaded.txt");
     let cp_down = run_cli(
@@ -181,12 +192,12 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "cp",
             "--runtime-config",
             &runtime_cfg,
-            "demo:/vercel/sandbox/hello.txt",
+            "demo:hello.txt",
             local_dst.to_str().unwrap(),
         ],
         &base_env,
     );
-    assert_ok(&cp_down, "cp download");
+    assert_ok(&cp_down, "cp download (relative)");
     assert_eq!(std::fs::read(&local_dst).unwrap(), b"hello from cli cp\n");
 
     // 7. `exec`
