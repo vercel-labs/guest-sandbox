@@ -1,102 +1,79 @@
+const BOUNDARY_ROWS = [
+  {
+    label: "Credentials",
+    hostTitle: "Real key stays on host",
+    hostCode: "AI_GATEWAY_API_KEY=vck_live_…",
+    guestTitle: "Opaque placeholder only",
+    guestCode: "AI_GATEWAY_API_KEY=scb_ph_v1_…",
+  },
+  {
+    label: "Files",
+    hostTitle: "Local checkout untouched",
+    hostCode: "~/Code/my-repo",
+    guestTitle: "Disposable copy (--copy .)",
+    guestCode: "/vercel/sandbox",
+  },
+  {
+    label: "Network",
+    hostTitle: "Egress proxy enforces policy",
+    hostCode: "ai-gateway.vercel.sh → swap · others → block",
+    guestTitle: "No host NIC or direct access",
+    guestCode: "Unmodified agent (Node 24, git)",
+  },
+];
+
 export function TrustBoundaryDiagram() {
   return (
-    <figure className="not-prose my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
-      <figcaption className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-gray-400)] px-4 py-2.5 font-mono text-xs text-[var(--color-gray-900)]">
-        <span>HOST ↔ MICROVM TRUST BOUNDARY</span>
-        <span>SCB v0.1 · PLACEHOLDERS ONLY INSIDE GUEST</span>
-      </figcaption>
+    <figure className="not-prose my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-100)]">
+      <div className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] sm:grid-cols-2 sm:divide-x sm:divide-y-0 border-b border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+          <span className="text-xs font-semibold tracking-tight text-[var(--color-gray-1000)]">
+            Your Machine (Host)
+          </span>
+          <span className="shrink-0 whitespace-nowrap rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+            Trusted
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+          <span className="text-xs font-semibold tracking-tight text-[var(--color-gray-1000)]">
+            Isolated Linux microVM
+          </span>
+          <span className="shrink-0 whitespace-nowrap rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+            Untrusted
+          </span>
+        </div>
+      </div>
 
-      <div className="space-y-3 p-4">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-3 rounded-md border border-[var(--color-gray-400)] bg-[var(--color-background-100)] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-xs font-medium uppercase tracking-wider text-[var(--color-gray-1000)]">
-                Your Machine (Host)
-              </span>
-              <span className="shrink-0 whitespace-nowrap rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
-                Trusted
-              </span>
+      <div className="divide-y divide-[var(--color-gray-400)]">
+        {BOUNDARY_ROWS.map((row) => (
+          <div
+            key={row.label}
+            className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] sm:grid-cols-2 sm:divide-x sm:divide-y-0"
+          >
+            <div className="min-w-0 px-4 py-3">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)]">
+                {row.label}
+              </div>
+              <div className="mt-0.5 text-sm font-medium text-[var(--color-gray-1000)]">
+                {row.hostTitle}
+              </div>
+              <div className="mt-1 truncate font-mono text-xs text-[var(--color-gray-900)]">
+                {row.hostCode}
+              </div>
             </div>
-            <div className="space-y-2 font-mono text-xs">
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  Real secret (never enters VM)
-                </div>
-                <div className="mt-0.5 break-all text-[var(--color-gray-1000)]">
-                  AI_GATEWAY_API_KEY=vck_live_...
-                </div>
+            <div className="min-w-0 px-4 py-3">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)] sm:invisible">
+                {row.label}
               </div>
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  Local checkout (untouched)
-                </div>
-                <div className="mt-0.5 text-[var(--color-gray-1000)]">
-                  ~/Code/my-repo
-                </div>
+              <div className="mt-0.5 text-sm font-medium text-[var(--color-gray-1000)]">
+                {row.guestTitle}
               </div>
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  guest-sandbox-daemon egress proxy
-                </div>
-                <div className="mt-0.5 text-[var(--color-gray-1000)]">
-                  SNI == Host · slot check · TTL · wire swap
-                </div>
+              <div className="mt-1 truncate font-mono text-xs text-[var(--color-gray-900)]">
+                {row.guestCode}
               </div>
             </div>
           </div>
-
-          <div className="flex min-w-0 flex-col gap-3 rounded-md border border-[var(--color-gray-400)] bg-[var(--color-background-100)] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-xs font-medium uppercase tracking-wider text-[var(--color-gray-1000)]">
-                Isolated Linux microVM
-              </span>
-              <span className="shrink-0 whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
-                Untrusted
-              </span>
-            </div>
-            <div className="space-y-2 font-mono text-xs">
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  Opaque placeholder in guest env
-                </div>
-                <div className="mt-0.5 break-all text-[var(--color-gray-1000)]">
-                  AI_GATEWAY_API_KEY=scb_ph_v1_7f3c...
-                </div>
-              </div>
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  Isolated copy (ephemeral ext4)
-                </div>
-                <div className="mt-0.5 text-[var(--color-gray-1000)]">
-                  /vercel/sandbox
-                </div>
-              </div>
-              <div className="rounded border border-[var(--color-gray-400)] bg-[var(--color-background-200)] px-3 py-2">
-                <div className="text-[11px] text-[var(--color-gray-900)]">
-                  Coding agent + tools (unmodified)
-                </div>
-                <div className="mt-0.5 text-[var(--color-gray-1000)]">
-                  Node 24 · git · no host FS · no host NIC
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-gray-400)] bg-[var(--color-background-100)] px-3.5 py-2.5 font-mono text-[11px]">
-          <span className="text-[var(--color-gray-900)]">
-            <strong className="font-medium text-[var(--color-gray-1000)]">
-              --copy .
-            </strong>{" "}
-            uploads snapshot (no symlinks)
-          </span>
-          <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
-            ai-gateway.vercel.sh → real key swapped on wire
-          </span>
-          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
-            other hosts → blocked
-          </span>
-        </div>
+        ))}
       </div>
     </figure>
   );
