@@ -314,6 +314,48 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
     Ok(())
 }
 
+async fn fetch_routes_by_sandbox(conn: &DaemonConnection) -> BTreeMap<String, String> {
+    let mut routes_by_sandbox = BTreeMap::new();
+    let Ok(sessions_resp) = request_json(conn, Method::GET, "/v2/sandboxes/sessions", None).await
+    else {
+        return routes_by_sandbox;
+    };
+    let Some(sessions) = sessions_resp.get("sessions").and_then(Value::as_array) else {
+        return routes_by_sandbox;
+    };
+    for sess in sessions {
+        let Some(sess_id) = sess.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let detail_path = format!("/v2/sandboxes/sessions/{sess_id}");
+        let Ok(detail) = request_json(conn, Method::GET, &detail_path, None).await else {
+            continue;
+        };
+        let route_str = detail
+            .get("routes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        let port = r.get("port")?.as_u64()?;
+                        let url = r.get("url")?.as_str()?;
+                        Some(format!("{port}->{url}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if route_str.is_empty() {
+            continue;
+        }
+        routes_by_sandbox.insert(sess_id.to_owned(), route_str.clone());
+        if let Some(name) = sess.get("name").and_then(Value::as_str) {
+            routes_by_sandbox.insert(name.to_owned(), route_str);
+        }
+    }
+    routes_by_sandbox
+}
+
 pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()> {
     let _ = offline;
     let Some(conn) = resolve_existing_daemon(&args.target).await? else {
@@ -332,40 +374,7 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
     }
-    let sessions_resp = request_json(&conn, Method::GET, "/v2/sandboxes/sessions", None)
-        .await
-        .ok();
-    let mut routes_by_sandbox: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(sessions) = sessions_resp
-        .as_ref()
-        .and_then(|v| v.get("sessions"))
-        .and_then(Value::as_array)
-    {
-        for sess in sessions {
-            let route_str = sess
-                .get("routes")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|r| {
-                            let port = r.get("port")?.as_u64()?;
-                            let url = r.get("url")?.as_str()?;
-                            Some(format!("{port}->{url}"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            if route_str.is_empty() {
-                continue;
-            }
-            for key_field in ["name", "id"] {
-                if let Some(k) = sess.get(key_field).and_then(Value::as_str) {
-                    routes_by_sandbox.insert(k.to_owned(), route_str.clone());
-                }
-            }
-        }
-    }
+    let routes_by_sandbox = fetch_routes_by_sandbox(&conn).await;
     let sandboxes = resp
         .get("sandboxes")
         .and_then(Value::as_array)
@@ -436,7 +445,8 @@ pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i3
     }
 
     let transport_timeout = args.timeout_secs.map_or_else(
-        || std::time::Duration::from_mins(5),
+        // Match the daemon's 10-minute default wait ceiling plus grace.
+        || std::time::Duration::from_mins(11),
         |secs| std::time::Duration::from_secs(secs.saturating_add(60)),
     );
 
@@ -787,20 +797,40 @@ async fn upload_path(
     local_path: &Path,
     remote_path: &str,
 ) -> anyhow::Result<()> {
-    let is_abs = remote_path.starts_with('/');
+    let cwd = if remote_path.starts_with('/') {
+        "/".to_owned()
+    } else {
+        resolve_session_cwd(conn, session_id).await
+    };
     let tar_gz = build_upload_tar_gz(local_path, remote_path)?;
     let path = format!("/v2/sandboxes/sessions/{session_id}/fs/write");
-    let headers: &[(&str, &str)] = if is_abs { &[("x-cwd", "/")] } else { &[] };
     let _ = request_raw(
         conn,
         Method::POST,
         &path,
         Some(Bytes::from(tar_gz)),
         Some("application/gzip"),
-        headers,
+        &[("x-cwd", cwd.as_str())],
     )
     .await?;
     Ok(())
+}
+
+async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &str) -> String {
+    let path = format!("/v2/sandboxes/sessions/{session_id}");
+    if let Ok(resp) = request_json(conn, Method::GET, &path, None).await {
+        if let Some(cwd) = resp
+            .get("sandbox")
+            .and_then(|s| s.get("cwd"))
+            .and_then(Value::as_str)
+            .or_else(|| resp.get("cwd").and_then(Value::as_str))
+        {
+            if cwd.starts_with('/') {
+                return cwd.to_owned();
+            }
+        }
+    }
+    "/vercel/sandbox".to_owned()
 }
 
 fn build_upload_tar_gz(local_path: &Path, remote_path: &str) -> anyhow::Result<Vec<u8>> {
