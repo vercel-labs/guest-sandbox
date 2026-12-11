@@ -1,0 +1,331 @@
+name: Release npm and GitHub binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SemVer version to package (without leading v, e.g. 0.1.0)
+        required: true
+        type: string
+      dry_run:
+        description: Build and pack tarballs without publishing to npm or GitHub Releases
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Compute release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Resolve version and mode
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            dry_run="false"
+          else
+            version="${{ inputs.version }}"
+            tag="v${version}"
+            dry_run="${{ inputs.dry_run }}"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer version: $version"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+  build-unix:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            npm_pkg: "@guest-sandbox/darwin-arm64"
+            npm_os: darwin
+            npm_cpu: arm64
+            runs_on: macos-15
+            rust_target: aarch64-apple-darwin
+            expected_uname_m: arm64
+          - target: linux-x64
+            npm_pkg: "@guest-sandbox/linux-x64"
+            npm_os: linux
+            npm_cpu: x64
+            runs_on: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            expected_uname_m: x86_64
+          - target: linux-arm64
+            npm_pkg: "@guest-sandbox/linux-arm64"
+            npm_os: linux
+            npm_cpu: arm64
+            runs_on: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            expected_uname_m: aarch64
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build daemon and CLI release binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          EXPECTED_UNAME_M: ${{ matrix.expected_uname_m }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_UNAME_M"
+          cargo build --release --locked -p guest-sandbox-daemon -p guest-sandbox-cli
+          mkdir -p dist/bin
+          cp target/release/guest-sandbox dist/bin/guest-sandbox
+          cp target/release/guest-sandbox-daemon dist/bin/guest-sandbox-daemon
+          chmod +x dist/bin/guest-sandbox dist/bin/guest-sandbox-daemon
+          ./dist/bin/guest-sandbox --help > /dev/null
+          ./dist/bin/guest-sandbox-daemon --help > /dev/null
+          cp LICENSE dist/LICENSE
+          cargo run --locked -p guest-sandbox-xtask -- generate-third-party-notices \
+            --packages guest-sandbox-daemon,guest-sandbox-cli \
+            --target "$RUST_TARGET" \
+            --title "GUEST-SANDBOX DAEMON AND CLI (${TARGET}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --output dist/THIRD_PARTY_NOTICES.txt
+          test -s dist/LICENSE
+          test -s dist/THIRD_PARTY_NOTICES.txt
+      - name: Upload platform binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/**
+          if-no-files-found: error
+
+  build-windows:
+    name: Build win32-x64
+    needs: plan
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win32-x64
+      - name: Build daemon and CLI release binaries (static CRT)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --locked -p guest-sandbox-daemon -p guest-sandbox-cli
+
+          New-Item -ItemType Directory -Force -Path dist\bin | Out-Null
+          Copy-Item -Path target\release\guest-sandbox.exe -Destination dist\bin\guest-sandbox.exe -Force
+          Copy-Item -Path target\release\guest-sandbox-daemon.exe -Destination dist\bin\guest-sandbox-daemon.exe -Force
+
+          & dist\bin\guest-sandbox.exe --help | Out-Null
+          & dist\bin\guest-sandbox-daemon.exe --help | Out-Null
+
+          Copy-Item -Path LICENSE -Destination dist\LICENSE -Force
+          cargo run --locked -p guest-sandbox-xtask -- generate-third-party-notices `
+            --packages guest-sandbox-daemon,guest-sandbox-cli `
+            --target x86_64-pc-windows-msvc `
+            --title "GUEST-SANDBOX DAEMON AND CLI (win32-x64) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" `
+            --output dist\THIRD_PARTY_NOTICES.txt
+      - name: Verify PE imports (static CRT gate)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          foreach ($bin in @('dist\bin\guest-sandbox.exe', 'dist\bin\guest-sandbox-daemon.exe')) {
+            $imports = (& $dumpbin /dependents $bin) -join "`n"
+            if ($imports -match '(?i)vcruntime\d|msvcp\d|ucrtbase\.dll') {
+              throw "Static CRT gate failed for ${bin}: unexpected dynamic CRT import"
+            }
+          }
+      - name: Upload platform binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win32-x64
+          path: dist/**
+          if-no-files-found: error
+
+  publish-npm:
+    name: Pack and publish npm packages
+    needs: [plan, build-unix, build-windows]
+    runs-on: ubuntu-latest
+    environment: Release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node 24 (npm Trusted Publishing OIDC)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Download built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Assemble npm packages
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf stage-npm
+          mkdir -p stage-npm
+
+          node - <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const version = process.env.VERSION;
+          const targets = [
+            { dir: "darwin-arm64", pkg: "@guest-sandbox/darwin-arm64", os: ["darwin"], cpu: ["arm64"] },
+            { dir: "linux-x64", pkg: "@guest-sandbox/linux-x64", os: ["linux"], cpu: ["x64"] },
+            { dir: "linux-arm64", pkg: "@guest-sandbox/linux-arm64", os: ["linux"], cpu: ["arm64"] },
+            { dir: "win32-x64", pkg: "@guest-sandbox/win32-x64", os: ["win32"], cpu: ["x64"] },
+          ];
+
+          for (const t of targets) {
+            const outDir = path.join("stage-npm", t.dir);
+            fs.cpSync(path.join("artifacts", `release-${t.dir}`), outDir, { recursive: true });
+            const pkgJson = {
+              name: t.pkg,
+              version,
+              description: `Platform binaries for guest-sandbox (${t.dir})`,
+              license: "MIT",
+              os: t.os,
+              cpu: t.cpu,
+              repository: {
+                type: "git",
+                url: "https://github.com/vercel-labs/guest-sandbox.git",
+              },
+              homepage: "https://github.com/vercel-labs/guest-sandbox",
+              files: ["bin/", "LICENSE", "THIRD_PARTY_NOTICES.txt"],
+            };
+            fs.writeFileSync(
+              path.join(outDir, "package.json"),
+              JSON.stringify(pkgJson, null, 2) + "\n"
+            );
+          }
+
+          const rootOut = path.join("stage-npm", "guest-sandbox");
+          fs.cpSync("packages/npm/guest-sandbox", rootOut, {
+            recursive: true,
+            filter: (src) => !src.endsWith("/test") && !src.includes("/test/"),
+          });
+          fs.copyFileSync("LICENSE", path.join(rootOut, "LICENSE"));
+          fs.copyFileSync("README.md", path.join(rootOut, "README.md"));
+          const rootPkgPath = path.join(rootOut, "package.json");
+          const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
+          rootPkg.version = version;
+          for (const dep of Object.keys(rootPkg.optionalDependencies || {})) {
+            rootPkg.optionalDependencies[dep] = version;
+          }
+          fs.writeFileSync(rootPkgPath, JSON.stringify(rootPkg, null, 2) + "\n");
+          NODE
+
+          for target in darwin-arm64 linux-x64 linux-arm64; do
+            chmod +x "stage-npm/${target}/bin/guest-sandbox" "stage-npm/${target}/bin/guest-sandbox-daemon"
+          done
+      - name: Verify npm wrapper tests
+        run: node --test packages/npm/guest-sandbox/test/*.test.mjs
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        env:
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm --version
+          tag_args=()
+          if [[ "$VERSION" == *-* ]]; then
+            tag_args+=(--tag next)
+          fi
+          for dir in darwin-arm64 linux-x64 linux-arm64 win32-x64 guest-sandbox; do
+            echo "=== ${dir} ==="
+            if [ "$DRY_RUN" = "true" ]; then
+              (cd "stage-npm/${dir}" && npm pack --dry-run)
+            else
+              (cd "stage-npm/${dir}" && npm publish --access public --provenance "${tag_args[@]}")
+            fi
+          done
+
+  github-release:
+    name: Create GitHub Release with binary archives
+    needs: [plan, build-unix, build-windows, publish-npm]
+    if: needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    environment: Release
+    permissions:
+      contents: write
+    steps:
+      - name: Download built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Create release archives and checksums
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for target in darwin-arm64 linux-x64 linux-arm64; do
+            chmod +x "artifacts/release-${target}/bin/guest-sandbox" "artifacts/release-${target}/bin/guest-sandbox-daemon"
+            tar -C "artifacts/release-${target}" -czf "release-assets/guest-sandbox-${TAG}-${target}.tar.gz" .
+          done
+          (cd artifacts/release-win32-x64 && zip -qr "../../release-assets/guest-sandbox-${TAG}-win32-x64.zip" .)
+          (cd release-assets && sha256sum guest-sandbox-* > SHA256SUMS)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release-assets/* \
+            --title "guest-sandbox $TAG" \
+            --generate-notes
