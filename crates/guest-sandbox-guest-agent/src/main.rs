@@ -89,18 +89,31 @@ struct CommandState {
     exit_code: Option<i32>,
     done: bool,
     pgid: Option<i32>,
+    cgroup_dir: Option<PathBuf>,
     supervision_error: Option<String>,
     last_kill_signal: Option<i32>,
 }
 
 impl CommandState {
     fn signal_group(&self, signal: i32) -> std::io::Result<()> {
-        let Some(pgid) = self.pgid else {
-            return Ok(());
-        };
-        match send_signal_to_group(pgid, signal) {
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            result => result,
+        let mut first_err: Option<std::io::Error> = None;
+        if let Some(pgid) = self.pgid {
+            if let Err(error) = send_signal_to_group(pgid, signal) {
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    first_err = Some(error);
+                }
+            }
+        }
+        if let Some(cgroup_dir) = self.cgroup_dir.as_deref() {
+            if let Err(error) = cgroup::signal_cgroup_dir(cgroup_dir, signal) {
+                if first_err.is_none() {
+                    first_err = Some(error);
+                }
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
@@ -375,6 +388,7 @@ async fn handle_run_command(
         exit_code: None,
         done: false,
         pgid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+        cgroup_dir: cmd_cgroup.as_ref().map(|cg| cg.dir().to_path_buf()),
         supervision_error: None,
         last_kill_signal: None,
     }));
@@ -623,21 +637,37 @@ async fn terminate_process_group(
     }
 }
 
-/// Whether any process in the group still exists; `EPERM` counts as alive.
-fn process_group_is_alive(pgid: i32) -> bool {
-    if unsafe { libc::kill(-pgid, 0) } == 0 {
-        return true;
+/// Whether any process in the command's process group or leaf cgroup still exists;
+/// `EPERM` on `kill(-pgid, 0)` counts as alive.
+fn command_tree_is_alive(pgid: Option<i32>, cgroup_dir: Option<&Path>) -> bool {
+    if let Some(dir) = cgroup_dir {
+        if !cgroup::cgroup_events_is_unpopulated(dir) {
+            return true;
+        }
     }
-    !matches!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    )
+    if let Some(pgid) = pgid {
+        if unsafe { libc::kill(-pgid, 0) } == 0 {
+            return true;
+        }
+        if !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Wait for the whole process group to exit, returning false when the deadline passes first.
-async fn wait_for_group_exit(pgid: i32, deadline: Instant) -> bool {
+/// Wait for the whole command process tree (process group and leaf cgroup, including
+/// descendants that called `setsid()`) to exit, returning false when the deadline passes first.
+async fn wait_for_group_exit(
+    pgid: Option<i32>,
+    cgroup_dir: Option<&Path>,
+    deadline: Instant,
+) -> bool {
     loop {
-        if !process_group_is_alive(pgid) {
+        if !command_tree_is_alive(pgid, cgroup_dir) {
             return true;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -717,8 +747,11 @@ async fn collect_output(
     }
 
     let pgid = state.read().await.pgid;
-    let group_outlived_deadline = match (deadline, pgid) {
-        (Some(deadline), Some(pgid)) if !timed_out => !wait_for_group_exit(pgid, deadline).await,
+    let cgroup_dir = cmd_cgroup.as_ref().map(cgroup::CommandCgroup::dir);
+    let group_outlived_deadline = match deadline {
+        Some(deadline) if !timed_out && (pgid.is_some() || cgroup_dir.is_some()) => {
+            !wait_for_group_exit(pgid, cgroup_dir, deadline).await
+        }
         _ => false,
     };
     if group_outlived_deadline {
@@ -739,6 +772,7 @@ async fn collect_output(
     let mut guard = state.write().await;
     guard.exit_code = exit_code;
     guard.pgid = None;
+    guard.cgroup_dir = None;
     guard.done = true;
     drop(guard);
     drop(tracked_pid);
