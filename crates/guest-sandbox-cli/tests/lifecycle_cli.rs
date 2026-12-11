@@ -235,6 +235,15 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         serde_json::from_str(&assert_ok(&snaps_ls, "snapshots ls")).expect("snapshots json");
     assert_eq!(snaps_json["snapshots"].as_array().unwrap().len(), 1);
 
+    let snaps_human = assert_ok(
+        &run_cli(&["snapshots", "--runtime-config", &runtime_cfg], &base_env),
+        "snapshots ls human",
+    );
+    assert!(
+        !snaps_human.contains(" - \n") && snaps_human.contains(&snap_id),
+        "expected snapshot ID and sourceSessionId in human `snapshots` output, got:\n{snaps_human}"
+    );
+
     let snap_rm = run_cli(
         &[
             "snapshots",
@@ -247,7 +256,28 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     );
     assert_ok(&snap_rm, "snapshots rm");
 
-    // 9. `stop` + `rm`
+    // 9. `run --copy <dir> -e FOO=bar` (skips node_modules, passes command env, cleans itself up)
+    let work_dir = tmp.path().join("project");
+    std::fs::create_dir_all(work_dir.join("node_modules/.bin")).unwrap();
+    std::fs::write(work_dir.join("README.md"), b"# From run --copy\n").unwrap();
+    let run_out = run_cli(
+        &[
+            "run",
+            "--runtime-config",
+            &runtime_cfg,
+            "--copy",
+            work_dir.to_str().unwrap(),
+            "-e",
+            "DEMO_FLAG=yes",
+            "--",
+            "echo",
+            "hello-from-run",
+        ],
+        &base_env,
+    );
+    assert_ok(&run_out, "run --copy -e");
+
+    // 10. `stop` + `rm`
     let stop_out = run_cli(
         &["stop", "--runtime-config", &runtime_cfg, "demo"],
         &base_env,
@@ -256,6 +286,15 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
 
     let rm_out = run_cli(&["rm", "--runtime-config", &runtime_cfg, "demo"], &base_env);
     assert_ok(&rm_out, "rm");
+
+    // Verify ephemeral `run` sandbox was removed (no sandboxes left).
+    let ls_after = run_cli(
+        &["ls", "--runtime-config", &runtime_cfg, "--json"],
+        &base_env,
+    );
+    let ls_after_json: Value =
+        serde_json::from_str(&assert_ok(&ls_after, "ls after rm")).expect("ls after json");
+    assert_eq!(ls_after_json["sandboxes"].as_array().unwrap().len(), 0);
 
     // 10. `daemon stop`
     let daemon_stop = run_cli(

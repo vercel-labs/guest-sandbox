@@ -84,3 +84,17 @@ Treat these invariants as hard boundaries; do not weaken them for convenience:
 6. **Rust safety and lint policy.** `unsafe_code = "forbid"`,
    `missing_docs = "warn"`, and `clippy::pedantic` with `-D warnings` apply
    across the Rust workspace.
+
+## Implementation Constraints
+
+1. **Typed wire deserialization over `serde_json::Value`.** CLI and client
+   code talking to `guest-sandbox-daemon` must deserialize HTTP responses into
+   explicit `serde::Deserialize` structs matching `sandbox_sdk.rs` (and
+   `scb.rs`) rather than ad-hoc `Value::get(...)` chains that silently return
+   `None` when a field name differs.
+2. **Exercise human output and edge paths in E2E tests.** CLI integration tests
+   must assert human-formatted output (such as `ls` routes and error output)
+   and relative/default paths—not only `--json` happy paths.
+3. **Ground docs examples in live code.** Verify documented CLI flags, JSON
+   schemas, and `@vercel/sandbox` snippets against clap definitions, daemon
+   handlers, and real SDK types rather than writing from memory.

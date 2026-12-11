@@ -28,8 +28,7 @@ const landingLinks = [
 ];
 
 const quickPreview = `npm install --global guest-sandbox
-guest-sandbox doctor
-guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev`;
+guest-sandbox run --copy . --grant ai-gateway --allowed-domain registry.npmjs.org -- npx -y your-coding-agent`;
 
 export default async function Home() {
   if (project.mode === "docs") redirect("/docs");
