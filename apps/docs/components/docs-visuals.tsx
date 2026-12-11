@@ -25,7 +25,10 @@ const BOUNDARY_ROWS = [
 export function TrustBoundaryDiagram() {
   return (
     <figure className="not-prose my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-100)]">
-      <div className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] sm:grid-cols-2 sm:divide-x sm:divide-y-0 border-b border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
+      <div className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] border-b border-[var(--color-gray-400)] bg-[var(--color-background-200)] sm:grid-cols-[120px_1fr_1fr] sm:divide-x sm:divide-y-0">
+        <div className="hidden items-center px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)] sm:flex">
+          Boundary
+        </div>
         <div className="flex items-center justify-between gap-2 px-4 py-2.5">
           <span className="text-xs font-semibold tracking-tight text-[var(--color-gray-1000)]">
             Your Machine (Host)
@@ -48,27 +51,24 @@ export function TrustBoundaryDiagram() {
         {BOUNDARY_ROWS.map((row) => (
           <div
             key={row.label}
-            className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] sm:grid-cols-2 sm:divide-x sm:divide-y-0"
+            className="grid grid-cols-1 divide-y divide-[var(--color-gray-400)] sm:grid-cols-[120px_1fr_1fr] sm:divide-x sm:divide-y-0"
           >
-            <div className="min-w-0 px-4 py-3">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)]">
-                {row.label}
-              </div>
-              <div className="mt-0.5 text-sm font-medium text-[var(--color-gray-1000)]">
+            <div className="flex items-center bg-[var(--color-background-200)]/60 px-3.5 py-2 text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)] sm:py-3.5">
+              {row.label}
+            </div>
+            <div className="min-w-0 px-4 py-3.5">
+              <div className="text-sm font-medium text-[var(--color-gray-1000)]">
                 {row.hostTitle}
               </div>
-              <div className="mt-1 truncate font-mono text-xs text-[var(--color-gray-900)]">
+              <div className="mt-1 break-all font-mono text-xs text-[var(--color-gray-900)]">
                 {row.hostCode}
               </div>
             </div>
-            <div className="min-w-0 px-4 py-3">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--color-gray-900)] sm:invisible">
-                {row.label}
-              </div>
-              <div className="mt-0.5 text-sm font-medium text-[var(--color-gray-1000)]">
+            <div className="min-w-0 px-4 py-3.5">
+              <div className="text-sm font-medium text-[var(--color-gray-1000)]">
                 {row.guestTitle}
               </div>
-              <div className="mt-1 truncate font-mono text-xs text-[var(--color-gray-900)]">
+              <div className="mt-1 break-all font-mono text-xs text-[var(--color-gray-900)]">
                 {row.guestCode}
               </div>
             </div>
@@ -125,9 +125,11 @@ export function TerminalPreview({
 export function ReferenceList({
   items,
   monoTitle = false,
+  monoMeta = false,
 }: {
   items: { title: string; meta?: string; description: string }[];
   monoTitle?: boolean;
+  monoMeta?: boolean;
 }) {
   return (
     <dl className="not-prose my-6 divide-y divide-[var(--color-gray-400)] rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-100)]">
@@ -146,9 +148,9 @@ export function ReferenceList({
             {item.meta && (
               <span
                 className={
-                  monoTitle
-                    ? "text-xs text-[var(--color-gray-900)]"
-                    : "font-mono text-xs text-[var(--color-gray-900)]"
+                  monoMeta || !monoTitle
+                    ? "font-mono text-xs text-[var(--color-gray-900)]"
+                    : "text-xs text-[var(--color-gray-900)]"
                 }
               >
                 {item.meta}
