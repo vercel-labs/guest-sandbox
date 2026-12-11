@@ -313,163 +313,148 @@ impl ManagedSandboxProvider {
             policy.validate()?;
         }
 
-        // Phase 1: Under source's per-sandbox op-lock, verify source state, quiesce
-        // if running, and atomically stage the forked sandbox directory (.fork-staging-*).
-        let staged = self.with_record_op(source_id, || {
-            let (source_info, source_runtime, source_routes, source_disk, source_base_image) = {
-                let state = self.lock_state()?;
-                let record = state.record(source_id)?;
-                if record.liveness_unproven {
-                    return Err(SandboxError::conflict(
-                        "cannot fork sandbox while its previous launch liveness is unproven",
-                    ));
-                }
-                if !matches!(
-                    record.info.status,
-                    SandboxStatus::Running | SandboxStatus::Stopped
-                ) {
-                    return Err(SandboxError::invalid_request(format!(
-                        "cannot fork sandbox {source_id} in status {:?}",
-                        record.info.status
-                    )));
-                }
-                let disk = record.disk.clone().ok_or_else(|| {
-                    SandboxError::provider(format!(
-                        "source sandbox {source_id} has no disk handle available to fork"
-                    ))
-                })?;
-                (
-                    record.info.clone(),
-                    record.spec.runtime.clone(),
-                    record.spec.route_requests.clone(),
-                    disk,
-                    record.spec.source_image_path.clone(),
-                )
-            };
+        // Phase 1: Acquire the source sandbox's op-lock directly so we can acquire the
+        // fork's op-lock before releasing the source lock (zero unlocked gap between
+        // reservation, disk staging, and `boot_runtime`).
+        let (source_incarnation, source_op) = {
+            let state = self.lock_state()?;
+            let record = state.record(source_id)?;
+            (record.incarnation, Arc::clone(&record.op))
+        };
+        let source_guard = self.lock_op(source_id, source_incarnation, &source_op)?;
 
-            let (persistent, persist_processes) = match request.persistence {
-                Some(mode) => mode.to_flags(),
-                None => (source_info.persistent, source_info.persist_processes),
-            };
-            if persist_processes && !self.config.process_persistence {
-                return Err(SandboxError::unsupported("persistent_processes"));
+        let (source_info, source_runtime, source_routes, source_disk, source_base_image) = {
+            let state = self.lock_state()?;
+            let record = state.record(source_id)?;
+            if record.liveness_unproven {
+                return Err(SandboxError::conflict(
+                    "cannot fork sandbox while its previous launch liveness is unproven",
+                ));
             }
-
-            let requested_resources = request.resources.unwrap_or(source_info.resources);
-            let effective = VmResources::from_request(Some(requested_resources))?;
-            let route_requests = request.routes.clone().unwrap_or(source_routes);
-            let timeout_ms = request.timeout_ms.or(source_info.timeout_ms);
-            let labels = request.labels.clone().unwrap_or(source_info.labels);
-
-            if source_info.status == SandboxStatus::Running {
-                let _ = self.sync_filesystem_bounded(source_id);
+            if !matches!(
+                record.info.status,
+                SandboxStatus::Running | SandboxStatus::Stopped
+            ) {
+                return Err(SandboxError::invalid_request(format!(
+                    "cannot fork sandbox {source_id} in status {:?}",
+                    record.info.status
+                )));
             }
+            let disk = record.disk.clone().ok_or_else(|| {
+                SandboxError::provider(format!(
+                    "source sandbox {source_id} has no disk handle available to fork"
+                ))
+            })?;
+            (
+                record.info.clone(),
+                record.spec.runtime.clone(),
+                record.spec.route_requests.clone(),
+                disk,
+                record.spec.source_image_path.clone(),
+            )
+        };
 
-            let now = self.clock.now_unix_ms();
-            let created_info = SandboxInfo {
-                id: fork_id,
-                name: name.clone(),
-                persistent,
-                persist_processes,
-                labels,
-                resources: SandboxResources {
-                    vcpus: Some(effective.vcpus),
-                    memory_mib: Some(effective.memory_mib),
-                    disk_mib: None,
-                },
-                status: SandboxStatus::Created,
-                status_updated_at_unix_ms: now,
-                architecture: source_info.architecture,
-                image: source_info.image.clone(),
-                default_cwd: source_info.default_cwd.clone(),
-                routes: Vec::new(),
-                created_at_unix_ms: now,
-                expires_at_unix_ms: timeout_ms.map(|timeout| now.saturating_add(timeout)),
-                timeout_ms,
-                network_policy: None,
-            };
+        let (persistent, persist_processes) = match request.persistence {
+            Some(mode) => mode.to_flags(),
+            None => (source_info.persistent, source_info.persist_processes),
+        };
+        if persist_processes && !self.config.process_persistence {
+            return Err(SandboxError::unsupported("persistent_processes"));
+        }
 
-            let (incarnation, op) = self.reserve_sandbox(
-                created_info.clone(),
-                RetainedSpec {
-                    runtime: source_runtime.clone(),
-                    timeout_ms,
-                    route_requests: route_requests.clone(),
-                    source_image_path: source_base_image.clone(),
-                },
-            )?;
-            // Lock the newly reserved fork while staging and attaching its disk so
-            // a concurrent delete/stop cannot race the reservation before `disk` is
-            // attached and persisted.
-            let fork_operation = match self.lock_op(fork_id, incarnation, &op) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    self.remove_reservation(fork_id);
-                    return Err(error);
-                }
-            };
+        let requested_resources = request.resources.unwrap_or(source_info.resources);
+        let effective = VmResources::from_request(Some(requested_resources))?;
+        let route_requests = request.routes.clone().unwrap_or(source_routes);
+        let timeout_ms = request.timeout_ms.or(source_info.timeout_ms);
+        let labels = request.labels.clone().unwrap_or(source_info.labels);
 
-            let initial_record = DiskSandboxRecord {
-                info: created_info,
+        if source_info.status == SandboxStatus::Running {
+            let _ = self.sync_filesystem_bounded(source_id);
+        }
+
+        let now = self.clock.now_unix_ms();
+        let created_info = SandboxInfo {
+            id: fork_id,
+            name,
+            persistent,
+            persist_processes,
+            labels,
+            resources: SandboxResources {
+                vcpus: Some(effective.vcpus),
+                memory_mib: Some(effective.memory_mib),
+                disk_mib: None,
+            },
+            status: SandboxStatus::Created,
+            status_updated_at_unix_ms: now,
+            architecture: source_info.architecture,
+            image: source_info.image.clone(),
+            default_cwd: source_info.default_cwd.clone(),
+            routes: Vec::new(),
+            created_at_unix_ms: now,
+            expires_at_unix_ms: timeout_ms.map(|timeout| now.saturating_add(timeout)),
+            timeout_ms,
+            network_policy: None,
+        };
+
+        let (fork_incarnation, fork_op) = self.reserve_sandbox(
+            created_info.clone(),
+            RetainedSpec {
                 runtime: source_runtime.clone(),
                 timeout_ms,
-                routes: route_requests.clone(),
-                network_policy: PersistedNetworkPolicy::NonSecret {
-                    policy: NetworkPolicy::deny_all(),
-                    expires_at_unix_ms: None,
-                },
-                launch_state: LaunchState::NotLaunched,
-            };
-            let disk = match self
-                .disk
-                .prepare_fork(&source_disk, fork_id, &initial_record)
-            {
-                Ok(disk) => disk,
-                Err(error) => {
-                    drop(fork_operation);
-                    self.remove_reservation(fork_id);
-                    return Err(error);
-                }
-            };
-            let cleanup = BootCleanup::with_disk(Some(&disk));
-            if let Err(error) = self.attach_disk(fork_id, &disk) {
-                return Err(self.abort_runtime(fork_id, cleanup, error));
+                route_requests: route_requests.clone(),
+                source_image_path: source_base_image.clone(),
+            },
+        )?;
+        // Hold `fork_guard` continuously from reservation through `boot_runtime` so no
+        // concurrent stop/delete can race the fork before boot completes.
+        let fork_guard = match self.lock_op(fork_id, fork_incarnation, &fork_op) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.remove_reservation(fork_id);
+                return Err(error);
             }
-            if let Err(error) = self.persist_current(fork_id) {
-                return Err(self.abort_runtime(fork_id, cleanup, error));
-            }
-            if let Err(error) = self.advance(fork_id, SandboxStatus::Starting, None) {
-                return Err(self.abort_runtime(fork_id, cleanup, error));
-            }
-            drop(fork_operation);
+        };
 
-            Ok((
-                incarnation,
-                op,
-                disk,
-                source_info.architecture,
-                source_runtime,
-                source_base_image,
-                requested_resources,
-                persist_processes,
-                route_requests,
-            ))
-        })?;
+        let initial_record = DiskSandboxRecord {
+            info: created_info,
+            runtime: source_runtime.clone(),
+            timeout_ms,
+            routes: route_requests.clone(),
+            network_policy: PersistedNetworkPolicy::NonSecret {
+                policy: NetworkPolicy::deny_all(),
+                expires_at_unix_ms: None,
+            },
+            launch_state: LaunchState::NotLaunched,
+        };
+        let disk = match self
+            .disk
+            .prepare_fork(&source_disk, fork_id, &initial_record)
+        {
+            Ok(disk) => disk,
+            Err(error) => {
+                drop(fork_guard);
+                self.remove_reservation(fork_id);
+                return Err(error);
+            }
+        };
 
-        // Phase 2: Source op-lock is now released and the fork is already in
-        // `Starting` with its disk attached. Lock the fork and boot via `boot_runtime`.
-        let (
-            incarnation,
-            op,
-            disk,
-            architecture,
-            runtime,
-            source_base_image,
-            requested_resources,
-            persist_processes,
-            route_requests,
-        ) = staged;
-        let _fork_operation = self.lock_op(fork_id, incarnation, &op)?;
+        // Release source lock as soon as the disk clone is staged so source operations
+        // are not blocked while the forked VM boots.
+        drop(source_guard);
+
+        let cleanup = BootCleanup::with_disk(Some(&disk));
+        if let Err(error) = self.attach_disk(fork_id, &disk) {
+            return Err(self.abort_runtime(fork_id, cleanup, error));
+        }
+        if let Err(error) = self.persist_current(fork_id) {
+            return Err(self.abort_runtime(fork_id, cleanup, error));
+        }
+        if let Err(error) = self.advance(fork_id, SandboxStatus::Starting, None) {
+            return Err(self.abort_runtime(fork_id, cleanup, error));
+        }
+
+        let architecture = source_info.architecture;
+        let runtime = source_runtime;
 
         let initial_policy = Some(SetNetworkPolicyRequest::from_policy(
             request
@@ -477,7 +462,7 @@ impl ManagedSandboxProvider {
                 .clone()
                 .unwrap_or_else(NetworkPolicy::deny_all),
         ));
-        self.boot_runtime(
+        let booted = self.boot_runtime(
             fork_id,
             &BootPlan {
                 architecture,
@@ -491,7 +476,9 @@ impl ManagedSandboxProvider {
                 policy: initial_policy,
             },
             Some(&disk),
-        )
+        );
+        drop(fork_guard);
+        booted
     }
 
     /// Start network and VM for a disk, reapply any acknowledged policy, then mark the sandbox running.
