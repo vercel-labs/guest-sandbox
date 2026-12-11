@@ -1,7 +1,7 @@
 //! NTFS sparse file IOCTLs and handle-based physical allocated size queries.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::fs::MetadataExt;
@@ -520,6 +520,7 @@ fn copy_skipping_zeros(src: &mut File, dst: &mut File, buffer: &mut [u8]) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn refs_clone_extents_aligns_tail_and_chunks_under_4gib() {
