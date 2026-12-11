@@ -203,6 +203,10 @@ impl EgressAuthority {
     }
 
     fn from_pem_parts_at(cert_pem: &str, key_pem: &str, now: OffsetDateTime) -> NetResult<Self> {
+        let cert_pem_lf = normalize_pem_lf(cert_pem);
+        let key_pem_lf = Zeroizing::new(normalize_pem_lf(key_pem));
+        let cert_pem = cert_pem_lf.as_str();
+        let key_pem = key_pem_lf.as_str();
         let ca_cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|err| {
             NetError::InvalidInput(format!("egress: parse CA certificate: {err}"))
         })?;
@@ -276,7 +280,7 @@ impl EgressAuthority {
         Ok(Self {
             scb_ca,
             ca_cert_der,
-            ca_cert_pem: cert_pem.to_owned(),
+            ca_cert_pem: cert_pem_lf,
             ca_not_after: not_after,
             spki_sha256,
             issuer,
@@ -754,6 +758,14 @@ fn split_combined_pem(combined_pem: &str) -> NetResult<(String, Zeroizing<String
         NetError::InvalidInput("egress: CA keypair is missing private key PEM block".to_string())
     })?;
     Ok((cert_pem, key_pem))
+}
+
+fn normalize_pem_lf(pem: &str) -> String {
+    let mut normalized = pem.replace("\r\n", "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized
 }
 
 fn persist_cert_authority(path: &Path, authority: EgressAuthority) -> NetResult<EgressAuthority> {

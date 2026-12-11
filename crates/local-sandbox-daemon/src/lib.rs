@@ -2481,7 +2481,7 @@ mod tests {
     async fn sdk_facade_rejects_backslash_parent_segments_in_file_writes() {
         let app = test_router();
         let sandbox_name = create_sdk_sandbox(&app).await;
-        let body = sdk_file_write_archive(&[("..\\evil.txt", "nope", None)]);
+        let body = sdk_file_write_raw_archive(&[("..\\evil.txt", "nope", None)]);
 
         let response = app
             .clone()
@@ -2651,6 +2651,33 @@ mod tests {
             assert_eq!(body["code"], json!(expected_code));
             assert!(!body["message"].as_str().unwrap().contains("secret"));
         }
+    }
+
+    fn sdk_file_write_raw_archive(files: &[(&str, &str, Option<u32>)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        {
+            let encoder =
+                flate2::write::GzEncoder::new(&mut archive, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for (path, contents, mode) in files {
+                let mut header = tar::Header::new_gnu();
+                let name_bytes = path.as_bytes();
+                let gnu = header.as_gnu_mut().unwrap();
+                assert!(
+                    name_bytes.len() < gnu.name.len(),
+                    "raw tar test path too long: {path}"
+                );
+                gnu.name[..name_bytes.len()].copy_from_slice(name_bytes);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(contents.len() as u64);
+                header.set_mode(mode.unwrap_or(0o644));
+                header.set_cksum();
+                builder.append(&header, contents.as_bytes()).unwrap();
+            }
+            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        archive
     }
 
     fn sdk_file_write_archive(files: &[(&str, &str, Option<u32>)]) -> Vec<u8> {
