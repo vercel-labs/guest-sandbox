@@ -61,6 +61,7 @@ jobs:
           - local-sandbox-guest-agent
           - local-sandbox-vz
           - local-sandbox-linux
+          - local-sandbox-windows
           - local-sandbox-daemon
           - local-sandbox-cli
           - local-sandbox-xtask
@@ -262,6 +263,7 @@ jobs:
             -p local-sandbox-core \
             -p local-sandbox-net \
             -p local-sandbox-oci \
+            -p local-sandbox-windows \
             -p local-sandbox-daemon \
             -p local-sandbox-cli \
             -- -D warnings
@@ -275,6 +277,7 @@ jobs:
             -p local-sandbox-core \
             -p local-sandbox-net \
             -p local-sandbox-oci \
+            -p local-sandbox-windows \
             -p local-sandbox-daemon \
             -p local-sandbox-cli
 

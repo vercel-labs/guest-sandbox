@@ -144,9 +144,142 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-windows:
+    name: Build windows-x86_64
+    needs: plan
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: daemon-windows-x86_64
+      - name: Build daemon and CLI release binaries (static CRT)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --locked -p local-sandbox-daemon -p local-sandbox-cli
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $daemonFile = "local-sandbox-daemon-windows-x86_64.exe"
+          $cliFile = "local-sandbox-windows-x86_64.exe"
+          Copy-Item -Path target\release\local-sandbox-daemon.exe -Destination "dist\$daemonFile" -Force
+          Copy-Item -Path target\release\local-sandbox.exe -Destination "dist\$cliFile" -Force
+
+          & "dist\$daemonFile" --help | Out-Null
+          & "dist\$cliFile" --help | Out-Null
+
+          foreach ($name in @($daemonFile, $cliFile)) {
+            $sha = (Get-FileHash -Algorithm SHA256 -Path "dist\$name").Hash.ToLowerInvariant()
+            "$sha  $name" | Set-Content -Path "dist\$name.sha256" -Encoding utf8NoBOM
+          }
+      - name: Verify PE imports (static CRT gate)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          if (-not $vsPath) {
+            throw "Visual Studio VC Tools installation not found via vswhere.exe"
+          }
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe (Hostx64\x64) not found under $vsPath"
+          }
+
+          $system32 = Join-Path $env:SystemRoot 'System32'
+          foreach ($bin in @('dist\local-sandbox-daemon-windows-x86_64.exe', 'dist\local-sandbox-windows-x86_64.exe')) {
+            $resolved = (Resolve-Path $bin).Path
+            $output = & $dumpbin.FullName /dependents $resolved
+            $output | ForEach-Object { Write-Host $_ }
+
+            $dlls = @()
+            $inDeps = $false
+            foreach ($line in $output) {
+              if ($line -match 'Image has the following (delay load )?dependencies:') {
+                $inDeps = $true
+                continue
+              }
+              if ($inDeps) {
+                $trimmed = $line.Trim()
+                if ($trimmed -match '^Summary$') {
+                  $inDeps = $false
+                  continue
+                }
+                if ($trimmed -match '\.dll$') {
+                  $dlls += $trimmed
+                }
+              }
+            }
+            if ($dlls.Count -eq 0) {
+              throw "Failed to parse any DLL imports from dumpbin /dependents output for $bin"
+            }
+
+            $forbidden = $dlls | Where-Object {
+              $_ -match '^(?i)(VCRUNTIME|MSVCP|CONCRT|ucrtbased)'
+            }
+            if ($forbidden) {
+              throw "Forbidden MSVC runtime DLL imports found in ${bin}: $($forbidden -join ', ')"
+            }
+
+            $unexpected = @()
+            foreach ($dll in $dlls) {
+              if ($dll -match '^(?i)(api-ms-win-|ext-ms-win-)') {
+                continue
+              }
+              if (-not (Test-Path (Join-Path $system32 $dll))) {
+                $unexpected += $dll
+              }
+            }
+            if ($unexpected.Count -gt 0) {
+              throw "Non-System32 DLL imports found in ${bin}: $($unexpected -join ', ')"
+            }
+
+            Write-Host "PE import gate passed for $bin ($($dlls.Count) System32/API-set DLLs): $($dlls -join ', ')"
+          }
+      - name: Generate third-party notices
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $noticesFile = "THIRD_PARTY_NOTICES-windows-x86_64.txt"
+          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices `
+            --packages local-sandbox-daemon,local-sandbox-cli `
+            --target x86_64-pc-windows-msvc `
+            --title "LOCAL-SANDBOX DAEMON AND CLI (windows-x86_64) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" `
+            --output "dist\$noticesFile"
+          if ((Get-Item "dist\$noticesFile").Length -eq 0) {
+            throw "dist\$noticesFile is empty"
+          }
+          $sha = (Get-FileHash -Algorithm SHA256 -Path "dist\$noticesFile").Hash.ToLowerInvariant()
+          "$sha  $noticesFile" | Set-Content -Path "dist\$noticesFile.sha256" -Encoding utf8NoBOM
+      - name: Upload binaries for publication job
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-sandbox-daemon-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish OCI artifact
-    needs: [plan, build]
+    needs: [plan, build, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -207,6 +340,10 @@ jobs:
           linux_arm_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-linux-arm64.sha256)
           linux_arm_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-linux-arm64.txt.sha256)
 
+          win_x86_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-windows-x86_64.exe.sha256)
+          win_x86_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-windows-x86_64.exe.sha256)
+          win_x86_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-windows-x86_64.txt.sha256)
+
           license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
 
           jq -n \
@@ -224,6 +361,9 @@ jobs:
             --arg linux_arm_daemon_sha "$linux_arm_daemon_sha" \
             --arg linux_arm_cli_sha "$linux_arm_cli_sha" \
             --arg linux_arm_notices_sha "$linux_arm_notices_sha" \
+            --arg win_x86_daemon_sha "$win_x86_daemon_sha" \
+            --arg win_x86_cli_sha "$win_x86_cli_sha" \
+            --arg win_x86_notices_sha "$win_x86_notices_sha" \
             --arg license_sha "$license_sha" \
             '{
               schema_version: 2,
@@ -274,6 +414,20 @@ jobs:
                     file: "THIRD_PARTY_NOTICES-linux-arm64.txt",
                     sha256: $linux_arm_notices_sha
                   }
+                },
+                "windows-x86_64": {
+                  daemon: {
+                    file: "local-sandbox-daemon-windows-x86_64.exe",
+                    sha256: $win_x86_daemon_sha
+                  },
+                  cli: {
+                    file: "local-sandbox-windows-x86_64.exe",
+                    sha256: $win_x86_cli_sha
+                  },
+                  third_party_notices: {
+                    file: "THIRD_PARTY_NOTICES-windows-x86_64.txt",
+                    sha256: $win_x86_notices_sha
+                  }
                 }
               },
               licenses: {
@@ -308,11 +462,14 @@ jobs:
             local-sandbox-linux-x86_64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
             local-sandbox-daemon-linux-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
             local-sandbox-linux-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
+            local-sandbox-daemon-windows-x86_64.exe:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
+            local-sandbox-windows-x86_64.exe:application/vnd.vercel.local-sandbox.cli.binary.v1 \
             daemon-manifest.json:application/vnd.vercel.local-sandbox.daemon.manifest.v1 \
             LICENSE:text/plain \
             THIRD_PARTY_NOTICES-darwin-arm64.txt:text/plain \
             THIRD_PARTY_NOTICES-linux-x86_64.txt:text/plain \
-            THIRD_PARTY_NOTICES-linux-arm64.txt:text/plain
+            THIRD_PARTY_NOTICES-linux-arm64.txt:text/plain \
+            THIRD_PARTY_NOTICES-windows-x86_64.txt:text/plain
           digest=$(oras manifest fetch --descriptor "$reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
           echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
@@ -333,10 +490,13 @@ jobs:
           }
 
           verify_sha '.licenses.license.sha256' LICENSE
-          for target in darwin-arm64 linux-x86_64 linux-arm64; do
-            verify_sha ".binaries[\"${target}\"].daemon.sha256" "local-sandbox-daemon-${target}"
-            verify_sha ".binaries[\"${target}\"].cli.sha256" "local-sandbox-${target}"
-            verify_sha ".binaries[\"${target}\"].third_party_notices.sha256" "THIRD_PARTY_NOTICES-${target}.txt"
+          for target in darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64; do
+            daemon_file=$(jq -er ".binaries[\"${target}\"].daemon.file" verify/daemon-manifest.json)
+            cli_file=$(jq -er ".binaries[\"${target}\"].cli.file" verify/daemon-manifest.json)
+            notices_file=$(jq -er ".binaries[\"${target}\"].third_party_notices.file" verify/daemon-manifest.json)
+            verify_sha ".binaries[\"${target}\"].daemon.sha256" "$daemon_file"
+            verify_sha ".binaries[\"${target}\"].cli.sha256" "$cli_file"
+            verify_sha ".binaries[\"${target}\"].third_party_notices.sha256" "$notices_file"
           done
 
           echo "Published verified multi-arch daemon artifact: $DIGEST_REFERENCE"
@@ -344,7 +504,7 @@ jobs:
             echo "### Published multi-arch daemon OCI artifact"
             echo ""
             echo "- Reference: \`$DIGEST_REFERENCE\`"
-            for target in darwin-arm64 linux-x86_64 linux-arm64; do
+            for target in darwin-arm64 linux-x86_64 linux-arm64 windows-x86_64; do
               dsha=$(jq -er ".binaries[\"${target}\"].daemon.sha256" verify/daemon-manifest.json)
               csha=$(jq -er ".binaries[\"${target}\"].cli.sha256" verify/daemon-manifest.json)
               echo "- \`${target}\`: daemon \`${dsha}\`, cli \`${csha}\`"

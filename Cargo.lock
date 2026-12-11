@@ -1256,6 +1256,7 @@ dependencies = [
  "local-sandbox-oci",
  "local-sandbox-vz",
  "local-sandbox-win32",
+ "local-sandbox-windows",
  "rustix",
  "serde",
  "serde_json",
@@ -1305,6 +1306,7 @@ dependencies = [
  "local-sandbox-scb",
  "local-sandbox-vz",
  "local-sandbox-win32",
+ "local-sandbox-windows",
  "rustix",
  "rustls",
  "rustls-pki-types",
@@ -1499,6 +1501,25 @@ name = "local-sandbox-win32"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "local-sandbox-windows"
+version = "0.1.0"
+dependencies = [
+ "local-sandbox-core",
+ "local-sandbox-net",
+ "local-sandbox-oci",
+ "local-sandbox-scb",
+ "local-sandbox-win32",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

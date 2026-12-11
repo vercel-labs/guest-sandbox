@@ -6,10 +6,10 @@ mod image_bundle;
 mod runtime_image;
 
 use anyhow::{bail, Context};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::{Parser, Subcommand, ValueEnum};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use local_sandbox_core::runtime::default_sandboxes_dir;
 #[cfg(any(target_os = "macos", test))]
 use local_sandbox_core::runtime::DEFAULT_VZ_RUNNER_FILENAME;
@@ -19,9 +19,9 @@ use local_sandbox_core::runtime::{
     DEFAULT_BASE_IMAGE_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY,
     ENV_VZ_RUNNER,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use local_sandbox_core::runtime::{default_base_image_path, default_initrd_filename};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use local_sandbox_core::{
     CommandStatus, CommandWait, CreateCommandRequest, CreateSandboxRequest, FileWrite,
     ReadFileRequest, SandboxProvider, WriteFilesRequest,
@@ -41,6 +41,12 @@ use local_sandbox_oci::{
 use local_sandbox_vz::{
     query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
     UnpackOciRequest as VzUnpackOciRequest, VzConfig, VzImageResolver, VzProvider,
+};
+#[cfg(target_os = "windows")]
+use local_sandbox_windows::{
+    check_windows_host_readiness, default_short_socket_root_dir, probe_openvmm_version,
+    unpack_oci_layers as windows_unpack_oci_layers, UnpackOciRequest as WindowsUnpackOciRequest,
+    WindowsConfig, WindowsImageResolver, WindowsProvider, DEFAULT_VMM_BINARY_FILENAME,
 };
 use std::{
     path::PathBuf,
@@ -62,18 +68,18 @@ struct Args {
 enum Command {
     /// Print CLI and contract health.
     Health,
-    /// Check host virtualization, storage, and runtime cache readiness (macOS and Linux).
+    /// Check host virtualization, storage, and runtime cache readiness (macOS, Linux, and Windows).
     Doctor(doctor::DoctorArgs),
-    /// Query host virtualization capabilities (`Virtualization.framework` on macOS, KVM Firecracker on Linux).
+    /// Query host virtualization capabilities (`Virtualization.framework` on macOS, KVM Firecracker on Linux, WHP `OpenVMM` on Windows).
     Capabilities {
         /// Optional explicit path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
-        /// Optional explicit path to the Firecracker VMM binary (Linux).
+        /// Optional explicit path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows).
         #[arg(long, env = ENV_VMM_BINARY)]
         vmm_binary: Option<PathBuf>,
     },
-    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `node24`).
+    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`).
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,
@@ -162,7 +168,7 @@ enum ImageCommand {
         /// Path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
-        /// Path to the Firecracker VMM binary (Linux).
+        /// Path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows).
         #[arg(long, env = ENV_VMM_BINARY)]
         vmm_binary: Option<PathBuf>,
         /// Timeout in seconds for the air-gapped unpacker microVM.
@@ -186,7 +192,7 @@ enum ImageCommand {
         /// Path to the `local-sandbox-vz` Swift runner binary (macOS), used with `--boot`.
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
-        /// Path to the Firecracker VMM binary (Linux), used with `--boot`.
+        /// Path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows), used with `--boot`.
         #[arg(long, env = ENV_VMM_BINARY)]
         vmm_binary: Option<PathBuf>,
     },
@@ -206,7 +212,7 @@ enum ImageCommand {
         /// Path to the `local-sandbox-vz` Swift runner binary (macOS).
         #[arg(long, env = ENV_VZ_RUNNER)]
         vz_runner: Option<PathBuf>,
-        /// Path to the Firecracker VMM binary (Linux).
+        /// Path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows).
         #[arg(long, env = ENV_VMM_BINARY)]
         vmm_binary: Option<PathBuf>,
     },
@@ -268,8 +274,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     allow(clippy::unused_async)
 )]
 async fn run_capabilities_command(
@@ -334,11 +341,58 @@ async fn run_capabilities_command(
         );
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = vz_runner;
+        let doctor_report = check_windows_host_readiness(&default_sandboxes_dir());
+        let vmm_path = if let Ok(path) = resolve_or_pull_runtime_file(
+            vmm_binary,
+            DEFAULT_VMM_BINARY_FILENAME,
+            "--vmm-binary",
+            RuntimeComponent::Openvmm,
+            offline,
+        )
+        .await
+        {
+            Some(path)
+        } else {
+            cli_runtime_installer()
+                .ok()
+                .and_then(|installer| installer.status().ok())
+                .and_then(|statuses| {
+                    statuses
+                        .into_iter()
+                        .find(|s| s.component == RuntimeComponent::Openvmm && s.path.is_file())
+                        .map(|s| s.path)
+                })
+        };
+        let openvmm_version = vmm_path
+            .as_deref()
+            .and_then(|p| probe_openvmm_version(p).ok());
+        let provider = WindowsProvider::new(WindowsConfig::default());
+        let caps = provider
+            .capabilities()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": caps.provider,
+                "architectures": caps.architectures,
+                "features": caps.features,
+                "whp": doctor_report.whp_status,
+                "storage": doctor_report.storage_status,
+                "vmmBinary": vmm_path,
+                "openvmmVersion": openvmm_version,
+            }))?
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (vz_runner, vmm_binary, offline);
         bail!(
-            "local-sandbox capabilities is supported on macOS and Linux (current OS: {})",
+            "local-sandbox capabilities is supported on macOS, Linux, and Windows (current OS: {})",
             std::env::consts::OS
         );
     }
@@ -476,7 +530,48 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
             };
 
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(target_os = "windows")]
+            let report = {
+                let _ = vz_runner;
+                let vmm = resolve_or_pull_runtime_file(
+                    vmm_binary,
+                    DEFAULT_VMM_BINARY_FILENAME,
+                    "--vmm-binary",
+                    RuntimeComponent::Openvmm,
+                    offline,
+                )
+                .await?;
+                let kernel = resolve_or_pull_runtime_file(
+                    kernel,
+                    default_kernel_filename(),
+                    "--kernel",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
+                let initrd = resolve_or_pull_runtime_file(
+                    initrd,
+                    default_initrd_filename(),
+                    "--initrd",
+                    RuntimeComponent::Kernel,
+                    offline,
+                )
+                .await?;
+
+                let mut request =
+                    WindowsUnpackOciRequest::new(vmm, kernel, initrd, layer_inputs, output);
+                request.disk_size_mib = disk_size_mib;
+                request.label = Some(label);
+                request.oci_config = oci_config;
+                request.timeout = timeout;
+
+                tokio::task::spawn_blocking(move || windows_unpack_oci_layers(request))
+                    .await
+                    .context("join OpenVMM OCI unpacker task")?
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            };
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 let _ = (
                     layer_inputs,
@@ -491,12 +586,12 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
                     timeout,
                 );
                 bail!(
-                    "OCI image unpack requires macOS or Linux (current OS: {})",
+                    "OCI image unpack requires macOS, Linux, or Windows (current OS: {})",
                     std::env::consts::OS
                 );
             }
 
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ImageCommand::Check {
@@ -539,13 +634,21 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             .remove_image(&target)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(target_os = "windows")]
+            let report = WindowsImageResolver::from_config(&WindowsConfig {
+                offline,
+                ..WindowsConfig::default()
+            })
+            .remove_image(&target)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 let _ = target;
-                bail!("image rm requires macOS or Linux");
+                bail!("image rm requires macOS, Linux, or Windows");
             }
 
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             println!(
                 "removed tags={} digests={} freed={}",
                 report.removed_tags.len(),
@@ -559,7 +662,7 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
 
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     allow(clippy::unused_async)
 )]
 async fn run_image_pull_command(
@@ -685,7 +788,51 @@ async fn run_image_pull_command(
             .map_err(|error| anyhow::anyhow!(error.to_string()))?
     };
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    let pulled = {
+        let _ = vz_runner;
+        let vmm = resolve_or_pull_runtime_file(
+            vmm_binary,
+            DEFAULT_VMM_BINARY_FILENAME,
+            "--vmm-binary",
+            RuntimeComponent::Openvmm,
+            offline,
+        )
+        .await?;
+        let kernel = resolve_or_pull_runtime_file(
+            kernel,
+            default_kernel_filename(),
+            "--kernel",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let initrd = resolve_or_pull_runtime_file(
+            initrd,
+            default_initrd_filename(),
+            "--initrd",
+            RuntimeComponent::Kernel,
+            offline,
+        )
+        .await?;
+        let resolver = WindowsImageResolver::new(
+            default_images_dir(),
+            default_base_image_path(),
+            vmm,
+            kernel,
+            initrd,
+            default_short_socket_root_dir(),
+            host_native_architecture(),
+            offline,
+            OciClientConfig::default(),
+        );
+        resolver
+            .pull_image(&image, requested_arch)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (
             image,
@@ -696,10 +843,10 @@ async fn run_image_pull_command(
             vmm_binary,
             offline,
         );
-        bail!("image pull requires macOS or Linux");
+        bail!("image pull requires macOS, Linux, or Windows");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         println!(
             "{}",
@@ -715,13 +862,13 @@ async fn run_image_pull_command(
 }
 
 fn run_image_ls_command(json: bool, offline: bool) -> anyhow::Result<()> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (json, offline);
-        bail!("image ls requires macOS or Linux");
+        bail!("image ls requires macOS, Linux, or Windows");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         #[cfg(target_os = "macos")]
         let entries = VzImageResolver::from_config(&VzConfig {
@@ -735,6 +882,14 @@ fn run_image_ls_command(json: bool, offline: bool) -> anyhow::Result<()> {
         let entries = LinuxImageResolver::from_config(&LinuxConfig {
             offline,
             ..LinuxConfig::default()
+        })
+        .list_images()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+        #[cfg(target_os = "windows")]
+        let entries = WindowsImageResolver::from_config(&WindowsConfig {
+            offline,
+            ..WindowsConfig::default()
         })
         .list_images()
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -775,7 +930,7 @@ fn run_image_ls_command(json: bool, offline: bool) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn escape_terminal_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -800,7 +955,7 @@ fn parse_cli_architecture(raw: Option<&str>) -> anyhow::Result<Option<SandboxArc
 }
 
 #[allow(clippy::cast_precision_loss)]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn format_bytes_human(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -815,6 +970,7 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_image_check_command(
     image: Option<PathBuf>,
     boot: bool,
@@ -902,10 +1058,41 @@ async fn run_image_check_command(
             .await?;
             run_boot_smoke_check_linux(&image_path, vmm, kernel, initrd).await?;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = vz_runner;
+            let vmm = resolve_or_pull_runtime_file(
+                vmm_binary,
+                DEFAULT_VMM_BINARY_FILENAME,
+                "--vmm-binary",
+                RuntimeComponent::Openvmm,
+                offline,
+            )
+            .await?;
+            let kernel = resolve_or_pull_runtime_file(
+                kernel,
+                default_kernel_filename(),
+                "--kernel",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            let initrd = resolve_or_pull_runtime_file(
+                initrd,
+                default_initrd_filename(),
+                "--initrd",
+                RuntimeComponent::Kernel,
+                offline,
+            )
+            .await?;
+            run_boot_smoke_check_windows(&image_path, vmm, kernel, initrd).await?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (kernel, initrd, vz_runner, vmm_binary);
-            bail!("image boot check requires Apple Silicon macOS or Linux with KVM");
+            bail!(
+                "image boot check requires Apple Silicon macOS, Linux with KVM, or Windows (x86_64) with WHP"
+            );
         }
     }
 
@@ -958,7 +1145,10 @@ fn cli_runtime_installer() -> anyhow::Result<RuntimeInstaller> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 async fn resolve_or_pull_runtime_file(
     explicit: Option<PathBuf>,
     filename: &str,
@@ -1135,7 +1325,50 @@ async fn run_boot_smoke_check_linux(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "windows")]
+async fn run_boot_smoke_check_windows(
+    image: &std::path::Path,
+    vmm_binary: PathBuf,
+    kernel: PathBuf,
+    initrd: PathBuf,
+) -> anyhow::Result<()> {
+    let temp_root = tempfile::Builder::new()
+        .prefix("local-sandbox-image-check-")
+        .tempdir()
+        .context("create temporary image check directory")?;
+    let provider = WindowsProvider::open(WindowsConfig {
+        root_dir: temp_root.path().to_path_buf(),
+        vmm_binary,
+        kernel_path: kernel,
+        initrd_path: initrd,
+        base_image_path: image.to_path_buf(),
+        ..WindowsConfig::default()
+    })
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    .context("open WindowsProvider for image check")?;
+
+    let sandbox = provider
+        .create_sandbox(CreateSandboxRequest {
+            architecture: Some(host_native_architecture()),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("boot OpenVMM sandbox for image check")?;
+
+    let check_result = run_sandbox_smoke_probes(&provider, sandbox.id).await;
+    let delete_result = provider
+        .delete_sandbox(sandbox.id)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()));
+    match (check_result, delete_result) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(check_err), _) => Err(check_err),
+        (Ok(()), Err(delete_err)) => Err(delete_err.context("delete image check sandbox")),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 async fn run_sandbox_smoke_probes<P: SandboxProvider>(
     provider: &P,
     sandbox_id: SandboxId,

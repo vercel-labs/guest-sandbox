@@ -117,7 +117,7 @@ pub(crate) fn prepare_image(
 /// Variant of [`prepare_image`] that additionally enforces `expected_digest_pin`
 /// (from `runtime-lock.json` when booting the auto-pulled default image).
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     allow(dead_code)
 )]
 pub(crate) fn prepare_image_with_expected(

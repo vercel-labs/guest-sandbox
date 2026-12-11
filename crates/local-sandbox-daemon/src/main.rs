@@ -28,7 +28,7 @@ struct Args {
     #[arg(long, env = ENV_VZ_RUNNER, conflicts_with = "in_memory")]
     vz_runner: Option<PathBuf>,
 
-    /// Optional explicit path to the Firecracker VMM binary (Linux).
+    /// Optional explicit path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows).
     #[arg(long, env = ENV_VMM_BINARY, conflicts_with = "in_memory")]
     vmm_binary: Option<PathBuf>,
 

@@ -1,0 +1,47 @@
+[package]
+name = "local-sandbox-windows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+# Narrowly allow `unsafe_code` with explicit `// SAFETY:` comments ONLY for
+# Win32 WHP probing and atomic Job Object / STARTUPINFOEXW process creation.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[dependencies]
+local-sandbox-core = { path = "../local-sandbox-core" }
+local-sandbox-net = { path = "../local-sandbox-net" }
+local-sandbox-oci = { path = "../local-sandbox-oci" }
+local-sandbox-scb = { path = "../local-sandbox-scb" }
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+local-sandbox-win32 = { path = "../local-sandbox-win32" }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
