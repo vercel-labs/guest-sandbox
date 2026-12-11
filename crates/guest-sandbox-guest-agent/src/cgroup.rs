@@ -153,7 +153,6 @@ impl CommandCgroup {
     }
 
     /// Path to the leaf cgroup directory.
-    #[cfg(test)]
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -194,6 +193,51 @@ pub fn cgroup_events_is_unpopulated(cgroup_dir: &Path) -> bool {
         }
     }
     true
+}
+
+/// Signal every process in a leaf command cgroup, including descendants that
+/// created a new session (`setsid`) or process group (`setpgid`).
+///
+/// For `SIGKILL`, writes `1` to `<cgroup_dir>/cgroup.kill` so the kernel
+/// atomically kills the entire cgroup tree (including concurrent forks). When
+/// `cgroup.kill` is absent or for non-`SIGKILL` signals, falls back to reading
+/// `<cgroup_dir>/cgroup.procs` and signaling each PID individually.
+pub fn signal_cgroup_dir(cgroup_dir: &Path, signal: i32) -> io::Result<()> {
+    if signal == libc::SIGKILL {
+        match std::fs::write(cgroup_dir.join("cgroup.kill"), b"1\n") {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let procs = match std::fs::read_to_string(cgroup_dir.join("cgroup.procs")) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let mut first_error: Option<io::Error> = None;
+    for line in procs.lines() {
+        let trimmed = line.trim();
+        let Ok(pid) = trimmed.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let rc = unsafe { libc::kill(pid, signal) };
+        if rc == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(err);
+            }
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Queue of leaf command cgroup directories whose immediate `rmdir` returned
@@ -362,5 +406,27 @@ mod tests {
         );
         assert_eq!(queue.len(), 0);
         assert!(!leaf.exists());
+    }
+
+    #[test]
+    fn signal_cgroup_dir_writes_cgroup_kill_on_sigkill() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = root.path().join("cmd-kill");
+        std::fs::create_dir(&leaf).unwrap();
+        let kill_file = leaf.join("cgroup.kill");
+        std::fs::write(&kill_file, "").unwrap();
+
+        signal_cgroup_dir(&leaf, libc::SIGKILL).unwrap();
+        assert_eq!(std::fs::read_to_string(&kill_file).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn signal_cgroup_dir_handles_missing_files_gracefully() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = root.path().join("cmd-empty");
+        std::fs::create_dir(&leaf).unwrap();
+
+        signal_cgroup_dir(&leaf, libc::SIGTERM).unwrap();
+        signal_cgroup_dir(&leaf, libc::SIGKILL).unwrap();
     }
 }
