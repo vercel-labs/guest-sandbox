@@ -2,10 +2,10 @@
 //! `rm`, `cp`, `snapshot`, `snapshots`) backed by `guest-sandbox-daemon` (RFC 0015 Phase 1).
 
 use crate::daemon_client::{
-    default_daemon_instance_dir, ensure_default_daemon, is_daemon_healthy, read_owner_record,
-    request_json, request_raw, resolve_existing_daemon, resolve_or_start_daemon,
-    runtime_config_path, stop_default_daemon, validate_path_segment, DaemonConnection,
-    DaemonTargetArgs,
+    default_daemon_instance_dir, ensure_default_daemon, read_owner_record, request_json,
+    request_raw, request_raw_with_timeout, resolve_existing_daemon, resolve_or_start_daemon,
+    runtime_config_path, stop_default_daemon, validate_path_segment, verify_owned_daemon,
+    DaemonConnection, DaemonTargetArgs,
 };
 use anyhow::{bail, Context};
 use bytes::Bytes;
@@ -238,13 +238,8 @@ pub(crate) async fn run_daemon(args: DaemonArgs, offline: bool) -> anyhow::Resul
         DaemonCommand::Status { json } => {
             let config_path = runtime_config_path(&instance_dir);
             let owner = read_owner_record(&instance_dir);
-            let conn =
-                crate::daemon_client::resolve_explicit_connection(None, None, Some(&config_path))
-                    .ok();
-            let healthy = match &conn {
-                Some(c) => is_daemon_healthy(c).await,
-                None => false,
-            };
+            let conn = verify_owned_daemon(&instance_dir, None).await;
+            let healthy = conn.is_some();
             if json {
                 println!(
                     "{}",
@@ -337,6 +332,40 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
     }
+    let sessions_resp = request_json(&conn, Method::GET, "/v2/sandboxes/sessions", None)
+        .await
+        .ok();
+    let mut routes_by_sandbox: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(sessions) = sessions_resp
+        .as_ref()
+        .and_then(|v| v.get("sessions"))
+        .and_then(Value::as_array)
+    {
+        for sess in sessions {
+            let route_str = sess
+                .get("routes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let port = r.get("port")?.as_u64()?;
+                            let url = r.get("url")?.as_str()?;
+                            Some(format!("{port}->{url}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if route_str.is_empty() {
+                continue;
+            }
+            for key_field in ["name", "id"] {
+                if let Some(k) = sess.get(key_field).and_then(Value::as_str) {
+                    routes_by_sandbox.insert(k.to_owned(), route_str.clone());
+                }
+            }
+        }
+    }
     let sandboxes = resp
         .get("sandboxes")
         .and_then(Value::as_array)
@@ -370,20 +399,14 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
                 })
             })
             .unwrap_or("ephemeral");
-        let routes = sbx
-            .get("routes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| {
-                        let port = r.get("port")?.as_u64()?;
-                        let url = r.get("url")?.as_str()?;
-                        Some(format!("{port}->{url}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+        let routes = routes_by_sandbox
+            .get(id)
+            .or_else(|| {
+                sbx.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|k| routes_by_sandbox.get(k))
             })
-            .unwrap_or_default();
+            .map_or("", String::as_str);
         println!("{id:<38} {status:<10} {persist:<16} {routes}");
     }
     Ok(())
@@ -412,19 +435,24 @@ pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i3
         payload["timeout"] = Value::Number(timeout_secs.saturating_mul(1000).into());
     }
 
+    let transport_timeout = args.timeout_secs.map_or_else(
+        || std::time::Duration::from_mins(5),
+        |secs| std::time::Duration::from_secs(secs.saturating_add(60)),
+    );
+
     let path = format!("/v2/sandboxes/sessions/{session_id}/cmd");
-    let raw = request_raw(
+    let raw = request_raw_with_timeout(
         &conn,
         Method::POST,
         &path,
         Some(Bytes::from(payload.to_string())),
         Some("application/json"),
         &[],
+        transport_timeout,
     )
     .await?;
 
-    let exit_code = emit_ndjson_command_output(&raw);
-    Ok(exit_code)
+    emit_ndjson_command_output(&raw)
 }
 
 pub(crate) async fn run_stop(args: SandboxIdArgs, offline: bool) -> anyhow::Result<()> {
@@ -694,9 +722,10 @@ pub(crate) fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
     Some((left, right))
 }
 
-fn emit_ndjson_command_output(raw: &[u8]) -> i32 {
+fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
     let text = String::from_utf8_lossy(raw);
     let mut exit_code: Option<i32> = None;
+    let mut stream_error: Option<String> = None;
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
 
@@ -709,16 +738,30 @@ fn emit_ndjson_command_output(raw: &[u8]) -> i32 {
             continue;
         };
         if let Some(stream) = value.get("stream").and_then(Value::as_str) {
-            if let Some(data) = value.get("data").and_then(Value::as_str) {
-                match stream {
-                    "stdout" => {
+            match stream {
+                "stdout" => {
+                    if let Some(data) = value.get("data").and_then(Value::as_str) {
                         let _ = stdout.write_all(data.as_bytes());
                     }
-                    "stderr" => {
+                }
+                "stderr" => {
+                    if let Some(data) = value.get("data").and_then(Value::as_str) {
                         let _ = stderr.write_all(data.as_bytes());
                     }
-                    _ => {}
                 }
+                "error" => {
+                    let msg = value
+                        .get("data")
+                        .and_then(|d| {
+                            d.get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| d.get("code").and_then(Value::as_str))
+                                .or_else(|| d.as_str())
+                        })
+                        .unwrap_or("command output stream reported an error");
+                    stream_error = Some(msg.to_owned());
+                }
+                _ => {}
             }
         }
         if let Some(code) = value
@@ -732,7 +775,10 @@ fn emit_ndjson_command_output(raw: &[u8]) -> i32 {
     }
     let _ = stdout.flush();
     let _ = stderr.flush();
-    exit_code.unwrap_or(0)
+    if let Some(err) = stream_error {
+        bail!("{err}");
+    }
+    Ok(exit_code.unwrap_or(0))
 }
 
 async fn upload_path(
@@ -741,23 +787,31 @@ async fn upload_path(
     local_path: &Path,
     remote_path: &str,
 ) -> anyhow::Result<()> {
+    let is_abs = remote_path.starts_with('/');
     let tar_gz = build_upload_tar_gz(local_path, remote_path)?;
     let path = format!("/v2/sandboxes/sessions/{session_id}/fs/write");
+    let headers: &[(&str, &str)] = if is_abs { &[("x-cwd", "/")] } else { &[] };
     let _ = request_raw(
         conn,
         Method::POST,
         &path,
         Some(Bytes::from(tar_gz)),
         Some("application/gzip"),
-        &[("x-cwd", "/")],
+        headers,
     )
     .await?;
     Ok(())
 }
 
 fn build_upload_tar_gz(local_path: &Path, remote_path: &str) -> anyhow::Result<Vec<u8>> {
-    let meta = std::fs::metadata(local_path)
+    let meta = std::fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local path {}", local_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to upload symlink {}: pass a regular file or directory",
+            local_path.display()
+        );
+    }
     let rel_remote = remote_path.trim_start_matches('/');
     if rel_remote.is_empty() {
         bail!("remote destination path must not be empty");
@@ -766,18 +820,53 @@ fn build_upload_tar_gz(local_path: &Path, remote_path: &str) -> anyhow::Result<V
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     {
         let mut tar = tar::Builder::new(&mut encoder);
+        tar.follow_symlinks(false);
         if meta.is_file() {
             tar.append_path_with_name(local_path, rel_remote)
                 .with_context(|| format!("archive file {}", local_path.display()))?;
         } else if meta.is_dir() {
-            tar.append_dir_all(rel_remote, local_path)
-                .with_context(|| format!("archive directory {}", local_path.display()))?;
+            append_dir_no_symlinks(&mut tar, local_path, Path::new(rel_remote))?;
         } else {
             bail!("unsupported local file type: {}", local_path.display());
         }
         tar.finish().context("finish tar archive")?;
     }
     encoder.finish().context("finish gzip stream")
+}
+
+/// Recursively archive `src_dir` into `tar` under `dst_prefix`, refusing any symlink
+/// entries so a malicious tree cannot exfiltrate host files outside `src_dir`.
+fn append_dir_no_symlinks<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    dst_prefix: &Path,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(src_dir)
+        .with_context(|| format!("read directory {}", src_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("read entry in {}", src_dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect entry {}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            bail!(
+                "refusing to upload symlink {} inside {}",
+                entry.path().display(),
+                src_dir.display()
+            );
+        }
+        let child_src = entry.path();
+        let child_dst = dst_prefix.join(entry.file_name());
+        if file_type.is_dir() {
+            tar.append_dir(&child_dst, &child_src)
+                .with_context(|| format!("archive dir {}", child_src.display()))?;
+            append_dir_no_symlinks(tar, &child_src, &child_dst)?;
+        } else if file_type.is_file() {
+            tar.append_path_with_name(&child_src, &child_dst)
+                .with_context(|| format!("archive file {}", child_src.display()))?;
+        }
+    }
+    Ok(())
 }
 
 async fn download_file(

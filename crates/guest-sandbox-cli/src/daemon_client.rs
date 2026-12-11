@@ -69,6 +69,7 @@ impl Drop for RuntimeConfigFile {
 pub(crate) struct OwnerRecord {
     pub(crate) pid: Option<u32>,
     pub(crate) state: Option<String>,
+    pub(crate) endpoint: Option<String>,
 }
 
 /// Validated loopback connection parameters for talking to `guest-sandbox-daemon`.
@@ -202,24 +203,61 @@ pub(crate) async fn resolve_existing_daemon(
         )?;
         return Ok(Some(conn));
     }
-    let config_path = runtime_config_path(&default_daemon_instance_dir());
-    if !config_path.is_file() {
-        return Ok(None);
-    }
-    let Ok(conn) = resolve_explicit_connection(None, target.token.as_deref(), Some(&config_path))
-    else {
-        return Ok(None);
+    Ok(verify_owned_daemon(&default_daemon_instance_dir(), target.token.as_deref()).await)
+}
+
+/// Path to `owner.lock` inside a daemon instance directory.
+pub(crate) fn owner_lock_path(instance_dir: &Path) -> PathBuf {
+    instance_dir.join("owner.lock")
+}
+
+/// Returns `true` iff `owner.lock` exists and is currently exclusively locked by a live daemon.
+pub(crate) fn is_owner_lock_held(instance_dir: &Path) -> bool {
+    let lock_path = owner_lock_path(instance_dir);
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+        return false;
     };
-    if is_daemon_healthy(&conn).await {
-        Ok(Some(conn))
-    } else {
-        Ok(None)
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
     }
 }
 
-/// Check whether `GET /health` succeeds on `conn`.
-pub(crate) async fn is_daemon_healthy(conn: &DaemonConnection) -> bool {
-    request_raw(conn, Method::GET, "/health", None, None, &[])
+/// Verify that a recorded daemon in `instance_dir` is genuinely live and owned by this user:
+/// `owner.lock` must be held, `owner.json` must report `status == "running"` with a matching
+/// endpoint, and an authenticated `GET /capabilities` check must succeed.
+pub(crate) async fn verify_owned_daemon(
+    instance_dir: &Path,
+    token_override: Option<&str>,
+) -> Option<DaemonConnection> {
+    if !is_owner_lock_held(instance_dir) {
+        return None;
+    }
+    let owner = read_owner_record(instance_dir)?;
+    if owner.state.as_deref() != Some("running") {
+        return None;
+    }
+    let config_path = runtime_config_path(instance_dir);
+    let conn = resolve_explicit_connection(None, token_override, Some(&config_path)).ok()?;
+    if let Some(owner_ep) = owner.endpoint.as_deref() {
+        if owner_ep.trim_end_matches('/') != conn.endpoint_url().trim_end_matches('/') {
+            return None;
+        }
+    }
+    if is_daemon_authenticated_healthy(&conn).await {
+        Some(conn)
+    } else {
+        None
+    }
+}
+
+/// Check whether an authenticated `GET /capabilities` request succeeds on `conn`.
+pub(crate) async fn is_daemon_authenticated_healthy(conn: &DaemonConnection) -> bool {
+    request_raw(conn, Method::GET, "/capabilities", None, None, &[])
         .await
         .is_ok()
 }
@@ -231,14 +269,11 @@ pub(crate) async fn ensure_default_daemon(
     offline: bool,
     in_memory: bool,
 ) -> anyhow::Result<DaemonConnection> {
-    let config_path = runtime_config_path(instance_dir);
-    if config_path.is_file() {
-        if let Ok(conn) = resolve_explicit_connection(None, None, Some(&config_path)) {
-            if is_daemon_healthy(&conn).await {
-                return Ok(conn);
-            }
-        }
+    if let Some(conn) = verify_owned_daemon(instance_dir, None).await {
+        return Ok(conn);
     }
+
+    let config_path = runtime_config_path(instance_dir);
 
     // Put the daemon stderr log beside `instance_dir` rather than inside it so
     // `guest-sandbox-daemon` sees an empty/nonexistent instance directory on first boot.
@@ -274,10 +309,10 @@ pub(crate) async fn ensure_default_daemon(
 
     #[cfg(unix)]
     {
-        // Note: guest-sandbox-cli inherits workspace `unsafe_code = "forbid"`, so
-        // we spawn without `pre_exec`/`setsid` and rely on `Stdio::null()` stdin
-        // + log file stderr; `guest-sandbox-daemon` handles SIGINT/SIGTERM cleanly.
-        let _ = &mut cmd;
+        use std::os::unix::process::CommandExt as _;
+        // Place the shared daemon in its own process group (safe Rust API) so
+        // Ctrl-C / SIGINT in a foreground CLI command never terminates the daemon.
+        cmd.process_group(0);
     }
 
     let mut child = cmd
@@ -319,14 +354,14 @@ pub(crate) async fn ensure_default_daemon(
         }
     }
 
-    let conn = resolve_explicit_connection(None, None, Some(&config_path))
-        .with_context(|| format!("read {}", config_path.display()))?;
-    if !is_daemon_healthy(&conn).await {
-        bail!(
-            "guest-sandbox-daemon reported ready but /health failed at {}",
-            conn.endpoint_url()
-        );
-    }
+    let conn = verify_owned_daemon(instance_dir, None)
+        .await
+        .with_context(|| {
+            format!(
+                "guest-sandbox-daemon reported ready but authenticated health verification failed for {}",
+                config_path.display()
+            )
+        })?;
     Ok(conn)
 }
 
@@ -368,8 +403,12 @@ pub(crate) fn resolve_daemon_binary() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
-/// Stop the default daemon running in `instance_dir` using `owner.json` PID.
+/// Stop the default daemon running in `instance_dir` only after verifying `owner.lock`,
+/// `owner.json`, and an authenticated health check (preventing stale PID reuse hazards).
 pub(crate) async fn stop_default_daemon(instance_dir: &Path) -> anyhow::Result<bool> {
+    if verify_owned_daemon(instance_dir, None).await.is_none() {
+        return Ok(false);
+    }
     let Some(owner) = read_owner_record(instance_dir) else {
         return Ok(false);
     };
@@ -410,15 +449,10 @@ pub(crate) async fn stop_default_daemon(instance_dir: &Path) -> anyhow::Result<b
         }
     }
 
-    // Wait briefly for the daemon to finish shutting down.
+    // Wait briefly for the daemon to release `owner.lock` and shut down.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
-        let config_path = runtime_config_path(instance_dir);
-        let alive = match resolve_explicit_connection(None, None, Some(&config_path)) {
-            Ok(conn) => is_daemon_healthy(&conn).await,
-            Err(_) => false,
-        };
-        if !alive {
+        if !is_owner_lock_held(instance_dir) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -452,7 +486,7 @@ pub(crate) async fn request_json(
     serde_json::from_slice(&bytes).context("parse daemon JSON response")
 }
 
-/// Send an HTTP request and return raw response bytes.
+/// Send an HTTP request and return raw response bytes using the default timeout.
 pub(crate) async fn request_raw(
     conn: &DaemonConnection,
     method: Method,
@@ -460,6 +494,28 @@ pub(crate) async fn request_raw(
     body: Option<Bytes>,
     content_type: Option<&str>,
     extra_headers: &[(&str, &str)],
+) -> anyhow::Result<Bytes> {
+    request_raw_with_timeout(
+        conn,
+        method,
+        path,
+        body,
+        content_type,
+        extra_headers,
+        DAEMON_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+/// Send an HTTP request and return raw response bytes with an explicit request timeout.
+pub(crate) async fn request_raw_with_timeout(
+    conn: &DaemonConnection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
 ) -> anyhow::Result<Bytes> {
     validate_loopback_authority(&conn.authority)?;
     let stream = tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, TcpStream::connect(&conn.authority))
@@ -496,7 +552,7 @@ pub(crate) async fn request_raw(
         .body(Full::new(body_bytes))
         .context("build daemon HTTP request")?;
 
-    let (status, collected) = tokio::time::timeout(DAEMON_REQUEST_TIMEOUT, async {
+    let (status, collected) = tokio::time::timeout(timeout, async {
         let resp = sender
             .send_request(req)
             .await
