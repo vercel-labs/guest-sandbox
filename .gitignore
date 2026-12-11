@@ -1,6 +1,11 @@
+.next/
+.source/
+apps/docs/.next/
+apps/docs/.source/
+apps/docs/next-env.d.ts
 /target/
 /dist/
-/node_modules/
+node_modules/
 packages/*/dist/
 *.tsbuildinfo
 /.logs/

@@ -1,0 +1,81 @@
+---
+title: CLI & Daemon Reference
+description: Commands, flags, and environment variables for guest-sandbox and guest-sandbox-daemon.
+---
+
+Installing `guest-sandbox` provides two native binaries: `guest-sandbox` (host diagnostics, runtime cache, image unpacking, and grant management) and `guest-sandbox-daemon` (the HTTP daemon that owns microVM lifecycles).
+
+## `guest-sandbox`
+
+Global flag: `--offline` (env: `GUEST_SANDBOX_OFFLINE`) disables automatic GHCR downloads and requires pre-cached or explicit local files.
+
+### `guest-sandbox doctor`
+
+Check host virtualization readiness, storage clone support, and cached runtime artifacts.
+
+```bash
+guest-sandbox doctor
+guest-sandbox doctor --json
+```
+
+### `guest-sandbox capabilities`
+
+Query the active host hypervisor's advertised capabilities.
+
+```bash
+guest-sandbox capabilities
+```
+
+### `guest-sandbox runtime`
+
+Manage pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`) verified against `runtime-lock.json`.
+
+```bash
+guest-sandbox runtime pull
+guest-sandbox runtime pull --only kernel --only node24
+guest-sandbox runtime pull --force
+guest-sandbox runtime status
+```
+
+### `guest-sandbox image`
+
+Unpack ordered OCI tar layers into a pure ext4 root filesystem image using an air-gapped microVM, or validate an existing ext4 image.
+
+```bash
+guest-sandbox image unpack \
+  --layer ./layer-0.tar \
+  --layer ./layer-1.tar \
+  --output ./rootfs.ext4 \
+  --workdir /vercel/sandbox
+
+guest-sandbox image check --image ./rootfs.ext4
+```
+
+### `guest-sandbox grants`
+
+Inspect, apply, or revoke SCB v0.1 credential-binding grants on a running daemon. Pass `--runtime-config <path/to/runtime.json>` (or `--endpoint` and `--token`).
+
+```bash
+guest-sandbox grants list "$SANDBOX_ID" --runtime-config ~/.guest-sandbox/dev/runtime.json
+guest-sandbox grants set "$SANDBOX_ID" --file ./grants.json --runtime-config ~/.guest-sandbox/dev/runtime.json
+guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway --runtime-config ~/.guest-sandbox/dev/runtime.json
+```
+
+## `guest-sandbox-daemon`
+
+Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v3/sandboxes`, `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants` on host loopback.
+
+```bash
+guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
+```
+
+| Flag                    | Environment variable       | Description                                                         |
+| ----------------------- | -------------------------- | ------------------------------------------------------------------- |
+| `--instance-dir <PATH>` | —                          | Private instance directory owned by this daemon (required).         |
+| `--image <PATH>`        | `GUEST_SANDBOX_BASE_IMAGE` | Path to a pure-OCI ext4 base disk image (auto-pulled if omitted).   |
+| `--offline`             | `GUEST_SANDBOX_OFFLINE`    | Disable automatic GHCR pulls; require cached or explicit artifacts. |
+| `--kernel <PATH>`       | `GUEST_SANDBOX_KERNEL`     | Explicit path to guest Linux kernel (`vmlinux-<arch>`).             |
+| `--initrd <PATH>`       | `GUEST_SANDBOX_INITRD`     | Explicit path to guest initramfs (`initrd-<arch>.cpio.gz`).         |
+| `--vz-runner <PATH>`    | `GUEST_SANDBOX_VZ_RUNNER`  | Explicit path to `guest-sandbox-vz` Swift runner (macOS).           |
+| `--vmm-binary <PATH>`   | `GUEST_SANDBOX_VMM_BINARY` | Explicit path to Firecracker (Linux) or OpenVMM (Windows).          |
+| `--in-memory`           | —                          | Run an in-memory provider for SDK testing without booting VMs.      |
