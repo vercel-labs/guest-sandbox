@@ -1,6 +1,6 @@
 export function TrustBoundaryDiagram() {
   return (
-    <figure className="my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
+    <figure className="not-prose my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
       <figcaption className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-gray-400)] px-4 py-2.5 font-mono text-xs text-[var(--color-gray-900)]">
         <span>HOST ↔ MICROVM TRUST BOUNDARY</span>
         <span>SCB v0.1 · PLACEHOLDERS ONLY INSIDE GUEST</span>
@@ -107,7 +107,7 @@ export function TerminalPreview({
   lines: { kind?: "cmd" | "ok" | "dim" | "out"; text: string }[];
 }) {
   return (
-    <figure className="my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
+    <figure className="not-prose my-6 overflow-hidden rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-200)]">
       <figcaption className="flex items-center justify-between gap-4 border-b border-[var(--color-gray-400)] px-4 py-2.5 font-mono text-xs text-[var(--color-gray-900)]">
         <span className="flex items-center gap-2">
           <span aria-hidden="true" className="flex gap-1.5">
@@ -119,25 +119,23 @@ export function TerminalPreview({
         </span>
         {badge && <span>{badge}</span>}
       </figcaption>
-      <pre className="m-0 overflow-x-auto bg-[var(--color-background-100)] p-4 font-mono text-xs leading-relaxed">
-        <code>
-          {lines.map((line, i) => {
-            const cls =
-              line.kind === "cmd"
-                ? "font-medium text-[var(--color-gray-1000)]"
-                : line.kind === "ok"
-                  ? "text-emerald-700 dark:text-emerald-400"
-                  : line.kind === "dim"
-                    ? "text-[var(--color-gray-900)]"
-                    : "text-[var(--color-gray-1000)]";
-            return (
-              <span key={i} className={`block ${cls}`}>
-                {line.text}
-              </span>
-            );
-          })}
-        </code>
-      </pre>
+      <div className="overflow-x-auto bg-[var(--color-background-100)] p-4 font-mono text-xs leading-relaxed whitespace-pre">
+        {lines.map((line, i) => {
+          const cls =
+            line.kind === "cmd"
+              ? "font-medium text-[var(--color-gray-1000)]"
+              : line.kind === "ok"
+                ? "text-emerald-700 dark:text-emerald-400"
+                : line.kind === "dim"
+                  ? "text-[var(--color-gray-900)]"
+                  : "text-[var(--color-gray-1000)]";
+          return (
+            <div key={i} className={cls}>
+              {line.text}
+            </div>
+          );
+        })}
+      </div>
     </figure>
   );
 }
