@@ -47,7 +47,7 @@ pub fn build_normal_cmdline(sandbox_id: SandboxId, vsock_net_port: u32) -> Strin
     let short_id = sandbox_id.as_uuid().simple().to_string();
     let host_suffix = &short_id[..12];
     format!(
-        "console=ttyS0 8250.nr_uarts=1 panic=1 local_sandbox.rosetta=0 local_sandbox.net=vsock:{vsock_net_port} local_sandbox.hostname=sbx-{host_suffix}"
+        "console=ttyS0 8250.nr_uarts=1 panic=1 guest_sandbox.rosetta=0 guest_sandbox.net=vsock:{vsock_net_port} guest_sandbox.hostname=sbx-{host_suffix}"
     )
 }
 
@@ -55,7 +55,7 @@ pub fn build_normal_cmdline(sandbox_id: SandboxId, vsock_net_port: u32) -> Strin
 #[must_use]
 pub fn build_unpack_cmdline(unpack_vsock_port: u32) -> String {
     format!(
-        "console=ttyS0 8250.nr_uarts=1 panic=1 local_sandbox.rosetta=0 local_sandbox.mode=unpack local_sandbox.unpack_transport=vsock:{unpack_vsock_port}"
+        "console=ttyS0 8250.nr_uarts=1 panic=1 guest_sandbox.rosetta=0 guest_sandbox.mode=unpack guest_sandbox.unpack_transport=vsock:{unpack_vsock_port}"
     )
 }
 
@@ -574,17 +574,17 @@ mod tests {
         let cmdline = build_normal_cmdline(id, 1025);
         assert!(!cmdline.contains("pci=off"));
         assert!(cmdline.contains("console=ttyS0 8250.nr_uarts=1 panic=1"));
-        assert!(cmdline.contains("local_sandbox.rosetta=0"));
-        assert!(cmdline.contains("local_sandbox.net=vsock:1025"));
-        assert!(cmdline.contains("local_sandbox.hostname=sbx-"));
+        assert!(cmdline.contains("guest_sandbox.rosetta=0"));
+        assert!(cmdline.contains("guest_sandbox.net=vsock:1025"));
+        assert!(cmdline.contains("guest_sandbox.hostname=sbx-"));
     }
 
     #[test]
     fn unpack_cmdline_omits_pci_off_and_sets_unpack_vsock_port() {
         let cmdline = build_unpack_cmdline(1026);
         assert!(!cmdline.contains("pci=off"));
-        assert!(cmdline.contains("local_sandbox.mode=unpack"));
-        assert!(cmdline.contains("local_sandbox.unpack_transport=vsock:1026"));
+        assert!(cmdline.contains("guest_sandbox.mode=unpack"));
+        assert!(cmdline.contains("guest_sandbox.unpack_transport=vsock:1026"));
     }
 
     #[test]
