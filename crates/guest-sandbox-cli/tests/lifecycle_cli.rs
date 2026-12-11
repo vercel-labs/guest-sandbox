@@ -32,6 +32,31 @@ fn run_cli(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     cmd.output().expect("guest-sandbox CLI should spawn")
 }
 
+/// Spawn `guest-sandbox daemon start` reading stdout/stderr via temp files rather than
+/// anonymous pipes, so Windows does not block on `Command::output()` when the detached
+/// daemon child inherits the test's stdout/stderr handles.
+fn run_cli_via_files(args: &[&str], env: &[(&str, &str)], dir: &Path) -> std::process::Output {
+    let stdout_path = dir.join("cli.stdout");
+    let stderr_path = dir.join("cli.stderr");
+    let stdout_file = std::fs::File::create(&stdout_path).expect("create stdout capture");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr capture");
+    let mut cmd = Command::new(cli_bin());
+    cmd.args(args)
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let status = cmd.status().expect("guest-sandbox CLI should spawn");
+    let stdout = std::fs::read(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 fn assert_ok(out: &std::process::Output, context: &str) -> String {
     assert!(
         out.status.success(),
@@ -73,7 +98,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     let base_env = [("GUEST_SANDBOX_DAEMON_BINARY", daemon_str)];
 
     // 1. Start in-memory daemon via `guest-sandbox daemon start --in-memory`
-    let start_out = run_cli(
+    let start_out = run_cli_via_files(
         &[
             "daemon",
             "--instance-dir",
@@ -83,6 +108,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "--json",
         ],
         &base_env,
+        tmp.path(),
     );
     let start_json: Value =
         serde_json::from_str(&assert_ok(&start_out, "daemon start")).expect("start json");

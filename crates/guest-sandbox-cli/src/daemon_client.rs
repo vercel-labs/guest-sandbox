@@ -214,7 +214,11 @@ pub(crate) fn owner_lock_path(instance_dir: &Path) -> PathBuf {
 /// Returns `true` iff `owner.lock` exists and is currently exclusively locked by a live daemon.
 pub(crate) fn is_owner_lock_held(instance_dir: &Path) -> bool {
     let lock_path = owner_lock_path(instance_dir);
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
         return false;
     };
     match file.try_lock() {
@@ -313,6 +317,13 @@ pub(crate) async fn ensure_default_daemon(
         // Place the shared daemon in its own process group (safe Rust API) so
         // Ctrl-C / SIGINT in a foreground CLI command never terminates the daemon.
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // Detach the background daemon from the caller's console so `Command::output()`
+        // / `Stdio::piped()` callers do not hang waiting on inherited handles.
+        cmd.creation_flags(guest_sandbox_win32::CREATE_NO_WINDOW_FLAG);
     }
 
     let mut child = cmd
