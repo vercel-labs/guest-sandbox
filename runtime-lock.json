@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "kernel": {
-    "reference": "ghcr.io/vercel-labs/local-sandbox/kernel@sha256:5516cd5b5943c9c2f4897fae4521254cbeff180c1377c2e39f087bf504cbb64b",
-    "build_key": "kata-4.4.0-linux-6.18.62-81d1ca0f2443615a",
+    "reference": "ghcr.io/vercel-labs/guest-sandbox/kernel@sha256:a78d1d91b525bf8f1eb59c4a5f95f3dee85bdf305f3c25c46f29d039ec2b913c",
+    "build_key": "kata-4.4.0-linux-6.18.62-2b8dfad75d107005",
     "arches": {
       "arm64": {
         "vmlinux_zst": {
@@ -14,8 +14,8 @@
         },
         "initrd_gz": {
           "file": "initrd-arm64.cpio.gz",
-          "sha256": "59f35f6c4d748bcf7761501cd3375be7e38a452205217ae4f541828eb11aa14f",
-          "size": 2610060
+          "sha256": "cf616f3b47ab47088181193e6d45d853bb225063b145f38558a93294af57aef0",
+          "size": 2616469
         }
       },
       "x86_64": {
@@ -28,30 +28,30 @@
         },
         "initrd_gz": {
           "file": "initrd-x86_64.cpio.gz",
-          "sha256": "9596f4dc5b790a36d5dbc3850a19c06d91a397538033d8f14e789e50a70c8412",
-          "size": 2631985
+          "sha256": "f4f39f740b1ac266a624d7bf91c38fc4620c7a399123e7c22216aebe24aab874",
+          "size": 2641504
         }
       }
     }
   },
   "runners": {
     "vz": {
-      "reference": "ghcr.io/vercel-labs/local-sandbox/vz-runner@sha256:f7272e3451f7d9a9c1ad85bbf41c488919bb343f31501cbccefc9e472d9a41f3",
+      "reference": "ghcr.io/vercel-labs/guest-sandbox/vz-runner@sha256:dd4a0547962d3c0d89e133ead1ef11c40f7d5014a721fcba276890c33d359380",
       "protocol_version": 1,
-      "build_key": "vz-v1-9807053f794263454a80",
+      "build_key": "vz-v1-3b97c26ef73da30262e4",
       "signing": "ad-hoc",
       "binaries": {
         "darwin-arm64": {
-          "file": "local-sandbox-vz-darwin-arm64",
-          "sha256": "a4aa298bb42edf2c472c47cf4cadbfd2bbde1a2dd48a71a8c3dbc858fb0cb602",
+          "file": "guest-sandbox-vz-darwin-arm64",
+          "sha256": "22a05d623a614eb260e5222665c2323b45660dda151157f062c3c3d28a102165",
           "size": 390032
         }
       }
     },
     "firecracker": {
-      "reference": "ghcr.io/vercel-labs/local-sandbox/firecracker@sha256:98defb43c25eebd229c52995fa063d30eb75fe92e6aa54e6fa035401cd1a56fe",
+      "reference": "ghcr.io/vercel-labs/guest-sandbox/firecracker@sha256:fc0555a8873f7c9daa6d370d871722dc05d3686493818a0078be1baf637d3c86",
       "version": "v1.18.0",
-      "build_key": "firecracker-v1.18.0-2e23180e8fe6e837",
+      "build_key": "firecracker-v1.18.0-f9d199768f155e0f",
       "binaries": {
         "linux-x86_64": {
           "file": "firecracker-linux-x86_64",
@@ -66,15 +66,15 @@
       }
     },
     "openvmm": {
-      "reference": "ghcr.io/vercel-labs/local-sandbox/openvmm@sha256:0473bc3097144e1bd0cf45ab360214f25bb610a9d53e6afcc5a97f6cd6cc2d1f",
+      "reference": "ghcr.io/vercel-labs/guest-sandbox/openvmm@sha256:1066771a19c746f6bc05cddccaa7cc243c6c5fe6a309a771c488a2458a317c88",
       "version": "v0.6.0",
-      "build_key": "openvmm-v0.6.0-63b30eb699e91891",
+      "build_key": "openvmm-v0.6.0-52f4d56f405b107f",
       "binaries": {
         "windows-x86_64": {
           "file": "openvmm-windows-x86_64.exe.zst",
-          "compressed_sha256": "77a13a936ce1f1be3b6809ecdb7a589a9b7232f867a2f22ba36f4ea4e9e1711b",
-          "compressed_size": 5293549,
-          "uncompressed_sha256": "804ba53d0ed10520f715a0c190a82a0fbdc0dfeffbc7f8f872bb19aa4da32289",
+          "compressed_sha256": "eb490432836bc108ea15f330d2736d95af70531866dfeaadfe9949c35930936b",
+          "compressed_size": 5293497,
+          "uncompressed_sha256": "d24d9fc50d4437b916e6f788602c863a244a48b6263fc7a3ce647d79c111798c",
           "uncompressed_size": 19053056
         }
       }
@@ -82,24 +82,24 @@
   },
   "default_image": {
     "runtime": "node24",
-    "reference": "ghcr.io/vercel-labs/local-sandbox/runtime-node24@sha256:abdcc260703c9bfd222b2cf21b3ad470ae27b7ac4d96d5d9d0b2f32d3cab3f8d",
-    "build_key": "node24-00b78937ee6c4aa7",
+    "reference": "ghcr.io/vercel-labs/guest-sandbox/runtime-node24@sha256:bb5e36ea095fc851569bc3556575ba874ce787123da65e7bc7e73259f78a75ad",
+    "build_key": "node24-d49694f165829e48",
     "arches": {
       "arm64": {
         "disk_zst": {
           "file": "node24-arm64.ext4.zst",
-          "compressed_sha256": "f580cde79ace8a89bff9d6628d96bb1437802178c5364591c186fc70e364b7f8",
-          "compressed_size": 120678997,
-          "expanded_sha256": "7e541db2769363c75c90252b897833b71c70b0af9acca49c177e0ab73fcae4a6",
+          "compressed_sha256": "5de0a0e11a856be498a537d6fcbfd950fe2f45dd00a5a14245e802fe72c9a89d",
+          "compressed_size": 120714334,
+          "expanded_sha256": "1123380f611b146a832831ae0250b1881525233579500f71653a148635c257a2",
           "expanded_size": 32212254720
         }
       },
       "x86_64": {
         "disk_zst": {
           "file": "node24-x86_64.ext4.zst",
-          "compressed_sha256": "fc35626b79cf9ff20f3d2397eab2d4575f4cf8362234d4dcb1fdb08b57235bf2",
-          "compressed_size": 121605569,
-          "expanded_sha256": "51122a802ee8a6cd20f7eb9a22a215c7fc5231b1b7b0679ed3016e58b91e3a6f",
+          "compressed_sha256": "ad405d3f658cbc1e88a058a9fff7ca4cb78c14e8c482aecac2eb0c9727259ded",
+          "compressed_size": 121680373,
+          "expanded_sha256": "407744b0988d384efc85f3abb2ba2fc18495ad24c3aafa0658d0994ec6b4f1b9",
           "expanded_size": 32212254720
         }
       }

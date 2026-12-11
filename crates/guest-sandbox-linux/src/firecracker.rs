@@ -68,12 +68,12 @@ pub fn build_normal_cmdline(
     match architecture {
         SandboxArchitecture::X86_64 => format!(
             "console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off \
-             local_sandbox.rosetta=0 local_sandbox.net=vsock:{vsock_net_port} \
-             local_sandbox.hostname=sbx-{short_id} local_sandbox.poweroff=reboot"
+             guest_sandbox.rosetta=0 guest_sandbox.net=vsock:{vsock_net_port} \
+             guest_sandbox.hostname=sbx-{short_id} guest_sandbox.poweroff=reboot"
         ),
         SandboxArchitecture::Arm64 => format!(
-            "console=ttyAMA0 panic=1 local_sandbox.rosetta=0 \
-             local_sandbox.net=vsock:{vsock_net_port} local_sandbox.hostname=sbx-{short_id}"
+            "console=ttyAMA0 panic=1 guest_sandbox.rosetta=0 \
+             guest_sandbox.net=vsock:{vsock_net_port} guest_sandbox.hostname=sbx-{short_id}"
         ),
     }
 }
@@ -84,12 +84,12 @@ pub fn build_unpack_cmdline(architecture: SandboxArchitecture, unpack_vsock_port
     match architecture {
         SandboxArchitecture::X86_64 => format!(
             "console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off \
-             local_sandbox.mode=unpack local_sandbox.unpack_transport=vsock:{unpack_vsock_port} \
-             local_sandbox.rosetta=0 local_sandbox.poweroff=reboot"
+             guest_sandbox.mode=unpack guest_sandbox.unpack_transport=vsock:{unpack_vsock_port} \
+             guest_sandbox.rosetta=0 guest_sandbox.poweroff=reboot"
         ),
         SandboxArchitecture::Arm64 => format!(
-            "console=ttyAMA0 panic=1 local_sandbox.mode=unpack \
-             local_sandbox.unpack_transport=vsock:{unpack_vsock_port} local_sandbox.rosetta=0"
+            "console=ttyAMA0 panic=1 guest_sandbox.mode=unpack \
+             guest_sandbox.unpack_transport=vsock:{unpack_vsock_port} guest_sandbox.rosetta=0"
         ),
     }
 }
@@ -1581,29 +1581,29 @@ mod tests {
 
         let x86 = build_normal_cmdline(id, SandboxArchitecture::X86_64, 1025);
         assert!(x86.contains("console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off"));
-        assert!(x86.contains("local_sandbox.rosetta=0"));
-        assert!(x86.contains("local_sandbox.net=vsock:1025"));
-        assert!(x86.contains(&format!("local_sandbox.hostname=sbx-{short}")));
-        assert!(x86.contains("local_sandbox.poweroff=reboot"));
+        assert!(x86.contains("guest_sandbox.rosetta=0"));
+        assert!(x86.contains("guest_sandbox.net=vsock:1025"));
+        assert!(x86.contains(&format!("guest_sandbox.hostname=sbx-{short}")));
+        assert!(x86.contains("guest_sandbox.poweroff=reboot"));
 
         let arm = build_normal_cmdline(id, SandboxArchitecture::Arm64, 1025);
         assert!(arm.contains("console=ttyAMA0 panic=1"));
-        assert!(arm.contains("local_sandbox.rosetta=0"));
-        assert!(arm.contains("local_sandbox.net=vsock:1025"));
-        assert!(arm.contains(&format!("local_sandbox.hostname=sbx-{short}")));
-        assert!(!arm.contains("local_sandbox.poweroff=reboot"));
+        assert!(arm.contains("guest_sandbox.rosetta=0"));
+        assert!(arm.contains("guest_sandbox.net=vsock:1025"));
+        assert!(arm.contains(&format!("guest_sandbox.hostname=sbx-{short}")));
+        assert!(!arm.contains("guest_sandbox.poweroff=reboot"));
 
         let x86_unpack = build_unpack_cmdline(SandboxArchitecture::X86_64, 1026);
-        assert!(x86_unpack.contains("local_sandbox.mode=unpack"));
-        assert!(x86_unpack.contains("local_sandbox.unpack_transport=vsock:1026"));
-        assert!(x86_unpack.contains("local_sandbox.rosetta=0"));
-        assert!(x86_unpack.contains("local_sandbox.poweroff=reboot"));
+        assert!(x86_unpack.contains("guest_sandbox.mode=unpack"));
+        assert!(x86_unpack.contains("guest_sandbox.unpack_transport=vsock:1026"));
+        assert!(x86_unpack.contains("guest_sandbox.rosetta=0"));
+        assert!(x86_unpack.contains("guest_sandbox.poweroff=reboot"));
 
         let arm_unpack = build_unpack_cmdline(SandboxArchitecture::Arm64, 1026);
         assert!(arm_unpack.contains("console=ttyAMA0 panic=1"));
-        assert!(arm_unpack.contains("local_sandbox.mode=unpack"));
-        assert!(arm_unpack.contains("local_sandbox.unpack_transport=vsock:1026"));
-        assert!(!arm_unpack.contains("local_sandbox.poweroff=reboot"));
+        assert!(arm_unpack.contains("guest_sandbox.mode=unpack"));
+        assert!(arm_unpack.contains("guest_sandbox.unpack_transport=vsock:1026"));
+        assert!(!arm_unpack.contains("guest_sandbox.poweroff=reboot"));
     }
 
     #[test]

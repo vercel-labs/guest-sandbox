@@ -3,7 +3,7 @@
 //!
 //! Binds `<unpack_dir>/vsock.sock_1026` (`0600`), creates a sparse target ext4
 //! file sized by `request.disk_size_mib`, boots a zero-NIC Firecracker microVM
-//! with `local_sandbox.mode=unpack local_sandbox.unpack_transport=vsock:1026`,
+//! with `guest_sandbox.mode=unpack guest_sandbox.unpack_transport=vsock:1026`,
 //! serves short-lived per-request RPCs (`get_plan`, two-pass `read_layer`, and
 //! `report_result`), waits for clean VM exit, validates ext4 magic, and
 //! atomically publishes the image.
@@ -1140,9 +1140,9 @@ while True:
             break
 
 boot_args = state["/boot-source"]["boot_args"]
-assert "local_sandbox.mode=unpack" in boot_args
-assert "local_sandbox.unpack_transport=vsock:1026" in boot_args
-assert "local_sandbox.rosetta=0" in boot_args
+assert "guest_sandbox.mode=unpack" in boot_args
+assert "guest_sandbox.unpack_transport=vsock:1026" in boot_args
+assert "guest_sandbox.rosetta=0" in boot_args
 assert state["/vsock"]["uds_path"] == "./vsock.sock"
 
 vsock_1026 = "./vsock.sock_1026"
