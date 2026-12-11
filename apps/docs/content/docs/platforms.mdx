@@ -15,6 +15,7 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## macOS (Apple Silicon)
 
+- **Hypervisor**: Apple [`Virtualization.framework`](https://developer.apple.com/documentation/virtualization) via `guest-sandbox-vz`.
 - **Requirements**: Apple Silicon Mac (`arm64`) with `kern.hv_support = 1`.
 - **Optional Rosetta 2**: Only needed if you explicitly request `amd64` container images; `arm64` images run natively without Rosetta.
 - **Storage**: Uses APFS `clonefile` for near-instant copy-on-write sandbox disks and snapshots.
@@ -22,6 +23,7 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Linux (and Windows WSL2)
 
+- **Hypervisor**: [Firecracker](https://firecracker-microvm.github.io/) over Linux KVM.
 - **Requirements**: `/dev/kvm` readable and writable by your user (typically membership in the `kvm` group: `sudo usermod -aG kvm "$USER"`).
 - **Rootless**: No `sudo`, no host `TAP` devices, no `ip`/`iptables` calls, and no unprivileged user namespaces. Guest `eth0` is bridged over `AF_VSOCK` straight into the host daemon's in-process `smoltcp` network stack.
 - **WSL2**: Works inside WSL2 when nested virtualization is enabled and `/dev/kvm` is exposed. Keep instance directories on the Linux ext4 filesystem (not `/mnt/c`) for copy-on-write performance and proper Unix socket permissions.
@@ -29,10 +31,11 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Windows (x86_64)
 
+- **Hypervisor**: Microsoft [OpenVMM](https://openvmm.dev/) on [Windows Hypervisor Platform (WHP)](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform).
 - **Requirements**: Windows 11 `x86_64` with **Windows Hypervisor Platform** enabled (`dism /online /enable-feature /featurename:HypervisorPlatform /all`).
 - **OpenVMM**: `guest-sandbox runtime pull` downloads and verifies the pinned static-CRT `openvmm.exe` artifact from GHCR automatically.
 - **Self-contained binaries**: Both `guest-sandbox.exe` and `guest-sandbox-daemon.exe` are statically linked against the CRT—no Visual C++ Redistributable required.
-- **Storage & Dev Drive**: Uses instant copy-on-write block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) on ReFS volumes and falls back to sparse extent copying on NTFS. For peak disk I/O throughput without adding antivirus exclusions, point `GUEST_SANDBOX_ROOT_DIR` at a **Windows 11 Dev Drive** (ReFS with asynchronous Defender performance mode).
+- **Storage & Dev Drive**: Uses instant copy-on-write block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) on ReFS volumes and falls back to sparse extent copying on NTFS. For peak disk I/O throughput without adding antivirus exclusions, point `GUEST_SANDBOX_ROOT_DIR` at a [Windows 11 Dev Drive](https://learn.microsoft.com/en-us/windows/dev-drive/) (ReFS with asynchronous Defender performance mode).
 - **Short socket root**: Because `AF_UNIX` paths on Windows have a 108-byte `sun_path` limit, `guest-sandbox` automatically places per-sandbox vsock sockets under a short `%LOCALAPPDATA%` (or `%TEMP%`) path with owner-only Win32 DACLs.
 - **Persistence parity**: Phase 1 ships full disk persistence (`persistent: true`), matching production `@vercel/sandbox` parity. `persistent: "processes"` (live RAM snapshots) is a `guest-sandbox` extension currently supported on macOS and Linux.
 

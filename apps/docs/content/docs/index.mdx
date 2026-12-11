@@ -7,7 +7,7 @@ description: Run isolated, production-shaped Linux microVM sandboxes on macOS, L
 
 ## Why a microVM instead of a container or host process?
 
-- **Real kernel isolation on every OS**: Apple `Virtualization.framework` on Apple Silicon macOS, rootless Firecracker KVM on Linux (`x86_64`, `arm64`, and WSL2), and OpenVMM on Windows Hypervisor Platform (WHP).
+- **Real kernel isolation on every OS**: [Apple `Virtualization.framework`](/docs/platforms#macos-apple-silicon) on Apple Silicon macOS, [rootless Firecracker KVM](/docs/platforms#linux-and-windows-wsl2) on Linux (`x86_64`, `arm64`, and WSL2), and [OpenVMM on Windows Hypervisor Platform (WHP)](/docs/platforms#windows-x86_64).
 - **Same API locally and in the cloud**: Point `@vercel/sandbox` at your local `guest-sandbox-daemon` for development, or run standalone coding agents inside isolated VMs.
 - **Credentials stay on the host**: Guests receive opaque placeholder tokens instead of real API keys. The host-side [Sandbox Credential Binding](https://sandbox-credential-binding.labs.vercel.dev) proxy enforces host/path rules, verifies TLS SNI against HTTP `Host`, and substitutes real headers only on the wire.
 - **Fast snapshots and live process persistence**: Clone ext4 disks via copy-on-write (`clonefile` / `FICLONE` / sparse copy), and pause/resume running processes across stops on macOS and Linux.

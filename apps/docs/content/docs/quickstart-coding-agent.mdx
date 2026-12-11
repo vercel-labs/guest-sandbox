@@ -14,6 +14,28 @@ guest-sandbox doctor
 
 On first run, `guest-sandbox` automatically starts a per-user background daemon and pulls the pinned Linux kernel, hypervisor runner, and `node24` rootfs.
 
+<TerminalPreview
+  title="guest-sandbox doctor"
+  badge="macos/arm64 · vz"
+  lines={[
+    { kind: "cmd", text: "$ guest-sandbox doctor" },
+    { kind: "dim", text: "  host:           macos/arm64 (provider: vz)" },
+    {
+      kind: "ok",
+      text: "  virtualization: [ok] Apple Silicon macOS detected; Virtualization.framework ready",
+    },
+    {
+      kind: "ok",
+      text: "  storage:        [ok] macOS uses copy-on-write `cp -c` clones on APFS",
+    },
+    {
+      kind: "ok",
+      text: "  runtime cache:  [ok] 4/4 verified (kernel, initrd, vz-runner, node24)",
+    },
+    { kind: "ok", text: "  status:         ready" },
+  ]}
+/>
+
 ## 2. Run a coding agent with host-side credential binding
 
 From your repository directory, pass `--copy .` to upload the workspace into `/vercel/sandbox` and `--grant` to bind your model provider's API key at the egress proxy:
@@ -27,6 +49,8 @@ guest-sandbox run \
   --allowed-domain registry.npmjs.org \
   -- npx -y your-coding-agent "summarize this repository and list any bugs"
 ```
+
+<TrustBoundaryDiagram />
 
 What happens under the hood:
 
