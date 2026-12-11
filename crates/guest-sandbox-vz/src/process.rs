@@ -440,9 +440,9 @@ pub(crate) fn build_kernel_cmdline(
     if attach_console {
         parts.push("console=hvc0".to_string());
     }
-    parts.push(format!("guest_sandbox.hostname=sbx-{short_id}"));
+    parts.push(format!("local_sandbox.hostname=sbx-{short_id}"));
     if !rosetta {
-        parts.push("guest_sandbox.rosetta=0".to_string());
+        parts.push("local_sandbox.rosetta=0".to_string());
     }
     parts.join(" ")
 }
@@ -1040,12 +1040,12 @@ mod tests {
     fn kernel_cmdline_only_emits_console_hvc0_when_console_attached() {
         let id = SandboxId::new();
         let simple = id.as_uuid().simple().to_string();
-        let expected_host = format!("guest_sandbox.hostname=sbx-{}", &simple[..12]);
+        let expected_host = format!("local_sandbox.hostname=sbx-{}", &simple[..12]);
 
         let with_console_and_rosetta = build_kernel_cmdline(id, true, true);
         assert!(with_console_and_rosetta.contains("console=hvc0"));
         assert!(with_console_and_rosetta.contains(&expected_host));
-        assert!(!with_console_and_rosetta.contains("guest_sandbox.rosetta=0"));
+        assert!(!with_console_and_rosetta.contains("local_sandbox.rosetta=0"));
 
         let without_console = build_kernel_cmdline(id, true, false);
         assert!(!without_console.contains("console=hvc0"));
@@ -1054,7 +1054,7 @@ mod tests {
         let without_rosetta = build_kernel_cmdline(id, false, true);
         assert!(without_rosetta.contains("console=hvc0"));
         assert!(without_rosetta.contains(&expected_host));
-        assert!(without_rosetta.contains("guest_sandbox.rosetta=0"));
+        assert!(without_rosetta.contains("local_sandbox.rosetta=0"));
     }
 
     #[test]
@@ -1142,7 +1142,7 @@ mod tests {
             save_restore_supported,
             vcpus: 2,
             memory_mib: 2048,
-            cmdline: "console=hvc0 guest_sandbox.hostname=sbx-1234567890ab".to_string(),
+            cmdline: "console=hvc0 local_sandbox.hostname=sbx-1234567890ab".to_string(),
             console_attached: true,
             shares: Vec::new(),
         }

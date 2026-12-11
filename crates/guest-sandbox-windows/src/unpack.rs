@@ -4,7 +4,7 @@
 //! Binds `<short_sock_dir>\v_1026` inside an owner-only short directory, creates
 //! a sparse NTFS/ReFS staging ext4 file sized by `request.disk_size_mib`, boots a
 //! zero-NIC `OpenVMM` microVM with
-//! `guest_sandbox.mode=unpack guest_sandbox.unpack_transport=vsock:1026`, serves
+//! `local_sandbox.mode=unpack local_sandbox.unpack_transport=vsock:1026`, serves
 //! short-lived per-request RPCs (`get_plan`, two-pass `read_layer`, and
 //! `report_result`), waits for guest ACPI S5 halt (`guest halted`), closes
 //! `OpenVMM`'s `stdin` pipe for clean `< 1 ms` exit, validates ext4 magic, and

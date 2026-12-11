@@ -1,7 +1,7 @@
 //! Air-gapped microVM OCI-to-ext4 unpacker engine (RFC 0011).
 //!
 //! Boots a zero-NIC `guest-sandbox-vz` instance in initramfs unpacker mode
-//! (`guest_sandbox.mode=unpack`) with the requested OCI tar layers mounted
+//! (`local_sandbox.mode=unpack`) with the requested OCI tar layers mounted
 //! read-only over virtio-fs (`tag = "oci-layers"`). Inside the initramfs, PID 1
 //! runs a bundled static `mke2fs`, mounts `/dev/vda` via the Linux kernel `ext4`
 //! driver, extracts every layer with faithful ownership, permissions, xattrs,
@@ -325,7 +325,7 @@ fn run_airgapped_unpack_vm(
     let start_result = session.start(&VzVmConfig {
         kernel: request.kernel_path.clone(),
         initrd: Some(request.initrd_path.clone()),
-        cmdline: Some("console=hvc0 guest_sandbox.mode=unpack".to_string()),
+        cmdline: Some("console=hvc0 local_sandbox.mode=unpack".to_string()),
         disk: temp_disk_path.to_path_buf(),
         vcpus: request.vcpus,
         memory_mib: request.memory_mib,
@@ -658,7 +658,7 @@ for raw in sys.stdin:
     if req["op"] == "start":
         assert req.get("net_fd") is None, "unpacker must be air-gapped"
         assert req.get("rosetta") is False
-        assert "guest_sandbox.mode=unpack" in req["cmdline"]
+        assert "local_sandbox.mode=unpack" in req["cmdline"]
         assert len(req["shares"]) == 1
         share = req["shares"][0]
         assert share["tag"] == "oci-layers" and share["read_only"] is True
