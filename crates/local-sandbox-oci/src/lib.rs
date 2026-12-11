@@ -31,10 +31,11 @@ pub use runtime_install::{
     RuntimeInstallReport, RuntimeInstaller,
 };
 pub use runtime_lock::{
-    current_host_arch, current_host_target, CompressedExt4Artifact, CompressedKernelArtifact,
-    DefaultImageArchArtifacts, DefaultImageLockEntry, FirecrackerRunnerLockEntry,
-    KernelArchArtifacts, KernelLockEntry, PlainArtifact, RunnerLockEntry, RunnersLockEntry,
-    RuntimeLock, EMBEDDED_RUNTIME_LOCK_JSON, RUNTIME_LOCK_SCHEMA_VERSION,
+    current_host_arch, current_host_target, CompressedBinaryArtifact, CompressedExt4Artifact,
+    CompressedKernelArtifact, DefaultImageArchArtifacts, DefaultImageLockEntry,
+    FirecrackerRunnerLockEntry, KernelArchArtifacts, KernelLockEntry, OpenvmmRunnerLockEntry,
+    PlainArtifact, RunnerLockEntry, RunnersLockEntry, RuntimeLock, EMBEDDED_RUNTIME_LOCK_JSON,
+    RUNTIME_LOCK_SCHEMA_VERSION,
 };
 pub use sparse::{
     atomic_write_bytes, decompress_zstd_verified, hex_digest, open_regular_nofollow,

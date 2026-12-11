@@ -64,6 +64,20 @@
           "size": 3623592
         }
       }
+    },
+    "openvmm": {
+      "reference": "ghcr.io/vercel-labs/local-sandbox/openvmm@sha256:0473bc3097144e1bd0cf45ab360214f25bb610a9d53e6afcc5a97f6cd6cc2d1f",
+      "version": "v0.6.0",
+      "build_key": "openvmm-v0.6.0-63b30eb699e91891",
+      "binaries": {
+        "windows-x86_64": {
+          "file": "openvmm-windows-x86_64.exe.zst",
+          "compressed_sha256": "77a13a936ce1f1be3b6809ecdb7a589a9b7232f867a2f22ba36f4ea4e9e1711b",
+          "compressed_size": 5293549,
+          "uncompressed_sha256": "804ba53d0ed10520f715a0c190a82a0fbdc0dfeffbc7f8f872bb19aa4da32289",
+          "uncompressed_size": 19053056
+        }
+      }
     }
   },
   "default_image": {

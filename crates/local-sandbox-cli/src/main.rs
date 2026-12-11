@@ -97,6 +97,7 @@ enum RuntimeComponentArg {
     Kernel,
     VzRunner,
     Firecracker,
+    Openvmm,
     Node24,
 }
 
@@ -106,6 +107,7 @@ impl From<RuntimeComponentArg> for RuntimeComponent {
             RuntimeComponentArg::Kernel => Self::Kernel,
             RuntimeComponentArg::VzRunner => Self::VzRunner,
             RuntimeComponentArg::Firecracker => Self::Firecracker,
+            RuntimeComponentArg::Openvmm => Self::Openvmm,
             RuntimeComponentArg::Node24 => Self::Node24,
         }
     }
@@ -1000,6 +1002,9 @@ async fn resolve_or_pull_runtime_file(
         RuntimeComponent::Firecracker => report
             .immutable_firecracker_path
             .context("firecracker artifact is not pinned for this target")?,
+        RuntimeComponent::Openvmm => report
+            .immutable_openvmm_path
+            .context("openvmm artifact is not pinned for this target")?,
         RuntimeComponent::Node24 => report.default_image_path,
     };
     Ok(immutable)
@@ -1324,6 +1329,16 @@ mod tests {
             Command::Runtime {
                 command: RuntimeCommand::Pull { only, .. }
             } if only == vec![RuntimeComponentArg::Firecracker]
+        ));
+
+        let runtime_pull_ov =
+            Args::try_parse_from(["local-sandbox", "runtime", "pull", "--only", "openvmm"])
+                .unwrap();
+        assert!(matches!(
+            runtime_pull_ov.command,
+            Command::Runtime {
+                command: RuntimeCommand::Pull { only, .. }
+            } if only == vec![RuntimeComponentArg::Openvmm]
         ));
     }
 
