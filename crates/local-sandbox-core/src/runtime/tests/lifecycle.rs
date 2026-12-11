@@ -1565,7 +1565,7 @@ impl ImageResolver for MockImageResolver {
 
 #[tokio::test]
 async fn create_with_image_resolver_propagates_disk_arch_and_default_cwd() {
-    let custom_disk = PathBuf::from("/tmp/mock-caddy-disk.ext4");
+    let custom_disk = std::env::temp_dir().join("mock-caddy-disk.ext4");
     let resolver = Arc::new(MockImageResolver {
         resolved: ResolvedSandboxImage {
             disk_path: custom_disk.clone(),
@@ -1577,7 +1577,7 @@ async fn create_with_image_resolver_propagates_disk_arch_and_default_cwd() {
     });
     let config = RuntimeConfig {
         supported_architectures: vec![SandboxArchitecture::Arm64, SandboxArchitecture::X86_64],
-        base_image_path: PathBuf::from("/tmp/default-node24.ext4"),
+        base_image_path: std::env::temp_dir().join("default-node24.ext4"),
         ..RuntimeConfig::default()
     };
     let network = Arc::new(FakeNetwork::default());

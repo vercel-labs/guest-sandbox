@@ -508,6 +508,14 @@ async fn ephemeral_stop_retries_disk_cleanup_after_failure() {
 
 #[tokio::test]
 async fn live_pid_blocks_delete_until_child_is_reaped_without_reopen() {
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(not(windows))]
     let mut child = std::process::Command::new("sleep")
         .arg("30")
         .spawn()

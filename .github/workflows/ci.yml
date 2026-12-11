@@ -268,7 +268,7 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          cargo test --all-targets \
+          cargo test --all-targets --no-fail-fast \
             -p local-sandbox-win32 \
             -p local-sandbox-protocol \
             -p local-sandbox-scb \

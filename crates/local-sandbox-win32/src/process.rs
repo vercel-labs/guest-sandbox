@@ -27,7 +27,7 @@ pub const CREATE_NO_WINDOW_FLAG: u32 = CREATE_NO_WINDOW;
 /// - `ERROR_ACCESS_DENIED` or any unexpected error conservatively returns `false`.
 #[must_use]
 pub fn process_definitely_dead(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid == u32::MAX {
         return false;
     }
 
