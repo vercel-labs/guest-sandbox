@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, MaybeUninit};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -13,9 +14,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileCompressionInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, FILE_COMPRESSION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    OPEN_EXISTING,
+    GetVolumeInformationByHandleW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_COMPRESSION_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_ALLOCATED_RANGE_BUFFER, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
@@ -26,7 +27,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use crate::acl::{open_regular_file_nofollow, wide_null};
+use crate::acl::{open_regular_file_nofollow, reject_symlink_or_mount_point, wide_null};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 const RANGE_BATCH_LEN: usize = 256;
@@ -273,11 +274,22 @@ fn set_integrity_info(file: &File, checksum_algorithm: u16, flags: u32) -> io::R
 
 /// Attempt instant copy-on-write `ReFS` block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
 ///
+/// Expects `dst` to be opened with read+write access (`FILE_READ_DATA | FILE_WRITE_DATA`,
+/// required by `FSCTL_SET_INTEGRITY_INFORMATION`) and currently at length `0` (required
+/// before modifying integrity stream settings on `ReFS`). Matches `src`'s sparse
+/// attribute, syncs integrity metadata, extends `dst` to `logical_len`, and clones
+/// cluster-aligned `< 4 GiB` extents.
+///
 /// Returns `Ok(true)` if the entire file was cloned via `ReFS` block refcounting,
 /// `Ok(false)` when the source/destination do not share a block-refcounting `ReFS`
-/// volume or the filesystem declines the IOCTL (caller should fall back to
-/// sparse extent copying).
-fn try_clone_refs_extents(src: &File, dst: &File, logical_len: u64) -> io::Result<bool> {
+/// volume or the filesystem declines the IOCTL (caller should reset `dst` and fall
+/// back to sparse extent copying).
+fn try_clone_refs_extents(
+    src: &File,
+    dst: &File,
+    logical_len: u64,
+    src_is_sparse: bool,
+) -> io::Result<bool> {
     let Some((src_serial, src_cow)) = volume_supports_block_refcounting(src) else {
         return Ok(false);
     };
@@ -296,10 +308,17 @@ fn try_clone_refs_extents(src: &File, dst: &File, logical_len: u64) -> io::Resul
         return Ok(false);
     };
 
-    // ReFS requires source and destination integrity stream settings to match.
+    // ReFS requires source and destination to share the same sparse attribute and
+    // integrity stream settings, and integrity settings must be applied while `dst`
+    // is still 0 bytes.
+    if src_is_sparse && set_sparse(dst).is_err() {
+        return Ok(false);
+    }
     if set_integrity_info(dst, src_integrity.ChecksumAlgorithm, src_integrity.Flags).is_err() {
         return Ok(false);
     }
+
+    dst.set_len(logical_len)?;
 
     let in_size = u32::try_from(size_of::<DUPLICATE_EXTENTS_DATA>()).map_err(io::Error::other)?;
     for (offset, byte_count) in chunks {
@@ -345,14 +364,30 @@ fn try_clone_refs_extents(src: &File, dst: &File, logical_len: u64) -> io::Resul
 /// `FSCTL_QUERY_ALLOCATED_RANGES`), then standard copying on FAT32/exFAT.
 pub fn clone_sparse_file(src: &Path, dst: &Path) -> io::Result<()> {
     let mut src_file = open_regular_file_nofollow(src)?;
-    let logical_len = src_file.metadata()?.len();
+    let src_meta = src_file.metadata()?;
+    let logical_len = src_meta.len();
+    let src_is_sparse = (src_meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
 
+    reject_symlink_or_mount_point(dst)?;
     let mut dst_file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(dst)?;
 
+    if logical_len == 0 {
+        let _ = set_sparse(&dst_file);
+        return Ok(());
+    }
+
+    if try_clone_refs_extents(&src_file, &dst_file, logical_len, src_is_sparse)? {
+        return Ok(());
+    }
+
+    // Reset destination to a clean 0-byte sparse file before falling back to
+    // NTFS/ReFS sparse extent copying (or dense copy on FAT32/exFAT).
+    dst_file.set_len(0)?;
     if let Err(err) = set_sparse(&dst_file) {
         if is_unsupported_ioctl_error(&err) {
             io::copy(&mut src_file, &mut dst_file)?;
@@ -361,18 +396,6 @@ pub fn clone_sparse_file(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(err);
     }
 
-    dst_file.set_len(logical_len)?;
-    if logical_len == 0 {
-        return Ok(());
-    }
-
-    if try_clone_refs_extents(&src_file, &dst_file, logical_len)? {
-        return Ok(());
-    }
-
-    // If a partial ReFS block-clone attempt failed mid-way, reset destination to a
-    // clean sparse file of `logical_len` before copying allocated ranges.
-    dst_file.set_len(0)?;
     dst_file.set_len(logical_len)?;
 
     let logical_len_i64 = i64::try_from(logical_len)
