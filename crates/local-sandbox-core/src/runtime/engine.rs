@@ -12,7 +12,7 @@ use crate::runtime::{
     network::{NetworkHandle, NetworkManager},
     policy::{persisted_network_policy, restore_network_policy},
     process::{
-        unix_process_definitely_dead, DiskBootMode, ProcessHandle, ProcessSpawner, ProcessSpec,
+        host_process_definitely_dead, DiskBootMode, ProcessHandle, ProcessSpawner, ProcessSpec,
         VmResources,
     },
     proxy::PortProxy,
@@ -153,7 +153,7 @@ impl ManagedSandboxProvider {
             let disk = self.disk.open_existing(sandbox_id)?;
             let disk_exists = disk.disk_image_path().is_file();
             let proven_dead = match record.launch_state {
-                LaunchState::Launched { pid } => unix_process_definitely_dead(pid),
+                LaunchState::Launched { pid } => host_process_definitely_dead(pid),
                 _ => false,
             };
             let persistent = record.info.persistent;
@@ -571,7 +571,7 @@ impl ManagedSandboxProvider {
     fn reprobe_liveness(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
         let mut state = self.lock_state()?;
         let record = state.record_mut(sandbox_id)?;
-        if record.liveness_unproven && record.runtime_pid.is_some_and(unix_process_definitely_dead)
+        if record.liveness_unproven && record.runtime_pid.is_some_and(host_process_definitely_dead)
         {
             record.liveness_unproven = false;
         }
@@ -2237,7 +2237,7 @@ fn write_persisted_commands(
             ))
         })?;
         drop(file);
-        std::fs::rename(&tmp_path, &path).map_err(|error| {
+        crate::runtime::host::rename_atomic(&tmp_path, &path).map_err(|error| {
             SandboxError::provider(format!(
                 "failed committing command metadata {}: {error}",
                 path.display()

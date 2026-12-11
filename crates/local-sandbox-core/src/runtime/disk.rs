@@ -1,6 +1,7 @@
 //! Disk lifecycle seam for managed sandboxes.
 
-use crate::runtime::process::unix_process_definitely_dead;
+use crate::runtime::host::rename_atomic;
+use crate::runtime::process::host_process_definitely_dead;
 use crate::{
     normalize_host_pattern, CreateSandboxRouteRequest, HostRule, NetworkPolicy, NetworkPolicyMode,
     SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxStatus, SetNetworkPolicyRequest,
@@ -515,7 +516,7 @@ impl FilesystemDiskManager {
                     "failed to sync snapshot staging for {snapshot_id}: {error}"
                 ))
             })?;
-            fs::rename(&staging, final_dir.as_path()).map_err(|error| {
+            rename_atomic(&staging, final_dir.as_path()).map_err(|error| {
                 SandboxError::provider(format!("failed to commit snapshot {snapshot_id}: {error}"))
             })?;
             if let Err(error) = sync_dir(&snapshots_root) {
@@ -730,7 +731,18 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::clone_sparse_file(source, destination).map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to sparse-clone disk image {} -> {}: {error}",
+                source.display(),
+                destination.display()
+            ))
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fs::copy(source, destination).map(|_| ()).map_err(|error| {
         SandboxError::provider(format!(
             "failed to copy disk image {} -> {}: {error}",
@@ -975,8 +987,11 @@ fn acquire_root_lock(root: &Path) -> Result<fs::File, String> {
 }
 
 fn sync_path(path: &Path, what: &str) -> SandboxResult<()> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
+    #[cfg(windows)]
+    let open = fs::OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    let open = fs::File::open(path);
+    open.and_then(|file| file.sync_all())
         .map_err(|error| SandboxError::provider(format!("failed to sync {what}: {error}")))
 }
 
@@ -986,6 +1001,7 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn sync_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -1003,21 +1019,31 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> SandboxResult<()> 
         ));
     };
     let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp).map_err(|error| {
+    #[cfg(windows)]
+    let mut file = local_sandbox_win32::create_file_owner_only(&temp).map_err(|error| {
         SandboxError::provider(format!("failed to write {}: {error}", path.display()))
     })?;
-    let staged = (|| -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temp).map_err(|error| {
+            SandboxError::provider(format!("failed to write {}: {error}", path.display()))
+        })?
+    };
+    let write_res = (|| -> std::io::Result<()> {
         file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
+        file.sync_all()
     })();
+    // Close the file handle before renaming or removing the temp file so Windows
+    // never rejects rename/unlink with ERROR_SHARING_VIOLATION.
+    drop(file);
+    let staged = write_res.and_then(|()| rename_atomic(&temp, path));
     if let Err(error) = staged {
         let _ = fs::remove_file(&temp);
         return Err(SandboxError::provider(format!(
@@ -1252,7 +1278,7 @@ fn looks_like_uuid(name: &str) -> bool {
 
 /// Reports whether `pid` may be alive. Only a definite ESRCH from `kill -0` counts as dead.
 fn process_may_be_alive(pid: u32) -> bool {
-    !unix_process_definitely_dead(pid)
+    !host_process_definitely_dead(pid)
 }
 
 #[cfg(test)]
@@ -1617,6 +1643,12 @@ mod tests {
     }
 
     fn exited_pid() -> u32 {
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
         let mut child = Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();

@@ -10,7 +10,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-fs2.workspace = true
 local-sandbox-core = { path = "../local-sandbox-core" }
 local-sandbox-net = { path = "../local-sandbox-net" }
 local-sandbox-oci = { path = "../local-sandbox-oci" }

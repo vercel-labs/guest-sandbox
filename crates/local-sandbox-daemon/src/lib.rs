@@ -1,15 +1,18 @@
 //! Standalone HTTP daemon serving the `/v2/sandboxes` API.
 
+#[cfg(target_os = "linux")]
 mod linux_runtime;
 mod sandbox_sdk;
 mod scb;
 mod startup;
+#[cfg(target_os = "macos")]
 mod vz_runtime;
 
+#[cfg(target_os = "linux")]
 pub use linux_runtime::{prepare_linux_runtime, LinuxRuntimeArtifacts};
+pub use local_sandbox_core::runtime::{ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, ENV_VZ_RUNNER};
 pub use local_sandbox_core::{network_policy_to_dial_policy, redacted_policy_to_dial_policy};
-pub use local_sandbox_linux::ENV_VMM_BINARY;
-pub use local_sandbox_vz::{ENV_INITRD, ENV_KERNEL, ENV_VZ_RUNNER};
+#[cfg(target_os = "macos")]
 pub use vz_runtime::{prepare_vz_runtime, VzRuntimeArtifacts};
 
 use anyhow::Context;
@@ -21,7 +24,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use fs2::FileExt;
+use local_sandbox_core::runtime::{canonicalize_normalized, check_legacy_vfkit_env, rename_atomic};
 #[cfg(target_os = "macos")]
 use local_sandbox_core::SandboxArchitecture;
 use local_sandbox_core::{
@@ -31,7 +34,6 @@ use local_sandbox_core::{
 };
 #[cfg(target_os = "linux")]
 use local_sandbox_linux::{LinuxConfig, LinuxProvider};
-use local_sandbox_vz::check_legacy_vfkit_env;
 #[cfg(target_os = "macos")]
 use local_sandbox_vz::{VzConfig, VzProvider};
 use serde::Serialize;
@@ -345,29 +347,23 @@ where
     check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let explicit_image = config
         .image
-        .map(|path| path.canonicalize().context("resolve base disk image"))
+        .map(|path| canonicalize_normalized(&path).context("resolve base disk image"))
         .transpose()?;
     let vz_runner = config
         .vz_runner
-        .map(|path| {
-            path.canonicalize()
-                .context("resolve local-sandbox-vz runner")
-        })
+        .map(|path| canonicalize_normalized(&path).context("resolve local-sandbox-vz runner"))
         .transpose()?;
     let vmm_binary = config
         .vmm_binary
-        .map(|path| {
-            path.canonicalize()
-                .context("resolve firecracker VMM binary")
-        })
+        .map(|path| canonicalize_normalized(&path).context("resolve firecracker VMM binary"))
         .transpose()?;
     let kernel = config
         .kernel
-        .map(|path| path.canonicalize().context("resolve guest kernel"))
+        .map(|path| canonicalize_normalized(&path).context("resolve guest kernel"))
         .transpose()?;
     let initrd = config
         .initrd
-        .map(|path| path.canonicalize().context("resolve guest initrd"))
+        .map(|path| canonicalize_normalized(&path).context("resolve guest initrd"))
         .transpose()?;
     let instance = prepare_instance_dir(&config.instance_dir)?;
     let _owner_lock = lock_instance(&instance)?;
@@ -461,26 +457,40 @@ where
 }
 
 fn prepare_instance_dir(path: &FsPath) -> anyhow::Result<PathBuf> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    match builder.create(path) {
+    #[cfg(windows)]
+    let create_res = local_sandbox_win32::create_dir_owner_only(path);
+    #[cfg(not(windows))]
+    let create_res = {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path)
+    };
+    match create_res {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(path)?;
-            anyhow::ensure!(
-                !metadata.file_type().is_symlink(),
-                "daemon instance directory must not be a symlink"
-            );
-            anyhow::ensure!(
-                metadata.is_dir(),
-                "daemon instance path must be a directory"
-            );
-            #[cfg(unix)]
-            validate_instance_dir_ownership_and_mode(
-                &metadata,
-                rustix::process::geteuid().as_raw(),
-            )?;
+            #[cfg(windows)]
+            {
+                local_sandbox_win32::verify_dir_owner_only(path)
+                    .context("verify daemon instance directory")?;
+            }
+            #[cfg(not(windows))]
+            {
+                let metadata = fs::symlink_metadata(path)?;
+                anyhow::ensure!(
+                    !metadata.file_type().is_symlink(),
+                    "daemon instance directory must not be a symlink"
+                );
+                anyhow::ensure!(
+                    metadata.is_dir(),
+                    "daemon instance path must be a directory"
+                );
+                #[cfg(unix)]
+                validate_instance_dir_ownership_and_mode(
+                    &metadata,
+                    rustix::process::geteuid().as_raw(),
+                )?;
+            }
             anyhow::ensure!(
                 path.join("instance.json").is_file() || path.join("owner.lock").is_file(),
                 "existing directory is not a recorded daemon instance"
@@ -488,8 +498,7 @@ fn prepare_instance_dir(path: &FsPath) -> anyhow::Result<PathBuf> {
         }
         Err(error) => return Err(error).context("create private instance directory"),
     }
-    path.canonicalize()
-        .context("resolve private instance directory")
+    canonicalize_normalized(path).context("resolve private instance directory")
 }
 
 #[cfg(unix)]
@@ -511,16 +520,26 @@ fn validate_instance_dir_ownership_and_mode(
 }
 
 fn lock_instance(instance: &FsPath) -> anyhow::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let owner_lock = options
-        .open(instance.join("owner.lock"))
+    let lock_path = instance.join("owner.lock");
+    #[cfg(windows)]
+    let owner_lock = local_sandbox_win32::open_or_create_lock_file_owner_only(&lock_path)
         .context("open daemon instance lock")?;
-    owner_lock
-        .try_lock_exclusive()
-        .context("lock daemon instance")?;
+    #[cfg(not(windows))]
+    let owner_lock = {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .open(&lock_path)
+            .context("open daemon instance lock")?
+    };
+    owner_lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => anyhow::anyhow!("lock daemon instance: already locked"),
+        fs::TryLockError::Error(io_err) => {
+            anyhow::Error::new(io_err).context("lock daemon instance")
+        }
+    })?;
     Ok(owner_lock)
 }
 
@@ -704,6 +723,10 @@ async fn check_linux_and_network(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::unused_async)
+)]
 async fn run_owned(
     explicit_image: Option<PathBuf>,
     vz_runner: Option<PathBuf>,
@@ -968,6 +991,10 @@ async fn run_owned_linux(
     .await
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 fn verify_instance_identity(instance: &FsPath, image_digest: &str) -> anyhow::Result<()> {
     let path = instance.join("instance.json");
     let expected = json!({
@@ -989,7 +1016,7 @@ fn verify_instance_identity(instance: &FsPath, image_digest: &str) -> anyhow::Re
 fn replace_private(path: &FsPath, value: &Value) -> anyhow::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     write_private(&temporary, value)?;
-    let result = fs::rename(&temporary, path);
+    let result = rename_atomic(&temporary, path);
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -998,11 +1025,16 @@ fn replace_private(path: &FsPath, value: &Value) -> anyhow::Result<()> {
 
 fn write_private(path: &FsPath, value: &Value) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    let mut file = local_sandbox_win32::create_file_owner_only(path)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options.open(path)?
+    };
     serde_json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
@@ -1020,7 +1052,7 @@ fn write_owner(instance: &FsPath, status: &str, endpoint: Option<&str>) -> anyho
         }),
     )
     .and_then(|()| {
-        fs::rename(&temp, instance.join("owner.json"))?;
+        rename_atomic(&temp, &instance.join("owner.json"))?;
         Ok(())
     });
     if result.is_err() {
@@ -2449,7 +2481,7 @@ mod tests {
     async fn sdk_facade_rejects_backslash_parent_segments_in_file_writes() {
         let app = test_router();
         let sandbox_name = create_sdk_sandbox(&app).await;
-        let body = sdk_file_write_archive(&[("..\\evil.txt", "nope", None)]);
+        let body = sdk_file_write_raw_archive(&[("..\\evil.txt", "nope", None)]);
 
         let response = app
             .clone()
@@ -2619,6 +2651,33 @@ mod tests {
             assert_eq!(body["code"], json!(expected_code));
             assert!(!body["message"].as_str().unwrap().contains("secret"));
         }
+    }
+
+    fn sdk_file_write_raw_archive(files: &[(&str, &str, Option<u32>)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        {
+            let encoder =
+                flate2::write::GzEncoder::new(&mut archive, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for (path, contents, mode) in files {
+                let mut header = tar::Header::new_gnu();
+                let name_bytes = path.as_bytes();
+                let gnu = header.as_gnu_mut().unwrap();
+                assert!(
+                    name_bytes.len() < gnu.name.len(),
+                    "raw tar test path too long: {path}"
+                );
+                gnu.name[..name_bytes.len()].copy_from_slice(name_bytes);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(contents.len() as u64);
+                header.set_mode(mode.unwrap_or(0o644));
+                header.set_cksum();
+                builder.append(&header, contents.as_bytes()).unwrap();
+            }
+            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        archive
     }
 
     fn sdk_file_write_archive(files: &[(&str, &str, Option<u32>)]) -> Vec<u8> {

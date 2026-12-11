@@ -7,12 +7,12 @@ use crate::egress::{
 };
 use crate::error::NetError;
 #[cfg(unix)]
-use crate::network::{allocate_network_socketpair, bind_vsock_frame_listener};
-use crate::network::{HostLookup, NetBackend, NetOptions};
+use crate::network::allocate_network_socketpair;
+use crate::network::{bind_vsock_frame_listener, HostLookup, NetBackend, NetOptions};
 use crate::policy::{PolicySnapshot, PolicyStore, ServiceSpec};
 use local_sandbox_core::runtime::{
     egress_ca_keypair_path, policy_from_request, EgressDescribe, NetworkAttachment, NetworkHandle,
-    NetworkManager, NetworkServiceSpec, NetworkSession,
+    NetworkManager, NetworkServiceSpec, NetworkSession, StdLocalListener,
 };
 use local_sandbox_core::{
     LocalSandboxNetworkRuntimeDiagnostics, NetworkPolicy, SandboxError, SandboxId, SandboxResult,
@@ -43,17 +43,44 @@ pub const DEFAULT_VSOCK_FRAMES_PORT: u32 = 1025;
 pub const DEFAULT_VSOCK_SOCKET_NAME: &str = "vsock.sock";
 
 /// Layer-2 transport used by [`SmoltcpNetworkManager`] to exchange Ethernet frames with a VM.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum SmoltcpTransportMode {
     /// Inherited `AF_UNIX` `SOCK_DGRAM` socketpair (macOS `Virtualization.framework`).
     #[default]
     SocketPair,
-    /// Host-bound `0600` `AF_UNIX` `SOCK_STREAM` listener at `<runtime_dir>/vsock.sock_<port>`
-    /// carrying 2-byte little-endian length-prefixed Ethernet frames (Linux Firecracker).
+    /// Host-bound `AF_UNIX` `SOCK_STREAM` listener carrying 2-byte little-endian length-prefixed
+    /// Ethernet frames (Linux Firecracker, Windows `OpenVMM`).
+    ///
+    /// When `listener_dir` is `None`, binds `<runtime_dir>/vsock.sock_<port>`. When `Some(dir)`,
+    /// creates an owner-only short per-sandbox directory `<dir>/<short_id>` and binds `v_<port>`
+    /// there so Windows sockets never need to live under 36-char UUID sandbox directories.
     VsockFrames {
         /// Guest-to-host vsock port number (for example [`DEFAULT_VSOCK_FRAMES_PORT`]).
         port: u32,
+        /// Optional decoupled short base directory for per-sandbox vsock listeners.
+        listener_dir: Option<PathBuf>,
     },
+}
+
+impl SmoltcpTransportMode {
+    /// Convenience constructor for [`SmoltcpTransportMode::VsockFrames`] bound inside `runtime_dir`.
+    #[must_use]
+    pub const fn vsock_frames(port: u32) -> Self {
+        Self::VsockFrames {
+            port,
+            listener_dir: None,
+        }
+    }
+
+    /// Convenience constructor for [`SmoltcpTransportMode::VsockFrames`] bound in a decoupled short
+    /// directory (`<listener_dir>/<short_id>/v_<port>`).
+    #[must_use]
+    pub const fn vsock_frames_in_dir(port: u32, listener_dir: PathBuf) -> Self {
+        Self::VsockFrames {
+            port,
+            listener_dir: Some(listener_dir),
+        }
+    }
 }
 
 /// Configuration for [`SmoltcpNetworkManager`].
@@ -133,6 +160,7 @@ pub struct SmoltcpNetworkSession {
     #[cfg(unix)]
     vm_net_fd: Mutex<Option<OwnedFd>>,
     cleanup_socket_path: Option<PathBuf>,
+    cleanup_socket_dir: Option<PathBuf>,
     reactor_exited: Arc<AtomicBool>,
     apply_mu: Mutex<()>,
     state: Mutex<SessionState>,
@@ -355,18 +383,6 @@ impl NetworkManager for SmoltcpNetworkManager {
         self.start_with_options(sandbox_id, runtime_dir, initial_policy, false)
     }
 
-    #[cfg(not(unix))]
-    fn start_with_options(
-        &self,
-        _sandbox_id: SandboxId,
-        _runtime_dir: &Path,
-        _initial_policy: Option<&SetNetworkPolicyRequest>,
-        _persist_egress_ca: bool,
-    ) -> SandboxResult<NetworkHandle> {
-        Err(SandboxError::unsupported("smoltcp_network"))
-    }
-
-    #[cfg(unix)]
     fn start_with_options(
         &self,
         sandbox_id: SandboxId,
@@ -424,17 +440,23 @@ impl NetworkManager for SmoltcpNetworkManager {
         let PreparedReactorTransport {
             transport: reactor_transport,
             attachment,
+            #[cfg(unix)]
             vm_fd,
             cleanup_socket_path,
-        } = prepare_reactor_transport(self.config.transport, runtime_dir)?;
+            cleanup_socket_dir,
+        } = prepare_reactor_transport(&self.config.transport, sandbox_id, runtime_dir)?;
 
         let (thread_handle, cmd_tx) =
             match spawn_reactor_thread(sandbox_id, &backend, reactor_transport) {
                 Ok(pair) => pair,
                 Err(err) => {
                     backend.close_connections();
+                    #[cfg(unix)]
                     drop(vm_fd);
-                    remove_bound_socket(cleanup_socket_path.as_deref());
+                    remove_bound_socket(
+                        cleanup_socket_path.as_deref(),
+                        cleanup_socket_dir.as_deref(),
+                    );
                     return Err(err);
                 }
             };
@@ -445,8 +467,10 @@ impl NetworkManager for SmoltcpNetworkManager {
             attachment,
             backend,
             egress_ca_keypair_path: resolved_keypair,
+            #[cfg(unix)]
             vm_net_fd: Mutex::new(vm_fd),
             cleanup_socket_path,
+            cleanup_socket_dir,
             reactor_exited: thread_handle.exited_flag(),
             apply_mu: Mutex::new(()),
             state: Mutex::new(SessionState {
@@ -501,7 +525,10 @@ impl NetworkManager for SmoltcpNetworkManager {
         if let Some(join) = thread_handle {
             let _ = join.join();
         }
-        remove_bound_socket(session.cleanup_socket_path.as_deref());
+        remove_bound_socket(
+            session.cleanup_socket_path.as_deref(),
+            session.cleanup_socket_dir.as_deref(),
+        );
 
         let mut st = session
             .state
@@ -627,7 +654,6 @@ impl ReactorThreadHandle {
     }
 }
 
-#[cfg(unix)]
 fn validate_config_ports(config: &SmoltcpNetworkConfig) -> SandboxResult<()> {
     for &port in &config.host_service_tcp_ports {
         if port == 0 {
@@ -636,7 +662,7 @@ fn validate_config_ports(config: &SmoltcpNetworkConfig) -> SandboxResult<()> {
             ));
         }
     }
-    if let SmoltcpTransportMode::VsockFrames { port: 0 } = config.transport {
+    if let SmoltcpTransportMode::VsockFrames { port: 0, .. } = config.transport {
         return Err(SandboxError::invalid_request(
             "vsock frames port must be nonzero",
         ));
@@ -644,79 +670,176 @@ fn validate_config_ports(config: &SmoltcpNetworkConfig) -> SandboxResult<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 enum ReactorTransport {
+    #[cfg(unix)]
     NetFd(OwnedFd),
-    VsockListener(std::os::unix::net::UnixListener),
+    VsockListener(StdLocalListener),
 }
 
-#[cfg(unix)]
 struct PreparedReactorTransport {
     transport: ReactorTransport,
     attachment: NetworkAttachment,
+    #[cfg(unix)]
     vm_fd: Option<OwnedFd>,
     cleanup_socket_path: Option<PathBuf>,
+    cleanup_socket_dir: Option<PathBuf>,
 }
 
-#[cfg(unix)]
+fn create_owner_only_socket_dir(dir: &Path) -> SandboxResult<()> {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = dir.parent() {
+            local_sandbox_win32::create_dir_all_owner_only(parent).map_err(|err| {
+                SandboxError::provider(format!(
+                    "create vsock socket parent directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        match local_sandbox_win32::create_dir_owner_only(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                local_sandbox_win32::verify_dir_owner_only(dir).map_err(|verify_err| {
+                    SandboxError::provider(format!(
+                        "verify vsock socket directory '{}': {verify_err}",
+                        dir.display()
+                    ))
+                })
+            }
+            Err(err) => Err(SandboxError::provider(format!(
+                "create vsock socket directory '{}': {err}",
+                dir.display()
+            ))),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir).map_err(|err| {
+            SandboxError::provider(format!(
+                "create vsock socket directory '{}': {err}",
+                dir.display()
+            ))
+        })
+    }
+}
+
 fn prepare_reactor_transport(
-    mode: SmoltcpTransportMode,
+    mode: &SmoltcpTransportMode,
+    sandbox_id: SandboxId,
     runtime_dir: &Path,
 ) -> SandboxResult<PreparedReactorTransport> {
     match mode {
         SmoltcpTransportMode::SocketPair => {
-            let (backend_fd, vm_fd) =
-                allocate_network_socketpair().map_err(NetError::into_sandbox_error)?;
-            Ok(PreparedReactorTransport {
-                transport: ReactorTransport::NetFd(backend_fd),
-                attachment: NetworkAttachment::SocketPair,
-                vm_fd: Some(vm_fd),
-                cleanup_socket_path: None,
-            })
-        }
-        SmoltcpTransportMode::VsockFrames { port } => {
-            if !runtime_dir.as_os_str().is_empty() && !runtime_dir.exists() {
-                fs::create_dir_all(runtime_dir).map_err(|err| {
-                    SandboxError::provider(format!(
-                        "create runtime directory '{}': {err}",
-                        runtime_dir.display()
-                    ))
-                })?;
+            #[cfg(unix)]
+            {
+                let (backend_fd, vm_fd) =
+                    allocate_network_socketpair().map_err(NetError::into_sandbox_error)?;
+                Ok(PreparedReactorTransport {
+                    transport: ReactorTransport::NetFd(backend_fd),
+                    attachment: NetworkAttachment::SocketPair,
+                    vm_fd: Some(vm_fd),
+                    cleanup_socket_path: None,
+                    cleanup_socket_dir: None,
+                })
             }
-            let file_name = format!("{DEFAULT_VSOCK_SOCKET_NAME}_{port}");
-            let (listener, listener_path) = bind_vsock_frame_listener(runtime_dir, &file_name)
-                .map_err(NetError::into_sandbox_error)?;
+            #[cfg(not(unix))]
+            {
+                let _ = (sandbox_id, runtime_dir);
+                Err(SandboxError::unsupported("socketpair_network"))
+            }
+        }
+        SmoltcpTransportMode::VsockFrames { port, listener_dir } => {
+            let (bind_dir, file_name, cleanup_socket_dir) = if let Some(base_dir) = listener_dir {
+                let hex = sandbox_id.as_uuid().simple().to_string();
+                let short_len = if base_dir.to_string_lossy().len() > 55 {
+                    8
+                } else {
+                    12
+                };
+                let sandbox_sock_dir = base_dir.join(&hex[..short_len]);
+                create_owner_only_socket_dir(&sandbox_sock_dir)?;
+                (
+                    sandbox_sock_dir.clone(),
+                    format!("v_{port}"),
+                    Some(sandbox_sock_dir),
+                )
+            } else {
+                #[cfg(windows)]
+                {
+                    if !runtime_dir.as_os_str().is_empty() {
+                        create_owner_only_socket_dir(runtime_dir)?;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if !runtime_dir.as_os_str().is_empty() && !runtime_dir.exists() {
+                        fs::create_dir_all(runtime_dir).map_err(|err| {
+                            SandboxError::provider(format!(
+                                "create runtime directory '{}': {err}",
+                                runtime_dir.display()
+                            ))
+                        })?;
+                    }
+                }
+                (
+                    runtime_dir.to_path_buf(),
+                    format!("{DEFAULT_VSOCK_SOCKET_NAME}_{port}"),
+                    None,
+                )
+            };
+
+            let (listener, listener_path) = match bind_vsock_frame_listener(&bind_dir, &file_name) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(dir) = &cleanup_socket_dir {
+                        let _ = fs::remove_dir(dir);
+                    }
+                    return Err(err.into_sandbox_error());
+                }
+            };
             Ok(PreparedReactorTransport {
                 transport: ReactorTransport::VsockListener(listener),
                 attachment: NetworkAttachment::VsockFrames {
                     listener_path: listener_path.clone(),
-                    port,
+                    port: *port,
                 },
+                #[cfg(unix)]
                 vm_fd: None,
                 cleanup_socket_path: Some(listener_path),
+                cleanup_socket_dir,
             })
         }
     }
 }
 
-fn remove_bound_socket(path: Option<&Path>) {
-    let Some(path) = path else {
-        return;
-    };
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.file_type().is_symlink() {
-            let _ = fs::remove_file(path);
+fn remove_bound_socket(path: Option<&Path>, dir: Option<&Path>) {
+    if let Some(path) = path {
+        #[cfg(windows)]
+        {
+            let _ = local_sandbox_win32::remove_stale_unix_socket(path);
         }
+        #[cfg(not(windows))]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    if let Some(dir) = dir {
+        let _ = fs::remove_dir(dir);
     }
 }
 
-#[cfg(unix)]
 async fn serve_reactor_transport(
     backend: Arc<NetBackend>,
     transport: ReactorTransport,
     ready: oneshot::Sender<()>,
 ) -> Result<(), NetError> {
     match transport {
+        #[cfg(unix)]
         ReactorTransport::NetFd(backend_fd) => backend.serve_net_fd(backend_fd, Some(ready)).await,
         ReactorTransport::VsockListener(listener) => {
             backend.serve_vsock_listener(listener, Some(ready)).await
@@ -724,7 +847,6 @@ async fn serve_reactor_transport(
     }
 }
 
-#[cfg(unix)]
 async fn run_reactor_runtime(
     backend: Arc<NetBackend>,
     transport: ReactorTransport,
@@ -782,7 +904,6 @@ async fn run_reactor_runtime(
     cmd_task.abort();
 }
 
-#[cfg(unix)]
 fn spawn_reactor_thread(
     sandbox_id: SandboxId,
     backend: &Arc<NetBackend>,
@@ -961,7 +1082,11 @@ pub(crate) fn canonical_path(path: &Path) -> SandboxResult<PathBuf> {
     let mut cur = abs.clone();
     loop {
         match fs::canonicalize(&cur) {
-            Ok(mut resolved) => {
+            Ok(resolved) => {
+                #[cfg(windows)]
+                let mut resolved = local_sandbox_win32::strip_verbatim_prefix(resolved);
+                #[cfg(not(windows))]
+                let mut resolved = resolved;
                 for part in suffix.into_iter().rev() {
                     resolved.push(part);
                 }
@@ -1047,7 +1172,7 @@ pub(crate) fn path_within_dir(path: &Path, dir: &Path) -> SandboxResult<bool> {
         }
     }
 
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         return Ok(is_path_within_fold(&resolved_path, &resolved_dir));
     }
     Ok(resolved_path.starts_with(&resolved_dir))
@@ -1069,7 +1194,7 @@ pub(crate) fn paths_collide(a: &Path, b: &Path) -> SandboxResult<bool> {
 }
 
 fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         let parts_a = split_abs_parts(a);
         let parts_b = split_abs_parts(b);
         return parts_a.len() == parts_b.len()
@@ -1082,7 +1207,7 @@ fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
 }
 
 /// Checks whether `path` is lexically equal to or inside `dir` using ASCII case-folding
-/// per path component.
+/// per path component, preserving Windows drive/UNC prefixes so `C:\foo` never matches `D:\foo`.
 #[must_use]
 pub fn is_path_within_fold(path: &Path, dir: &Path) -> bool {
     let dir_parts = split_abs_parts(dir);
@@ -1099,6 +1224,15 @@ pub fn is_path_within_fold(path: &Path, dir: &Path) -> bool {
 fn split_abs_parts(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|comp| match comp {
+            Component::Prefix(prefix) => {
+                let raw = prefix.as_os_str().to_string_lossy();
+                let normalized = raw
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!(r"\\{rest}"))
+                    .or_else(|| raw.strip_prefix(r"\\?\").map(ToOwned::to_owned))
+                    .unwrap_or_else(|| raw.into_owned());
+                Some(normalized)
+            }
             Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
             _ => None,
         })
@@ -1110,6 +1244,17 @@ mod tests {
     use super::*;
     use local_sandbox_core::{NetworkPolicyMode, SetNetworkPolicyRequest};
     use serde_json::json;
+
+    fn test_transport() -> SmoltcpTransportMode {
+        #[cfg(unix)]
+        {
+            SmoltcpTransportMode::SocketPair
+        }
+        #[cfg(not(unix))]
+        {
+            SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT)
+        }
+    }
 
     #[test]
     fn path_validation_rejects_parent_segments_symlinks_and_case_folding() {
@@ -1142,7 +1287,7 @@ mod tests {
             Path::new("/tmp/Runtime"),
         ));
 
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", windows)) {
             assert!(validate_runtime_and_keypair_paths(
                 &base.path().join("NewRuntime"),
                 Some(&base.path().join("newruntime").join("private.pem")),
@@ -1161,14 +1306,23 @@ mod tests {
         let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
             host_service_tcp_ports: vec![9000],
             egress_ca_keypair: Some(keypair_path),
+            transport: test_transport(),
             ..SmoltcpNetworkConfig::default()
         });
 
         let sandbox_id = SandboxId::new();
         let handle = mgr.start(sandbox_id, &runtime_dir, None).unwrap();
         mgr.ensure_healthy(&handle).unwrap();
-        assert!(handle.take_vm_net_fd().unwrap().is_some());
-        assert!(handle.take_vm_net_fd().unwrap().is_none());
+        #[cfg(unix)]
+        {
+            assert!(handle.take_vm_net_fd().unwrap().is_some());
+            assert!(handle.take_vm_net_fd().unwrap().is_none());
+        }
+        #[cfg(not(unix))]
+        assert!(matches!(
+            handle.attachment(),
+            NetworkAttachment::VsockFrames { .. }
+        ));
 
         // Invalid policy must fail as InvalidRequest WITHOUT poisoning backend_status.
         let invalid_req = SetNetworkPolicyRequest::from_policy(NetworkPolicy {
@@ -1220,6 +1374,7 @@ mod tests {
             handshake_timeout: Duration::from_secs(6),
             upstream_header_timeout: Duration::from_secs(12),
             request_read_timeout: Duration::from_secs(30),
+            transport: test_transport(),
             ..SmoltcpNetworkConfig::default()
         }));
 
@@ -1258,13 +1413,15 @@ mod tests {
         mgr.stop(&handle).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn start_with_options_gates_egress_ca_keypair_persistence() {
         let base = tempfile::tempdir().unwrap();
         let runtime_dir = base.path().join("sandbox-1");
         let sandbox_id = SandboxId::new();
-        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig::default());
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: test_transport(),
+            ..SmoltcpNetworkConfig::default()
+        });
 
         // Ephemeral / disk-only (`persist_egress_ca = false`): CA stays in memory.
         let mem_handle = mgr
@@ -1364,9 +1521,7 @@ mod tests {
 
         let sandbox_id = SandboxId::new();
         let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
-            transport: SmoltcpTransportMode::VsockFrames {
-                port: DEFAULT_VSOCK_FRAMES_PORT,
-            },
+            transport: SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT),
             ..SmoltcpNetworkConfig::default()
         });
 
@@ -1440,17 +1595,107 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn vsock_frames_mode_rejects_port_zero() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
-            transport: SmoltcpTransportMode::VsockFrames { port: 0 },
+            transport: SmoltcpTransportMode::vsock_frames(0),
             ..SmoltcpNetworkConfig::default()
         });
         let err = mgr
             .start_with_options(SandboxId::new(), dir.path(), None, false)
             .unwrap_err();
         assert!(matches!(err, SandboxError::InvalidRequest { .. }));
+    }
+
+    #[test]
+    fn vsock_frames_decoupled_listener_dir_binds_short_path_and_cleans_up() {
+        let runtime_base = tempfile::tempdir().unwrap();
+        let socket_base = tempfile::tempdir().unwrap();
+        let sandbox_id = SandboxId::new();
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: SmoltcpTransportMode::vsock_frames_in_dir(
+                DEFAULT_VSOCK_FRAMES_PORT,
+                socket_base.path().to_path_buf(),
+            ),
+            ..SmoltcpNetworkConfig::default()
+        });
+
+        let handle = mgr
+            .start_with_options(sandbox_id, runtime_base.path(), None, false)
+            .unwrap();
+        mgr.ensure_healthy(&handle).unwrap();
+        let NetworkAttachment::VsockFrames {
+            listener_path,
+            port,
+        } = handle.attachment()
+        else {
+            panic!("expected VsockFrames attachment");
+        };
+        assert_eq!(*port, DEFAULT_VSOCK_FRAMES_PORT);
+        assert!(listener_path.starts_with(socket_base.path()));
+        assert!(!listener_path.starts_with(runtime_base.path()));
+        assert!(listener_path.exists());
+        let sock_dir = listener_path.parent().unwrap().to_path_buf();
+
+        mgr.stop(&handle).unwrap();
+        assert!(!listener_path.exists());
+        assert!(!sock_dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_fold_preserves_drive_letters_and_case_folds() {
+        assert!(is_path_within_fold(
+            Path::new(r"c:\users\alice\sandbox\key.pem"),
+            Path::new(r"C:\Users\Alice\Sandbox"),
+        ));
+        assert!(is_path_within_fold(
+            Path::new(r"\\?\C:\Users\Alice\Sandbox\key.pem"),
+            Path::new(r"C:\users\alice\sandbox"),
+        ));
+        assert!(!is_path_within_fold(
+            Path::new(r"D:\Users\Alice\Sandbox\key.pem"),
+            Path::new(r"C:\Users\Alice\Sandbox"),
+        ));
+        assert!(!paths_lexically_equal(
+            Path::new(r"C:\foo\bar"),
+            Path::new(r"D:\foo\bar"),
+        ));
+        assert!(paths_lexically_equal(
+            Path::new(r"C:\Foo\Bar"),
+            Path::new(r"c:\foo\bar"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vsock_frames_existing_runtime_dir_rejects_non_owner_only_dacl() {
+        let base = tempfile::tempdir().unwrap();
+        let runtime_dir = base.path().join("shared-rt");
+        local_sandbox_win32::create_dir_owner_only(&runtime_dir).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&runtime_dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .status()
+            .expect("run icacls to broaden DACL");
+        assert!(status.success(), "icacls grant failed: {status}");
+
+        let mgr = SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
+            transport: SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT),
+            ..SmoltcpNetworkConfig::default()
+        });
+        let err = mgr
+            .start_with_options(SandboxId::new(), &runtime_dir, None, false)
+            .expect_err("must reject existing runtime_dir with broadened DACL");
+        assert!(
+            matches!(err, SandboxError::Provider { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(!runtime_dir
+            .join(format!(
+                "{DEFAULT_VSOCK_SOCKET_NAME}_{DEFAULT_VSOCK_FRAMES_PORT}"
+            ))
+            .exists());
     }
 }

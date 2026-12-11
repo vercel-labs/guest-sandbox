@@ -1,6 +1,7 @@
 //! Black-box contract tests for `SmoltcpNetworkManager` and `SmoltcpNetworkSession`
 //! against `local_sandbox_core::runtime::{NetworkManager, NetworkSession}`.
 
+#![cfg(unix)]
 #![allow(missing_docs, clippy::too_many_lines)]
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};

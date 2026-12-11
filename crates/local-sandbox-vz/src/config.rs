@@ -1,51 +1,26 @@
 //! Native `Virtualization.framework` (`local-sandbox-vz`) provider configuration,
 //! RFC 0011 cache layout helpers, and legacy `vfkit` migration guards.
 
-use local_sandbox_core::{
-    runtime::RuntimeConfig, SandboxArchitecture, SandboxError, SandboxResult,
+pub use local_sandbox_core::runtime::{
+    check_legacy_vfkit_env, default_base_image_path, default_cache_root_dir, default_images_dir,
+    default_runtime_dir, default_sandboxes_dir, validate_ext4_disk_image,
+    DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD,
+    ENV_KERNEL, ENV_ROOT_DIR, ENV_VZ_RUNNER,
 };
-use std::{
-    env,
-    ffi::OsString,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use local_sandbox_core::{runtime::RuntimeConfig, SandboxArchitecture};
+use std::{env, path::PathBuf};
 
 const DEFAULT_RUNTIME: &str = "default";
 const NODE24_RUNTIME: &str = "node24";
 
-/// Environment variable selecting the `local-sandbox-vz` Swift runner binary.
-pub const ENV_VZ_RUNNER: &str = "LOCAL_SANDBOX_VZ_RUNNER";
-/// Environment variable selecting the guest Linux kernel (`vmlinux-arm64`).
-pub const ENV_KERNEL: &str = "LOCAL_SANDBOX_KERNEL";
-/// Environment variable selecting the guest initramfs (`initrd-arm64.cpio.gz`).
-pub const ENV_INITRD: &str = "LOCAL_SANDBOX_INITRD";
-/// Environment variable selecting the base pure-OCI ext4 disk image.
-pub const ENV_BASE_IMAGE: &str = "LOCAL_SANDBOX_BASE_IMAGE";
-/// Environment variable overriding the per-sandbox runtime state directory.
-pub const ENV_ROOT_DIR: &str = "LOCAL_SANDBOX_ROOT_DIR";
 /// Host loopback address for daemon-owned services exposed through the
 /// network stack's explicit port allow-list.
 pub const HOST_SERVICE_BIND_IP: &str = "127.0.0.1";
 
-/// Default `local-sandbox-vz` runner filename under `~/.cache/local-sandbox/runtime/`.
-pub const DEFAULT_VZ_RUNNER_FILENAME: &str = "local-sandbox-vz";
 /// Default arm64 guest Linux kernel filename under `~/.cache/local-sandbox/runtime/`.
 pub const DEFAULT_KERNEL_FILENAME: &str = "vmlinux-arm64";
 /// Default arm64 guest initramfs filename under `~/.cache/local-sandbox/runtime/`.
 pub const DEFAULT_INITRD_FILENAME: &str = "initrd-arm64.cpio.gz";
-/// Default pure-OCI ext4 base image filename under `~/.cache/local-sandbox/images/`.
-pub const DEFAULT_BASE_IMAGE_FILENAME: &str = "default.ext4";
-
-const LEGACY_VFKIT_ENV_PREFIX: &str = "LOCAL_SANDBOX_VFKIT_";
-const EXT4_PROBE_LEN: usize = 2048;
-const EXT4_MAGIC_OFFSET: usize = 0x438;
-const EXT4_MAGIC_LE: [u8; 2] = [0x53, 0xEF];
-const MBR_SIGNATURE_OFFSET: usize = 0x1FE;
-const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];
-const GPT_HEADER_OFFSET: usize = 0x200;
-const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 
 /// Configuration for the native macOS `Virtualization.framework` provider.
 #[allow(clippy::struct_excessive_bools)]
@@ -138,34 +113,6 @@ impl Default for VzConfig {
     }
 }
 
-/// Root cache directory under `$HOME/.cache/local-sandbox`.
-#[must_use]
-pub fn default_cache_root_dir() -> PathBuf {
-    match env::var_os("HOME").filter(|home| !home.is_empty()) {
-        Some(home) => PathBuf::from(home).join(".cache/local-sandbox"),
-        None => PathBuf::from(".cache/local-sandbox"),
-    }
-}
-
-/// Directory storing digest-pinned VM runtime artifacts (`vmlinux-arm64`,
-/// `initrd-arm64.cpio.gz`, `local-sandbox-vz`).
-#[must_use]
-pub fn default_runtime_dir() -> PathBuf {
-    default_cache_root_dir().join("runtime")
-}
-
-/// Directory storing digest-keyed pure OCI ext4 base images.
-#[must_use]
-pub fn default_images_dir() -> PathBuf {
-    default_cache_root_dir().join("images")
-}
-
-/// Directory storing per-sandbox APFS-cloned disks, metadata, and snapshots.
-#[must_use]
-pub fn default_sandboxes_dir() -> PathBuf {
-    default_cache_root_dir().join("sandboxes")
-}
-
 /// Default `local-sandbox-vz` runner path inside [`default_runtime_dir`].
 #[must_use]
 pub fn default_vz_runner_path() -> PathBuf {
@@ -182,12 +129,6 @@ pub fn default_kernel_path() -> PathBuf {
 #[must_use]
 pub fn default_initrd_path() -> PathBuf {
     default_runtime_dir().join(DEFAULT_INITRD_FILENAME)
-}
-
-/// Default pure-OCI ext4 base image path inside [`default_images_dir`].
-#[must_use]
-pub fn default_base_image_path() -> PathBuf {
-    default_images_dir().join(DEFAULT_BASE_IMAGE_FILENAME)
 }
 
 fn nonempty_env_path(name: &str) -> Option<PathBuf> {
@@ -216,108 +157,20 @@ fn configured_base_image_path() -> PathBuf {
     nonempty_env_path(ENV_BASE_IMAGE).unwrap_or_else(default_base_image_path)
 }
 
-/// Reject any legacy `LOCAL_SANDBOX_VFKIT_*` environment variables with an
-/// actionable RFC 0011 migration message.
-pub fn check_legacy_vfkit_env() -> SandboxResult<()> {
-    check_legacy_vfkit_env_from(env::vars_os())
-}
-
-pub(crate) fn check_legacy_vfkit_env_from(
-    vars: impl IntoIterator<Item = (OsString, OsString)>,
-) -> SandboxResult<()> {
-    let mut legacy: Vec<String> = vars
-        .into_iter()
-        .filter_map(|(key, _)| {
-            let key_str = key.to_string_lossy();
-            if key_str.starts_with(LEGACY_VFKIT_ENV_PREFIX) {
-                Some(key_str.into_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
-    legacy.sort();
-    legacy.dedup();
-    if legacy.is_empty() {
-        return Ok(());
-    }
-    Err(SandboxError::invalid_request(format!(
-        "legacy vfkit environment variable(s) are no longer supported: {}. \
-         `vfkit` and NativeNat were retired in favor of native Virtualization.framework \
-         direct kernel boot (RFC 0011). Unset these variables and migrate to \
-         {ENV_VZ_RUNNER}, {ENV_KERNEL}, {ENV_INITRD}, {ENV_BASE_IMAGE}, and {ENV_ROOT_DIR} \
-         (cache layout: ~/.cache/local-sandbox/{{runtime,images,sandboxes}}).",
-        legacy.join(", ")
-    )))
-}
-
-/// Validate that `path` is a raw ext4 filesystem image (not a legacy UEFI/GPT
-/// partitioned `vfkit` disk image).
-///
-/// Inspects the first 2 KiB for the ext2/3/4 superblock magic (`0xEF53` LE at
-/// offset `0x438`). Rejects GPT (`"EFI PART"` at `0x200`) and MBR (`0x55AA` at
-/// `0x1FE`) images without an ext4 superblock using an actionable migration
-/// message.
-pub fn validate_ext4_disk_image(path: &Path) -> SandboxResult<()> {
-    let mut file = File::open(path).map_err(|error| {
-        SandboxError::invalid_request(format!(
-            "cannot open disk image {}: {error}",
-            path.display()
-        ))
-    })?;
-    let mut header = [0_u8; EXT4_PROBE_LEN];
-    let mut total_read = 0_usize;
-    while total_read < header.len() {
-        let count = file.read(&mut header[total_read..]).map_err(|error| {
-            SandboxError::invalid_request(format!(
-                "cannot read disk image header from {}: {error}",
-                path.display()
-            ))
-        })?;
-        if count == 0 {
-            break;
-        }
-        total_read += count;
-    }
-
-    if total_read >= EXT4_MAGIC_OFFSET + EXT4_MAGIC_LE.len()
-        && header[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2] == EXT4_MAGIC_LE
-    {
-        return Ok(());
-    }
-
-    let has_gpt = total_read >= GPT_HEADER_OFFSET + GPT_SIGNATURE.len()
-        && &header[GPT_HEADER_OFFSET..GPT_HEADER_OFFSET + GPT_SIGNATURE.len()] == GPT_SIGNATURE;
-    let has_mbr = total_read >= MBR_SIGNATURE_OFFSET + MBR_SIGNATURE.len()
-        && header[MBR_SIGNATURE_OFFSET..MBR_SIGNATURE_OFFSET + 2] == MBR_SIGNATURE;
-
-    if has_gpt || has_mbr {
-        let kind = if has_gpt {
-            "GPT/UEFI partitioned"
-        } else {
-            "MBR partitioned"
-        };
-        return Err(SandboxError::invalid_request(format!(
-            "disk image {} appears to be a legacy {kind} image (for example an old vfkit UEFI \
-             base.img) rather than a pure OCI ext4 filesystem. Direct kernel boot (RFC 0011) \
-             mounts /dev/vda directly as ext4 without partitions or UEFI. Replace it with a \
-             pure ext4 rootfs image (for example via `local-sandbox image unpack --layer <tar> \
-             --output ~/.cache/local-sandbox/images/default.ext4`).",
-            path.display()
-        )));
-    }
-
-    Err(SandboxError::invalid_request(format!(
-        "disk image {} is not a valid ext4 filesystem (missing ext4 superblock magic 0xEF53 at \
-         offset 0x438; read {total_read} bytes). Build one with `local-sandbox image unpack`.",
-        path.display()
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::OsStr, fs, sync::Mutex};
+    use local_sandbox_core::runtime::check_legacy_vfkit_env_from;
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        sync::Mutex,
+    };
+
+    const EXT4_MAGIC_OFFSET: usize = 0x438;
+    const MBR_SIGNATURE_OFFSET: usize = 0x1FE;
+    const GPT_HEADER_OFFSET: usize = 0x200;
+    const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

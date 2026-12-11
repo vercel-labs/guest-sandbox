@@ -5,8 +5,7 @@
 
 use anyhow::{bail, Context};
 use clap::Subcommand;
-use fs2::FileExt;
-use local_sandbox_vz::validate_ext4_disk_image;
+use local_sandbox_core::runtime::validate_ext4_disk_image;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -96,8 +95,14 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
                 .create(true)
                 .truncate(false)
                 .open(lock_path)?;
-            lock.try_lock_exclusive()
-                .context("another image installation is in progress")?;
+            lock.try_lock().map_err(|error| match error {
+                fs::TryLockError::WouldBlock => {
+                    anyhow::anyhow!("another image installation is in progress")
+                }
+                fs::TryLockError::Error(io_err) => {
+                    anyhow::Error::new(io_err).context("another image installation is in progress")
+                }
+            })?;
             if output.exists() {
                 bail!("image installation {} already exists", output.display());
             }

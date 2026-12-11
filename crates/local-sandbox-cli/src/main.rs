@@ -6,33 +6,40 @@ mod image_bundle;
 mod runtime_image;
 
 use anyhow::{bail, Context};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(target_os = "linux")]
+use local_sandbox_core::runtime::default_sandboxes_dir;
+#[cfg(any(target_os = "macos", test))]
+use local_sandbox_core::runtime::DEFAULT_VZ_RUNNER_FILENAME;
+use local_sandbox_core::runtime::{
+    canonicalize_normalized, check_legacy_vfkit_env, default_images_dir, default_kernel_filename,
+    default_runtime_dir, host_native_architecture, validate_ext4_disk_image,
+    DEFAULT_BASE_IMAGE_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY,
+    ENV_VZ_RUNNER,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use local_sandbox_core::runtime::{default_base_image_path, default_initrd_filename};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use local_sandbox_core::{
     CommandStatus, CommandWait, CreateCommandRequest, CreateSandboxRequest, FileWrite,
-    ReadFileRequest, SandboxArchitecture, SandboxId, SandboxInfo, SandboxProvider, SandboxStatus,
-    WriteFilesRequest,
+    ReadFileRequest, SandboxProvider, WriteFilesRequest,
 };
+use local_sandbox_core::{SandboxArchitecture, SandboxId, SandboxInfo, SandboxStatus};
 #[cfg(target_os = "linux")]
 use local_sandbox_linux::{
-    check_linux_host_readiness, default_sandboxes_dir, host_native_architecture,
-    probe_firecracker_version, unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig,
-    LinuxImageResolver, LinuxProvider, UnpackOciRequest as LinuxUnpackOciRequest,
-    DEFAULT_VMM_BINARY_FILENAME,
+    check_linux_host_readiness, probe_firecracker_version,
+    unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig, LinuxImageResolver, LinuxProvider,
+    UnpackOciRequest as LinuxUnpackOciRequest, DEFAULT_VMM_BINARY_FILENAME,
 };
-use local_sandbox_linux::{default_initrd_filename, default_kernel_filename, ENV_VMM_BINARY};
-use local_sandbox_oci::{OciClientConfig, RuntimeComponent, RuntimeInstallPaths, RuntimeInstaller};
-#[cfg(any(target_os = "macos", test))]
-use local_sandbox_vz::DEFAULT_VZ_RUNNER_FILENAME;
-use local_sandbox_vz::{
-    check_legacy_vfkit_env, default_images_dir, default_runtime_dir, is_default_image_alias,
-    validate_ext4_disk_image, OciImageConfig, OciLayerInput, DEFAULT_BASE_IMAGE_FILENAME,
-    DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL,
-    ENV_VZ_RUNNER,
+use local_sandbox_oci::{
+    is_default_image_alias, OciClientConfig, OciImageConfig, OciLayerInput, RuntimeComponent,
+    RuntimeInstallPaths, RuntimeInstaller, DEFAULT_UNPACK_DISK_SIZE_MIB, DEFAULT_UNPACK_LABEL,
 };
 #[cfg(target_os = "macos")]
 use local_sandbox_vz::{
-    default_base_image_path, query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
+    query_vz_capabilities, unpack_oci_layers as vz_unpack_oci_layers,
     UnpackOciRequest as VzUnpackOciRequest, VzConfig, VzImageResolver, VzProvider,
 };
 use std::{
@@ -259,6 +266,10 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::unused_async)
+)]
 async fn run_capabilities_command(
     vz_runner: Option<PathBuf>,
     vmm_binary: Option<PathBuf>,
@@ -464,7 +475,7 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             };
 
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let report: local_sandbox_oci::UnpackOciReport = {
+            {
                 let _ = (
                     layer_inputs,
                     output,
@@ -481,8 +492,9 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
                     "OCI image unpack requires macOS or Linux (current OS: {})",
                     std::env::consts::OS
                 );
-            };
+            }
 
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ImageCommand::Check {
@@ -526,11 +538,12 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let report: local_sandbox_oci::RemovedImageReport = {
+            {
                 let _ = target;
                 bail!("image rm requires macOS or Linux");
-            };
+            }
 
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             println!(
                 "removed tags={} digests={} freed={}",
                 report.removed_tags.len(),
@@ -543,6 +556,10 @@ async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Resu
 }
 
 #[allow(clippy::too_many_lines)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::unused_async)
+)]
 async fn run_image_pull_command(
     image: String,
     arch: Option<String>,
@@ -553,7 +570,7 @@ async fn run_image_pull_command(
     offline: bool,
 ) -> anyhow::Result<()> {
     let requested_arch = parse_cli_architecture(arch.as_deref())?;
-    let native_arch = local_sandbox_linux::host_native_architecture();
+    let native_arch = host_native_architecture();
     if is_default_image_alias(&image) {
         if let Some(req) = requested_arch {
             if req != native_arch {
@@ -652,7 +669,7 @@ async fn run_image_pull_command(
         .await?;
         let resolver = LinuxImageResolver::new(
             default_images_dir(),
-            local_sandbox_linux::default_base_image_path(),
+            default_base_image_path(),
             vmm,
             kernel,
             initrd,
@@ -667,80 +684,96 @@ async fn run_image_pull_command(
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let pulled: local_sandbox_core::runtime::ResolvedSandboxImage = {
-        let _ = (image, kernel, initrd, vz_runner, vmm_binary, offline);
+    {
+        let _ = (
+            image,
+            requested_arch,
+            kernel,
+            initrd,
+            vz_runner,
+            vmm_binary,
+            offline,
+        );
         bail!("image pull requires macOS or Linux");
-    };
+    }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "image": pulled.image_ref,
-            "architecture": pulled.architecture,
-            "diskPath": pulled.disk_path,
-            "defaultCwd": pulled.default_cwd,
-        }))?
-    );
-    Ok(())
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "image": pulled.image_ref,
+                "architecture": pulled.architecture,
+                "diskPath": pulled.disk_path,
+                "defaultCwd": pulled.default_cwd,
+            }))?
+        );
+        Ok(())
+    }
 }
 
 fn run_image_ls_command(json: bool, offline: bool) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    let entries = VzImageResolver::from_config(&VzConfig {
-        offline,
-        ..VzConfig::default()
-    })
-    .list_images()
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-
-    #[cfg(target_os = "linux")]
-    let entries = LinuxImageResolver::from_config(&LinuxConfig {
-        offline,
-        ..LinuxConfig::default()
-    })
-    .list_images()
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let entries: Vec<local_sandbox_oci::CachedImageEntry> = {
-        let _ = offline;
+    {
+        let _ = (json, offline);
         bail!("image ls requires macOS or Linux");
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&entries)?);
-        return Ok(());
     }
-    println!(
-        "{:<36} {:<19} {:<7} {:<16} {:<10} DISK",
-        "IMAGE", "DIGEST", "ARCH", "WORKDIR", "PHYSICAL"
-    );
-    for entry in entries {
-        let image_label = if entry.tags.is_empty() {
-            "<none>".to_string()
-        } else {
-            entry.tags.join(",")
-        };
-        let short_digest = entry
-            .digest
-            .strip_prefix("sha256:")
-            .map_or(entry.digest.as_str(), |hex| &hex[..12.min(hex.len())]);
-        let arch = match entry.architecture {
-            SandboxArchitecture::Arm64 => "arm64",
-            SandboxArchitecture::X86_64 => "amd64",
-        };
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let entries = VzImageResolver::from_config(&VzConfig {
+            offline,
+            ..VzConfig::default()
+        })
+        .list_images()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+        #[cfg(target_os = "linux")]
+        let entries = LinuxImageResolver::from_config(&LinuxConfig {
+            offline,
+            ..LinuxConfig::default()
+        })
+        .list_images()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+            return Ok(());
+        }
         println!(
-            "{:<36} sha256:{:<12} {:<7} {:<16} {:<10} {}",
-            escape_terminal_text(&image_label),
-            short_digest,
-            arch,
-            escape_terminal_text(entry.default_cwd.as_deref().unwrap_or("-")),
-            format_bytes_human(entry.physical_bytes),
-            escape_terminal_text(&entry.disk_path.display().to_string())
+            "{:<36} {:<19} {:<7} {:<16} {:<10} DISK",
+            "IMAGE", "DIGEST", "ARCH", "WORKDIR", "PHYSICAL"
         );
+        for entry in entries {
+            let image_label = if entry.tags.is_empty() {
+                "<none>".to_string()
+            } else {
+                entry.tags.join(",")
+            };
+            let short_digest = entry
+                .digest
+                .strip_prefix("sha256:")
+                .map_or(entry.digest.as_str(), |hex| &hex[..12.min(hex.len())]);
+            let arch = match entry.architecture {
+                SandboxArchitecture::Arm64 => "arm64",
+                SandboxArchitecture::X86_64 => "amd64",
+            };
+            println!(
+                "{:<36} sha256:{:<12} {:<7} {:<16} {:<10} {}",
+                escape_terminal_text(&image_label),
+                short_digest,
+                arch,
+                escape_terminal_text(entry.default_cwd.as_deref().unwrap_or("-")),
+                format_bytes_human(entry.physical_bytes),
+                escape_terminal_text(&entry.disk_path.display().to_string())
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn escape_terminal_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -765,6 +798,7 @@ fn parse_cli_architecture(raw: Option<&str>) -> anyhow::Result<Option<SandboxArc
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn format_bytes_human(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -922,6 +956,7 @@ fn cli_runtime_installer() -> anyhow::Result<RuntimeInstaller> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 async fn resolve_or_pull_runtime_file(
     explicit: Option<PathBuf>,
     filename: &str,
@@ -936,8 +971,7 @@ async fn resolve_or_pull_runtime_file(
         if let Some(parent) = exe.parent() {
             let sibling = parent.join(filename);
             if sibling.is_file() {
-                return sibling
-                    .canonicalize()
+                return canonicalize_normalized(&sibling)
                     .with_context(|| format!("canonicalize sibling path {}", sibling.display()));
             }
         }
@@ -984,8 +1018,7 @@ fn resolve_runtime_file(
                 path.display()
             );
         }
-        return path
-            .canonicalize()
+        return canonicalize_normalized(&path)
             .with_context(|| format!("canonicalize {flag} path {}", path.display()));
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1419,6 +1452,8 @@ mod tests {
         )
         .unwrap();
         assert!(resolved.is_absolute());
-        assert_eq!(resolved, file.canonicalize().unwrap());
+        assert_eq!(resolved, canonicalize_normalized(&file).unwrap());
+        #[cfg(windows)]
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
     }
 }

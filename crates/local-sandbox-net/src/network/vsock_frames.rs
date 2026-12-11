@@ -14,57 +14,61 @@
 //! - The brief window before the first guest connection (or during snapshot restore reconnect)
 //!   is tolerated without returning errors or marking the network session unhealthy.
 
-#[cfg(unix)]
 use crate::error::{NetError, NetResult};
-#[cfg(unix)]
 use crate::network::frame_tap::FrameTap;
 use crate::network::net_fd::ETHERNET_MIN_LEN;
 use crate::network::tap::TAP_MTU;
 #[cfg(unix)]
 use local_sandbox_core::runtime::prepare_unix_socket_path;
+#[cfg(not(unix))]
+use local_sandbox_core::runtime::validate_unix_socket_path;
+use local_sandbox_core::runtime::{LocalListener, OwnedReadHalf, OwnedWriteHalf, StdLocalListener};
 #[cfg(unix)]
 use std::fs;
-#[cfg(unix)]
 use std::future::Future;
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::net::UnixListener as StdUnixListener;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::UnixListener as TokioUnixListener;
-#[cfg(unix)]
 use tokio::sync::{mpsc, watch};
 
 /// Maximum valid Layer-2 Ethernet frame length carried over vsock (`14`-byte header + `1500`-byte MTU).
 pub const VSOCK_MAX_FRAME_LEN: usize = ETHERNET_MIN_LEN + TAP_MTU;
 
-#[cfg(unix)]
 const VSOCK_RX_CHANNEL_CAPACITY: usize = 512;
-#[cfg(unix)]
 const VSOCK_TX_CHANNEL_CAPACITY: usize = 512;
 
-/// Bind a host `0600` `AF_UNIX` `SOCK_STREAM` listener at `dir.join(file_name)` using the
-/// shared 96-byte `sun_path` validation / short-symlink helper.
+/// Bind a host owner-only `AF_UNIX` `SOCK_STREAM` listener at `dir.join(file_name)`.
 ///
-/// Refuses to overwrite a symlink at `dir.join(file_name)`, removes any stale regular socket
-/// file, binds the listener, sets `0600` permissions, and returns `(listener, canonical_path)`.
-#[cfg(unix)]
+/// - On Unix, uses the shared 96-byte `sun_path` validation / short-symlink helper, refuses to
+///   overwrite a symlink, removes any stale socket file, binds, and enforces `0600` permissions.
+/// - On Windows, validates the path fits within `MAX_UNIX_SOCKET_PATH_BYTES`, removes any stale
+///   `IO_REPARSE_TAG_AF_UNIX` socket file (refusing regular files, symlinks, and mount points),
+///   and binds a non-inheritable `AF_UNIX` listener inside the owner-only directory `dir`.
 pub fn bind_vsock_frame_listener(
     dir: &Path,
     file_name: &str,
-) -> NetResult<(StdUnixListener, PathBuf)> {
+) -> NetResult<(StdLocalListener, PathBuf)> {
+    #[cfg(unix)]
+    {
+        bind_vsock_frame_listener_unix(dir, file_name)
+    }
+
+    #[cfg(windows)]
+    {
+        bind_vsock_frame_listener_windows(dir, file_name)
+    }
+}
+
+#[cfg(unix)]
+fn bind_vsock_frame_listener_unix(
+    dir: &Path,
+    file_name: &str,
+) -> NetResult<(StdLocalListener, PathBuf)> {
     let path_guard = prepare_unix_socket_path(dir, file_name)
         .map_err(|err| NetError::InvalidInput(err.to_string()))?;
     let target_path = path_guard.target_path().to_path_buf();
@@ -93,7 +97,7 @@ pub fn bind_vsock_frame_listener(
         }
     }
 
-    let listener = StdUnixListener::bind(path_guard.bind_path()).map_err(|err| {
+    let listener = StdLocalListener::bind(path_guard.bind_path()).map_err(|err| {
         NetError::Backend(format!(
             "bind vsock frame listener '{}' (via '{}'): {err}",
             target_path.display(),
@@ -117,8 +121,72 @@ pub fn bind_vsock_frame_listener(
     Ok((listener, target_path))
 }
 
-/// Cancel-safe, single-active-stream Layer-2 Ethernet tap backed by a host `UnixListener`.
-#[cfg(unix)]
+#[cfg(windows)]
+fn bind_vsock_frame_listener_windows(
+    dir: &Path,
+    file_name: &str,
+) -> NetResult<(StdLocalListener, PathBuf)> {
+    use std::path::Component;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(NetError::InvalidInput(format!(
+            "invalid vsock socket filename '{file_name}'"
+        )));
+    }
+    if dir.as_os_str().is_empty()
+        || dir
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(NetError::InvalidInput(format!(
+            "invalid vsock socket directory '{}'",
+            dir.display()
+        )));
+    }
+    let target_path = dir.join(file_name);
+    validate_unix_socket_path(&target_path)
+        .map_err(|err| NetError::InvalidInput(err.to_string()))?;
+    local_sandbox_win32::verify_dir_owner_only(dir).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            NetError::InvalidInput(err.to_string())
+        } else {
+            NetError::Backend(format!(
+                "verify vsock socket directory '{}': {err}",
+                dir.display()
+            ))
+        }
+    })?;
+    local_sandbox_win32::remove_stale_unix_socket(&target_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            NetError::InvalidInput(err.to_string())
+        } else {
+            NetError::Backend(format!(
+                "remove stale vsock frame listener '{}': {err}",
+                target_path.display()
+            ))
+        }
+    })?;
+    let listener = StdLocalListener::bind(&target_path).map_err(|err| {
+        NetError::Backend(format!(
+            "bind vsock frame listener '{}': {err}",
+            target_path.display()
+        ))
+    })?;
+    if let Err(err) = local_sandbox_win32::set_unix_socket_owner_only(&target_path) {
+        drop(listener);
+        let _ = local_sandbox_win32::remove_stale_unix_socket(&target_path);
+        return Err(NetError::Backend(format!(
+            "restrict vsock frame listener DACL '{}': {err}",
+            target_path.display()
+        )));
+    }
+    Ok((listener, target_path))
+}
+
+/// Cancel-safe, single-active-stream Layer-2 Ethernet tap backed by a host `LocalListener`.
 #[derive(Debug)]
 pub struct VsockFrameTap {
     rx: mpsc::Receiver<Vec<u8>>,
@@ -127,37 +195,32 @@ pub struct VsockFrameTap {
     drop_tx: watch::Sender<bool>,
 }
 
-#[cfg(unix)]
 impl Drop for VsockFrameTap {
     fn drop(&mut self) {
         let _ = self.drop_tx.send(true);
     }
 }
 
-#[cfg(unix)]
 impl VsockFrameTap {
-    /// Converts a blocking standard-library `UnixListener` into a non-blocking Tokio listener
+    /// Converts a blocking [`StdLocalListener`] into an async [`LocalListener`]
     /// and starts the background accept/reader/writer tasks.
     pub fn from_std_listener(
-        listener: StdUnixListener,
+        listener: StdLocalListener,
         shutdown_rx: watch::Receiver<bool>,
     ) -> NetResult<Self> {
-        listener
-            .set_nonblocking(true)
-            .map_err(|err| NetError::Backend(format!("set vsock listener nonblocking: {err}")))?;
-        let tokio_listener = TokioUnixListener::from_std(listener).map_err(|err| {
+        let async_listener = listener.into_async().map_err(|err| {
             NetError::Backend(format!(
-                "wrap vsock listener into tokio UnixListener: {err}"
+                "wrap vsock listener into async LocalListener: {err}"
             ))
         })?;
-        Ok(Self::from_tokio_listener(tokio_listener, shutdown_rx))
+        Ok(Self::from_local_listener(async_listener, shutdown_rx))
     }
 
-    /// Wraps an already-bound Tokio `UnixListener` and starts the background
+    /// Wraps an already-bound async [`LocalListener`] and starts the background
     /// accept/reader/writer supervisor task.
     #[must_use]
-    pub fn from_tokio_listener(
-        listener: TokioUnixListener,
+    pub fn from_local_listener(
+        listener: LocalListener,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
         let (rx_tx, rx) = mpsc::channel(VSOCK_RX_CHANNEL_CAPACITY);
@@ -274,7 +337,6 @@ impl VsockFrameTap {
     }
 }
 
-#[cfg(unix)]
 impl FrameTap for VsockFrameTap {
     fn recv_frame(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
         Self::recv_frame(self, buf)
@@ -293,14 +355,12 @@ impl FrameTap for VsockFrameTap {
     }
 }
 
-#[cfg(unix)]
 fn is_shutdown(shutdown_rx: &watch::Receiver<bool>, drop_rx: &watch::Receiver<bool>) -> bool {
     *shutdown_rx.borrow() || *drop_rx.borrow()
 }
 
-#[cfg(unix)]
 async fn run_accept_supervisor(
-    listener: TokioUnixListener,
+    listener: LocalListener,
     rx_tx: mpsc::Sender<Vec<u8>>,
     mut tx_rx: mpsc::Receiver<Vec<u8>>,
     connected: Arc<AtomicBool>,
@@ -337,7 +397,7 @@ async fn run_accept_supervisor(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _addr)) => break stream,
+                        Ok(stream) => break stream,
                         Err(err) => {
                             tracing::debug!(error = %err, "vsock frame tap accept failed");
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -389,7 +449,7 @@ async fn run_accept_supervisor(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((rogue_stream, _addr)) => {
+                        Ok(rogue_stream) => {
                             drop(rogue_stream);
                         }
                         Err(err) => {
@@ -414,9 +474,8 @@ async fn run_accept_supervisor(
     }
 }
 
-#[cfg(unix)]
 async fn run_stream_reader(
-    mut read_half: tokio::net::unix::OwnedReadHalf,
+    mut read_half: OwnedReadHalf,
     rx_tx: mpsc::Sender<Vec<u8>>,
     close_tx: watch::Sender<bool>,
     mut close_rx: watch::Receiver<bool>,
@@ -462,9 +521,8 @@ async fn run_stream_reader(
     let _ = close_tx.send(true);
 }
 
-#[cfg(unix)]
 async fn run_stream_writer(
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut write_half: OwnedWriteHalf,
     mut tx_rx: mpsc::Receiver<Vec<u8>>,
     close_tx: watch::Sender<bool>,
     mut close_rx: watch::Receiver<bool>,
@@ -504,27 +562,27 @@ async fn run_stream_writer(
     tx_rx
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::network::{NetBackend, NetOptions, GATEWAY_IP, GATEWAY_MAC};
     use crate::policy::PolicyStore;
+    use local_sandbox_core::runtime::LocalStream;
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
         EthernetAddress, EthernetFrame, EthernetProtocol, Icmpv4Packet, Icmpv4Repr, IpProtocol,
         Ipv4Packet, Ipv4Repr,
     };
     use std::net::Ipv4Addr;
-    use tokio::net::UnixStream;
     use tokio::sync::oneshot;
 
-    async fn write_framed(stream: &mut UnixStream, frame: &[u8]) {
+    async fn write_framed(stream: &mut LocalStream, frame: &[u8]) {
         let len = u16::try_from(frame.len()).unwrap();
         stream.write_all(&len.to_le_bytes()).await.unwrap();
         stream.write_all(frame).await.unwrap();
     }
 
-    async fn read_framed(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    async fn read_framed(stream: &mut LocalStream) -> io::Result<Vec<u8>> {
         let mut hdr = [0u8; 2];
         stream.read_exact(&mut hdr).await?;
         let len = usize::from(u16::from_le_bytes(hdr));
@@ -568,11 +626,26 @@ mod tests {
         frame
     }
 
+    fn owner_only_test_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let sock_dir = dir.path().join("sock");
+            local_sandbox_win32::create_dir_owner_only(&sock_dir).unwrap();
+            (dir, sock_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            let sock_dir = dir.path().to_path_buf();
+            (dir, sock_dir)
+        }
+    }
+
     #[tokio::test]
     async fn vsock_frame_tap_is_cancel_safe_across_select_with_split_frames() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
@@ -584,7 +657,7 @@ mod tests {
             pre_connect.len()
         );
 
-        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = LocalStream::connect(&sock_path).await.unwrap();
 
         // Write first frame in two chunks while repeatedly cancelling `tap.recv_frame` in select!.
         let frame1: Vec<u8> = (0..120u8).collect();
@@ -623,14 +696,14 @@ mod tests {
 
     #[tokio::test]
     async fn vsock_frame_tap_enforces_single_active_stream_and_recovers_after_eof() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
         // 1. Primary (PID 1) stream connects and establishes live framing.
-        let mut primary = UnixStream::connect(&sock_path).await.unwrap();
+        let mut primary = LocalStream::connect(&sock_path).await.unwrap();
         let frame_a = vec![0xAAu8; 64];
         write_framed(&mut primary, &frame_a).await;
         let mut rx_buf = [0u8; 2048];
@@ -642,7 +715,7 @@ mod tests {
         assert!(tap.is_connected());
 
         // 2. Second concurrent (rogue) client connects while primary is live -> immediately closed.
-        let mut rogue = UnixStream::connect(&sock_path).await.unwrap();
+        let mut rogue = LocalStream::connect(&sock_path).await.unwrap();
         let mut probe = [0u8; 16];
         let rogue_read = tokio::time::timeout(Duration::from_secs(2), rogue.read(&mut probe))
             .await
@@ -679,7 +752,7 @@ mod tests {
         }
         assert!(!tap.is_connected());
 
-        let mut replacement = UnixStream::connect(&sock_path).await.unwrap();
+        let mut replacement = LocalStream::connect(&sock_path).await.unwrap();
         let frame_c = vec![0xDDu8; 96];
         write_framed(&mut replacement, &frame_c).await;
         let n = tokio::time::timeout(Duration::from_secs(2), tap.recv_frame(&mut rx_buf))
@@ -691,14 +764,14 @@ mod tests {
 
     #[tokio::test]
     async fn vsock_frame_tap_closes_stream_on_invalid_length_and_accepts_reconnect() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tap = VsockFrameTap::from_std_listener(std_listener, shutdown_rx).unwrap();
 
         for bad_len in [0u16, 13u16, 1515u16, u16::MAX] {
-            let mut bad = UnixStream::connect(&sock_path).await.unwrap();
+            let mut bad = LocalStream::connect(&sock_path).await.unwrap();
             bad.write_all(&bad_len.to_le_bytes()).await.unwrap();
             let mut probe = [0u8; 8];
             let res = tokio::time::timeout(Duration::from_secs(2), bad.read(&mut probe))
@@ -708,7 +781,7 @@ mod tests {
         }
 
         // Subsequent valid client connects cleanly.
-        let mut good = UnixStream::connect(&sock_path).await.unwrap();
+        let mut good = LocalStream::connect(&sock_path).await.unwrap();
         let valid = vec![0x55u8; 64];
         write_framed(&mut good, &valid).await;
         let mut rx_buf = [0u8; 2048];
@@ -721,9 +794,9 @@ mod tests {
 
     #[tokio::test]
     async fn net_backend_serves_icmp_round_trip_over_vsock_frame_tap() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_dir, sock_dir) = owner_only_test_dir();
         let (std_listener, sock_path) =
-            bind_vsock_frame_listener(dir.path(), "vsock.sock_1025").unwrap();
+            bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025").unwrap();
 
         let policies = Arc::new(PolicyStore::new());
         let backend = NetBackend::new(policies, NetOptions::default()).unwrap();
@@ -744,7 +817,7 @@ mod tests {
         let guest_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         let guest_ip = Ipv4Addr::new(192, 168, 64, 2);
 
-        let mut guest = UnixStream::connect(&sock_path).await.unwrap();
+        let mut guest = LocalStream::connect(&sock_path).await.unwrap();
         let ping = build_icmp_echo_request(guest_mac, guest_ip, GATEWAY_IP, 1);
         write_framed(&mut guest, &ping).await;
 
@@ -772,7 +845,7 @@ mod tests {
 
         // Reconnect and send a second ICMP ping (simulating snapshot restore reconnect).
         drop(guest);
-        let mut guest2 = UnixStream::connect(&sock_path).await.unwrap();
+        let mut guest2 = LocalStream::connect(&sock_path).await.unwrap();
         let ping2 = build_icmp_echo_request(guest_mac, guest_ip, GATEWAY_IP, 2);
         write_framed(&mut guest2, &ping2).await;
 
@@ -799,5 +872,25 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bind_vsock_frame_listener_rejects_non_owner_only_dir() {
+        let (_dir, sock_dir) = owner_only_test_dir();
+        let status = std::process::Command::new("icacls")
+            .arg(&sock_dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .status()
+            .expect("run icacls to broaden DACL");
+        assert!(status.success(), "icacls grant failed: {status}");
+
+        let err = bind_vsock_frame_listener(&sock_dir, "vsock.sock_1025")
+            .expect_err("must reject directory readable by BUILTIN\\Users");
+        assert!(
+            matches!(err, NetError::Backend(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(!sock_dir.join("vsock.sock_1025").exists());
     }
 }

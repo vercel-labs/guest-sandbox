@@ -224,16 +224,21 @@ fn render_merged_env(
 }
 
 fn load_grants_json(path: &Path) -> Result<Vec<Value>, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
+    #[cfg(windows)]
+    let file = local_sandbox_win32::open_regular_file_nofollow(path)
         .map_err(|err| format!("failed to open grants file '{}': {err}", path.display()))?;
+    #[cfg(not(windows))]
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path)
+            .map_err(|err| format!("failed to open grants file '{}': {err}", path.display()))?
+    };
     let meta = file
         .metadata()
         .map_err(|err| format!("failed to stat grants file '{}': {err}", path.display()))?;
@@ -319,7 +324,11 @@ fn write_public_ca_pem(path: &Path, ca_pem: &str) -> Result<(), String> {
                         path.display()
                     ));
                 }
-                if let Err(err) = fs::rename(&tmp_path, path) {
+                #[cfg(windows)]
+                let rename_res = local_sandbox_win32::rename_with_retry(&tmp_path, path);
+                #[cfg(not(windows))]
+                let rename_res = fs::rename(&tmp_path, path);
+                if let Err(err) = rename_res {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!(
                         "failed to rename CA certificate '{}': {err}",

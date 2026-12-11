@@ -3,6 +3,8 @@
 //! direct `embedded_scb_proxy` binding, `0600` CA persistence outside `runtime_dir`,
 //! Stage B credential substitution, and fail-closed grant revocation.
 
+#![cfg(unix)]
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},

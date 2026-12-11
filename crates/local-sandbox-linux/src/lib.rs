@@ -176,9 +176,7 @@ impl LinuxProvider {
         let network: Arc<dyn NetworkManager> =
             Arc::new(SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
                 host_service_tcp_ports: config.host_service_tcp_ports.clone(),
-                transport: SmoltcpTransportMode::VsockFrames {
-                    port: DEFAULT_VSOCK_FRAMES_PORT,
-                },
+                transport: SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT),
                 ..SmoltcpNetworkConfig::default()
             }));
         let native_arch = config

@@ -13,7 +13,6 @@ use crate::{
         reject_if_symlink, sha256_file_hex, validate_ext4_magic,
     },
 };
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -57,26 +56,33 @@ pub enum RuntimeComponent {
 impl RuntimeComponent {
     /// Default runtime components for the current host OS in installation order.
     #[cfg(target_os = "macos")]
-    pub const ALL: [Self; 3] = [Self::Kernel, Self::VzRunner, Self::Node24];
+    pub const ALL: &'static [Self] = &[Self::Kernel, Self::VzRunner, Self::Node24];
 
     /// Default runtime components for the current host OS in installation order.
-    #[cfg(not(target_os = "macos"))]
-    pub const ALL: [Self; 3] = [Self::Kernel, Self::Firecracker, Self::Node24];
+    #[cfg(target_os = "linux")]
+    pub const ALL: &'static [Self] = &[Self::Kernel, Self::Firecracker, Self::Node24];
+
+    /// Default runtime components for the current host OS in installation order.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub const ALL: &'static [Self] = &[Self::Kernel, Self::Node24];
 
     /// Default runtime components for a given `runtime-lock.json` target key
-    /// (`darwin-*` selects `VzRunner`; `linux-*` selects `Firecracker`).
+    /// (`darwin-*` selects `VzRunner`; `linux-*` selects `Firecracker`; `windows-*`
+    /// selects `Kernel` and `Node24` until `OpenVMM` is pinned).
     #[must_use]
-    pub fn default_for_target(target: &str) -> [Self; 3] {
+    pub fn default_for_target(target: &str) -> &'static [Self] {
         if target.starts_with("darwin-") {
-            [Self::Kernel, Self::VzRunner, Self::Node24]
+            &[Self::Kernel, Self::VzRunner, Self::Node24]
+        } else if target.starts_with("linux-") {
+            &[Self::Kernel, Self::Firecracker, Self::Node24]
         } else {
-            [Self::Kernel, Self::Firecracker, Self::Node24]
+            &[Self::Kernel, Self::Node24]
         }
     }
 
     /// Default runtime components for the current host OS.
     #[must_use]
-    pub const fn default_for_host() -> [Self; 3] {
+    pub const fn default_for_host() -> &'static [Self] {
         Self::ALL
     }
 
@@ -273,7 +279,7 @@ impl RuntimeInstaller {
 
     /// Return the default component set for this installer's target platform.
     #[must_use]
-    pub fn default_components(&self) -> [RuntimeComponent; 3] {
+    pub fn default_components(&self) -> &'static [RuntimeComponent] {
         RuntimeComponent::default_for_target(&self.target_platform)
     }
 
@@ -330,18 +336,20 @@ impl RuntimeInstaller {
                 requires_executable: true,
                 key: "vz_runner".to_string(),
             });
-        } else if let Ok(fc_entry) = self.lock.firecracker_runner() {
-            let fc_bin = self.selected_firecracker_binary()?;
-            checks.push(StatusCheck {
-                component: RuntimeComponent::Firecracker,
-                path: self.paths.firecracker_path(),
-                reference: fc_entry.reference.clone(),
-                expected_sha256: fc_bin.sha256.clone(),
-                expected_size: fc_bin.size,
-                is_ext4: false,
-                requires_executable: true,
-                key: "firecracker".to_string(),
-            });
+        } else if self.target_platform.starts_with("linux-") {
+            if let Ok(fc_entry) = self.lock.firecracker_runner() {
+                let fc_bin = self.selected_firecracker_binary()?;
+                checks.push(StatusCheck {
+                    component: RuntimeComponent::Firecracker,
+                    path: self.paths.firecracker_path(),
+                    reference: fc_entry.reference.clone(),
+                    expected_sha256: fc_bin.sha256.clone(),
+                    expected_size: fc_bin.size,
+                    is_ext4: false,
+                    requires_executable: true,
+                    key: "firecracker".to_string(),
+                });
+            }
         }
 
         checks.push(StatusCheck {
@@ -1024,19 +1032,18 @@ struct PullLockGuard(fs::File);
 
 impl Drop for PullLockGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
 async fn acquire_pull_lock_async(lock_file: &fs::File) -> OciResult<()> {
-    let contended_kind = fs2::lock_contended_error().kind();
     loop {
-        match lock_file.try_lock_exclusive() {
+        match lock_file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == contended_kind => {
+            Err(fs::TryLockError::WouldBlock) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => return Err(OciError::Io(err)),
+            Err(fs::TryLockError::Error(err)) => return Err(OciError::Io(err)),
         }
     }
 }
@@ -1152,6 +1159,8 @@ fn persist_file_atomic(src: &Path, dest: &Path, mode: u32) -> OciResult<()> {
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut reader = open_regular_nofollow(src)?;
     std::io::copy(&mut reader, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
@@ -1648,14 +1657,14 @@ mod tests {
         );
 
         let offline_err = installer
-            .ensure_components(&darwin_components, true, false, None)
+            .ensure_components(darwin_components, true, false, None)
             .await
             .unwrap_err();
         assert!(matches!(offline_err, OciError::Offline(_)));
         assert_eq!(requests.load(Ordering::SeqCst), 0);
 
         let first = installer
-            .ensure_components(&darwin_components, false, false, None)
+            .ensure_components(darwin_components, false, false, None)
             .await
             .unwrap();
         assert_eq!(first.pulled.len(), 3);
@@ -1685,7 +1694,7 @@ mod tests {
 
         let requests_after_first = requests.load(Ordering::SeqCst);
         let second = installer
-            .ensure_components(&darwin_components, true, false, None)
+            .ensure_components(darwin_components, true, false, None)
             .await
             .unwrap();
         assert!(second.pulled.is_empty());
@@ -1696,13 +1705,13 @@ mod tests {
         fs::write(paths.vz_runner_path(), b"corrupt-runner").unwrap();
         assert!(matches!(
             installer
-                .ensure_components(&darwin_components, true, false, None)
+                .ensure_components(darwin_components, true, false, None)
                 .await
                 .unwrap_err(),
             OciError::Offline(_)
         ));
         let repaired = installer
-            .ensure_components(&darwin_components, false, false, None)
+            .ensure_components(darwin_components, false, false, None)
             .await
             .unwrap();
         assert_eq!(repaired.pulled, vec![RuntimeComponent::VzRunner]);
@@ -1719,7 +1728,7 @@ mod tests {
             assert_eq!(vz_status.state, ArtifactCacheState::StaleOrModified);
 
             let restored = installer
-                .ensure_components(&darwin_components, false, false, None)
+                .ensure_components(darwin_components, false, false, None)
                 .await
                 .unwrap();
             assert_eq!(restored.pulled, vec![RuntimeComponent::VzRunner]);
@@ -1755,7 +1764,7 @@ mod tests {
         );
 
         let report = installer
-            .ensure_components(&linux_components, false, false, None)
+            .ensure_components(linux_components, false, false, None)
             .await
             .unwrap();
         assert_eq!(report.pulled, linux_components);
@@ -1797,7 +1806,7 @@ mod tests {
 
         let reqs_after_pull = requests.load(Ordering::SeqCst);
         let second = installer
-            .ensure_components(&linux_components, true, false, None)
+            .ensure_components(linux_components, true, false, None)
             .await
             .unwrap();
         assert!(second.pulled.is_empty());

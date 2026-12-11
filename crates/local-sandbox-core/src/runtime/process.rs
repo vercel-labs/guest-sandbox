@@ -39,27 +39,43 @@ pub fn retry_interrupted_io<T>(
     }
 }
 
-/// Returns true only when probing `pid` with signal 0 reports `No such process` (`ESRCH`).
+/// Returns true only when probing `pid` proves the host process no longer exists.
 ///
-/// Success, permission errors (`EPERM`), invalid PIDs, and unknown errors all return false.
-/// A PID reused by an unrelated live process reads as alive.
-#[cfg(unix)]
+/// - On Unix, probes `kill(pid, 0)` and returns `true` only on `ESRCH`.
+/// - On Windows, probes `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)` +
+///   `WaitForSingleObject(handle, 0) == WAIT_OBJECT_0` (or `ERROR_INVALID_PARAMETER`),
+///   avoiding `GetExitCodeProcess == STILL_ACTIVE (259)` false positives.
+///
+/// Permission errors (`EPERM` / `ERROR_ACCESS_DENIED`), PID 0, invalid PIDs, and
+/// unknown errors conservatively return `false`. A PID reused by an unrelated live
+/// process reads as alive.
 #[must_use]
-pub fn unix_process_definitely_dead(pid: u32) -> bool {
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return false;
-    };
-    let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
-        return false;
-    };
-    kill_probe_result_is_dead(rustix::process::test_kill_process(pid))
+pub fn host_process_definitely_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+            return false;
+        };
+        kill_probe_result_is_dead(rustix::process::test_kill_process(pid))
+    }
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::process_definitely_dead(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
-/// Non-Unix fallback that never claims a PID is definitely dead.
-#[cfg(not(unix))]
+/// Compatibility alias for [`host_process_definitely_dead`].
 #[must_use]
-pub fn unix_process_definitely_dead(_pid: u32) -> bool {
-    false
+pub fn unix_process_definitely_dead(pid: u32) -> bool {
+    host_process_definitely_dead(pid)
 }
 
 /// Classifies one `kill(pid, 0)` result. Only `ESRCH` counts as definitely dead.

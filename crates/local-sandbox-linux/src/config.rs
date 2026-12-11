@@ -2,61 +2,31 @@
 //! helpers, ext4 validation, and host readiness diagnostics (`/dev/kvm` and
 //! `FICLONE` reflink probing).
 
-use local_sandbox_core::{
-    runtime::RuntimeConfig, SandboxArchitecture, SandboxError, SandboxResult,
+pub use local_sandbox_core::runtime::{
+    default_base_image_path, default_cache_root_dir, default_images_dir, default_initrd_filename,
+    default_initrd_path, default_kernel_filename, default_kernel_path, default_runtime_dir,
+    default_sandboxes_dir, host_native_architecture, validate_ext4_disk_image,
+    DEFAULT_BASE_IMAGE_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_ROOT_DIR,
+    ENV_VMM_BINARY,
 };
+use local_sandbox_core::{runtime::RuntimeConfig, SandboxArchitecture};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
 };
 
 const DEFAULT_RUNTIME: &str = "default";
 const NODE24_RUNTIME: &str = "node24";
 
-/// Environment variable selecting the Linux Firecracker VMM binary.
-pub const ENV_VMM_BINARY: &str = "LOCAL_SANDBOX_VMM_BINARY";
-/// Environment variable selecting the guest Linux kernel (`vmlinux-<arch>`).
-pub const ENV_KERNEL: &str = "LOCAL_SANDBOX_KERNEL";
-/// Environment variable selecting the guest initramfs (`initrd-<arch>.cpio.gz`).
-pub const ENV_INITRD: &str = "LOCAL_SANDBOX_INITRD";
-/// Environment variable selecting the base pure-OCI ext4 disk image.
-pub const ENV_BASE_IMAGE: &str = "LOCAL_SANDBOX_BASE_IMAGE";
-/// Environment variable overriding the per-sandbox runtime state directory.
-pub const ENV_ROOT_DIR: &str = "LOCAL_SANDBOX_ROOT_DIR";
 /// Host loopback address for daemon-owned services exposed through the
 /// network stack's explicit port allow-list.
 pub const HOST_SERVICE_BIND_IP: &str = "127.0.0.1";
 
 /// Default Firecracker binary filename under `~/.cache/local-sandbox/runtime/`.
 pub const DEFAULT_VMM_BINARY_FILENAME: &str = "firecracker";
-/// Default pure-OCI ext4 base image filename under `~/.cache/local-sandbox/images/`.
-pub const DEFAULT_BASE_IMAGE_FILENAME: &str = "default.ext4";
 /// Canonical Linux KVM character device path.
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
-
-const EXT4_PROBE_LEN: usize = 2048;
-const EXT4_MAGIC_OFFSET: usize = 0x438;
-const EXT4_MAGIC_LE: [u8; 2] = [0x53, 0xEF];
-const MBR_SIGNATURE_OFFSET: usize = 0x1FE;
-const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];
-const GPT_HEADER_OFFSET: usize = 0x200;
-const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
-
-/// Return the native guest [`SandboxArchitecture`] matching the host CPU.
-#[must_use]
-pub const fn host_native_architecture() -> SandboxArchitecture {
-    #[cfg(target_arch = "aarch64")]
-    {
-        SandboxArchitecture::Arm64
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        SandboxArchitecture::X86_64
-    }
-}
 
 /// Default guest Linux kernel filename for `architecture`.
 #[must_use]
@@ -74,18 +44,6 @@ pub const fn default_initrd_filename_for_arch(architecture: SandboxArchitecture)
         SandboxArchitecture::Arm64 => "initrd-arm64.cpio.gz",
         SandboxArchitecture::X86_64 => "initrd-x86_64.cpio.gz",
     }
-}
-
-/// Default guest Linux kernel filename for the current host CPU architecture.
-#[must_use]
-pub const fn default_kernel_filename() -> &'static str {
-    default_kernel_filename_for_arch(host_native_architecture())
-}
-
-/// Default guest initramfs filename for the current host CPU architecture.
-#[must_use]
-pub const fn default_initrd_filename() -> &'static str {
-    default_initrd_filename_for_arch(host_native_architecture())
 }
 
 /// Configuration for the rootless Linux KVM Firecracker provider.
@@ -175,56 +133,10 @@ impl Default for LinuxConfig {
     }
 }
 
-/// Root cache directory under `$HOME/.cache/local-sandbox`.
-#[must_use]
-pub fn default_cache_root_dir() -> PathBuf {
-    match env::var_os("HOME").filter(|home| !home.is_empty()) {
-        Some(home) => PathBuf::from(home).join(".cache/local-sandbox"),
-        None => PathBuf::from(".cache/local-sandbox"),
-    }
-}
-
-/// Directory storing digest-pinned VM runtime artifacts (`vmlinux-<arch>`,
-/// `initrd-<arch>.cpio.gz`, `firecracker`).
-#[must_use]
-pub fn default_runtime_dir() -> PathBuf {
-    default_cache_root_dir().join("runtime")
-}
-
-/// Directory storing digest-keyed pure OCI ext4 base images.
-#[must_use]
-pub fn default_images_dir() -> PathBuf {
-    default_cache_root_dir().join("images")
-}
-
-/// Directory storing per-sandbox cloned disks, metadata, and snapshots.
-#[must_use]
-pub fn default_sandboxes_dir() -> PathBuf {
-    default_cache_root_dir().join("sandboxes")
-}
-
 /// Default Firecracker binary path inside [`default_runtime_dir`].
 #[must_use]
 pub fn default_vmm_binary_path() -> PathBuf {
     default_runtime_dir().join(DEFAULT_VMM_BINARY_FILENAME)
-}
-
-/// Default guest Linux kernel path inside [`default_runtime_dir`].
-#[must_use]
-pub fn default_kernel_path() -> PathBuf {
-    default_runtime_dir().join(default_kernel_filename())
-}
-
-/// Default guest initramfs path inside [`default_runtime_dir`].
-#[must_use]
-pub fn default_initrd_path() -> PathBuf {
-    default_runtime_dir().join(default_initrd_filename())
-}
-
-/// Default pure-OCI ext4 base image path inside [`default_images_dir`].
-#[must_use]
-pub fn default_base_image_path() -> PathBuf {
-    default_images_dir().join(DEFAULT_BASE_IMAGE_FILENAME)
 }
 
 fn nonempty_env_path(name: &str) -> Option<PathBuf> {
@@ -251,65 +163,6 @@ fn configured_initrd_path() -> PathBuf {
 
 fn configured_base_image_path() -> PathBuf {
     nonempty_env_path(ENV_BASE_IMAGE).unwrap_or_else(default_base_image_path)
-}
-
-/// Validate that `path` is a raw ext4 filesystem image (not a GPT/MBR partitioned
-/// disk image or corrupt file).
-///
-/// Inspects the first 2 KiB for the ext2/3/4 superblock magic (`0xEF53` LE at
-/// offset `0x438`).
-pub fn validate_ext4_disk_image(path: &Path) -> SandboxResult<()> {
-    let mut file = File::open(path).map_err(|error| {
-        SandboxError::invalid_request(format!(
-            "cannot open disk image {}: {error}",
-            path.display()
-        ))
-    })?;
-    let mut header = [0_u8; EXT4_PROBE_LEN];
-    let mut total_read = 0_usize;
-    while total_read < header.len() {
-        let count = file.read(&mut header[total_read..]).map_err(|error| {
-            SandboxError::invalid_request(format!(
-                "cannot read disk image header from {}: {error}",
-                path.display()
-            ))
-        })?;
-        if count == 0 {
-            break;
-        }
-        total_read += count;
-    }
-
-    if total_read >= EXT4_MAGIC_OFFSET + EXT4_MAGIC_LE.len()
-        && header[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2] == EXT4_MAGIC_LE
-    {
-        return Ok(());
-    }
-
-    let has_gpt = total_read >= GPT_HEADER_OFFSET + GPT_SIGNATURE.len()
-        && &header[GPT_HEADER_OFFSET..GPT_HEADER_OFFSET + GPT_SIGNATURE.len()] == GPT_SIGNATURE;
-    let has_mbr = total_read >= MBR_SIGNATURE_OFFSET + MBR_SIGNATURE.len()
-        && header[MBR_SIGNATURE_OFFSET..MBR_SIGNATURE_OFFSET + 2] == MBR_SIGNATURE;
-
-    if has_gpt || has_mbr {
-        let kind = if has_gpt {
-            "GPT/UEFI partitioned"
-        } else {
-            "MBR partitioned"
-        };
-        return Err(SandboxError::invalid_request(format!(
-            "disk image {} appears to be a {kind} image rather than a pure OCI ext4 filesystem. \
-             Direct kernel boot mounts /dev/vda directly as ext4 without partitions or UEFI. \
-             Build a pure ext4 rootfs image with `local-sandbox image unpack`.",
-            path.display()
-        )));
-    }
-
-    Err(SandboxError::invalid_request(format!(
-        "disk image {} is not a valid ext4 filesystem (missing ext4 superblock magic 0xEF53 at \
-         offset 0x438; read {total_read} bytes). Build one with `local-sandbox image unpack`.",
-        path.display()
-    )))
 }
 
 /// Readiness status of `/dev/kvm` on the host.
@@ -810,6 +663,10 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EXT4_MAGIC_OFFSET: usize = 0x438;
+    const MBR_SIGNATURE_OFFSET: usize = 0x1FE;
+    const GPT_HEADER_OFFSET: usize = 0x200;
+    const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
     use std::{ffi::OsStr, ffi::OsString, fs, sync::Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());

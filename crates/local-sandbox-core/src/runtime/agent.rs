@@ -1,19 +1,18 @@
 //! Guest-agent seam for command, file, and snapshot operations.
 
 use crate::runtime::egress_trust::EgressTrustPaths;
+use crate::runtime::local_socket::LocalStream;
 use crate::{
     CommandId, CommandInfo, CommandOutput, CommandStatus, CommandWait, CreateCommandRequest,
     CreateSnapshotRequest, FileWrite, ReadFileRequest, ReadFileResponse, SandboxError, SandboxId,
     SandboxResult, SnapshotId, SnapshotInfo, SnapshotStatus, WriteFilesRequest, WriteFilesResponse,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(unix)]
 use local_sandbox_protocol::{read_frame, write_frame};
 use local_sandbox_protocol::{
     AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest, AgentResponse,
     BROKER_TRUST_PROTOCOL_VERSION,
 };
-#[cfg(any(unix, test))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::BTreeMap,
@@ -21,10 +20,7 @@ use std::{
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -42,10 +38,8 @@ const AGENT_COMMAND_IO_TIMEOUT: Duration = Duration::from_mins(10);
 const AGENT_WAIT_DEADLINE_WATCHDOG_BUFFER: Duration = Duration::from_millis(100);
 const AGENT_RUNTIME_RECV_TIMEOUT: Duration = Duration::from_secs(125);
 const AGENT_WORKER_RESPONSE_BUFFER: Duration = Duration::from_secs(5);
-#[cfg(any(unix, test))]
 const MAX_ACTIVE_PROXY_PIPES_PER_SANDBOX: usize = 64;
 const MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX: usize = 1;
-#[cfg(unix)]
 const MAX_VSOCK_MUX_RESPONSE_BYTES: usize = 64;
 const DEFAULT_GUEST_NODE_OPTIONS: &str = "--openssl-config=/etc/local-sandbox/node-openssl.cnf";
 
@@ -98,21 +92,17 @@ pub struct AgentSocketHandle {
     protocol: AgentSocketProtocol,
     active_transports: Arc<Semaphore>,
     expected_identity: Arc<Mutex<Option<AgentIdentity>>>,
-    #[cfg(any(unix, test))]
     active_proxy_pipes: Arc<Semaphore>,
-    #[cfg(any(unix, test))]
     proxy_pipe_high_water: Arc<AtomicUsize>,
 }
 
 /// Permit guarding one active host-to-guest proxied TCP connection.
-#[cfg(any(unix, test))]
 pub struct ProxyPipePermit {
     _permit: OwnedSemaphorePermit,
     active_pipes: usize,
     high_water_pipes: usize,
 }
 
-#[cfg(any(unix, test))]
 impl ProxyPipePermit {
     /// Active proxy pipes at the moment this permit was acquired.
     #[must_use]
@@ -148,9 +138,7 @@ impl AgentSocketHandle {
             protocol,
             active_transports: Arc::new(Semaphore::new(MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX)),
             expected_identity: Arc::new(Mutex::new(None)),
-            #[cfg(any(unix, test))]
             active_proxy_pipes: Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_PIPES_PER_SANDBOX)),
-            #[cfg(any(unix, test))]
             proxy_pipe_high_water: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -182,9 +170,8 @@ impl AgentSocketHandle {
     /// In `VsockMux` mode, the reply line is read byte-by-byte (capped at 64 bytes) so
     /// subsequent binary protocol frames or proxied TCP bytes are never over-read into a
     /// dropped buffer.
-    #[cfg(unix)]
-    pub async fn connect(&self) -> std::io::Result<UnixStream> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
+    pub async fn connect(&self) -> std::io::Result<LocalStream> {
+        let mut stream = LocalStream::connect(&self.socket_path).await?;
         match self.protocol {
             AgentSocketProtocol::Direct => Ok(stream),
             AgentSocketProtocol::VsockMux { port } => {
@@ -261,7 +248,6 @@ impl AgentSocketHandle {
         MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX
     }
 
-    #[cfg(any(unix, test))]
     fn set_expected_identity(&self, identity: Option<AgentIdentity>) -> SandboxResult<()> {
         *self
             .expected_identity
@@ -278,7 +264,6 @@ impl AgentSocketHandle {
     }
 
     /// Acquire a bounded proxy-pipe permit for forwarding one client connection.
-    #[cfg(any(unix, test))]
     pub async fn acquire_proxy_pipe(&self) -> Option<ProxyPipePermit> {
         let permit = self.active_proxy_pipes.clone().acquire_owned().await.ok()?;
         let active_pipes = self.active_proxy_pipes();
@@ -291,27 +276,23 @@ impl AgentSocketHandle {
     }
 
     /// Number of currently open proxy pipes for this sandbox.
-    #[cfg(any(unix, test))]
     #[must_use]
     pub fn active_proxy_pipes(&self) -> usize {
         MAX_ACTIVE_PROXY_PIPES_PER_SANDBOX - self.active_proxy_pipes.available_permits()
     }
 
     /// Peak number of concurrent proxy pipes seen on this sandbox.
-    #[cfg(any(unix, test))]
     #[must_use]
     pub fn proxy_pipe_high_water(&self) -> usize {
         self.proxy_pipe_high_water.load(Ordering::Relaxed)
     }
 
     /// Maximum number of concurrent proxy pipes allowed per sandbox.
-    #[cfg(any(unix, test))]
     #[must_use]
     pub fn proxy_pipe_limit() -> usize {
         MAX_ACTIVE_PROXY_PIPES_PER_SANDBOX
     }
 
-    #[cfg(any(unix, test))]
     fn update_proxy_pipe_high_water(&self, active_pipes: usize) -> usize {
         let mut current = self.proxy_pipe_high_water.load(Ordering::Relaxed);
         while active_pipes > current {
@@ -918,27 +899,17 @@ impl SandboxAgent for ProtocolAgent {
         sandbox_id: SandboxId,
         endpoint: AgentSocketEndpoint,
     ) -> SandboxResult<AgentSocketHandle> {
-        #[cfg(not(unix))]
-        {
-            let _ = (sandbox_id, endpoint);
-            Err(SandboxError::unsupported(
-                "unix domain socket guest-agent transport is unsupported on this platform",
-            ))
-        }
-        #[cfg(unix)]
-        {
-            let socket = AgentSocketHandle::with_endpoint(endpoint);
-            let identity = wait_until_ready(socket.clone())?;
-            socket.set_expected_identity(identity)?;
-            let mut clients = self.lock_clients()?;
-            clients.insert(
-                sandbox_id,
-                ProtocolClient {
-                    socket: socket.clone(),
-                },
-            );
-            Ok(socket)
-        }
+        let socket = AgentSocketHandle::with_endpoint(endpoint);
+        let identity = wait_until_ready(socket.clone())?;
+        socket.set_expected_identity(identity)?;
+        let mut clients = self.lock_clients()?;
+        clients.insert(
+            sandbox_id,
+            ProtocolClient {
+                socket: socket.clone(),
+            },
+        );
+        Ok(socket)
     }
 
     fn unregister(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
@@ -2134,7 +2105,6 @@ async fn send_agent_request_once(
     .await
 }
 
-#[cfg(unix)]
 async fn send_agent_request_once_with_admission_timeout(
     socket: AgentSocketHandle,
     request: AgentRequest,
@@ -2233,21 +2203,6 @@ async fn send_agent_request_once_with_admission_timeout(
         eprintln!("local-sandbox: guest-agent rpc done kind={request_kind}");
     }
     Ok(response)
-}
-
-#[cfg(not(unix))]
-async fn send_agent_request_once_with_admission_timeout(
-    _socket: AgentSocketHandle,
-    request: AgentRequest,
-    _read_timeout: Duration,
-    _admission_timeout: Duration,
-) -> AgentControlResult<AgentResponse> {
-    Err(AgentControlError::new(
-        AgentControlFailure::Connect,
-        agent_request_kind(&request),
-        false,
-        "unix domain socket guest-agent transport is unsupported on this platform",
-    ))
 }
 
 fn is_retryable_agent_dispatch_error(error: &AgentControlError) -> bool {
@@ -2580,7 +2535,6 @@ fn agent_file_entry_from_contract(file: FileWrite) -> SandboxResult<AgentFileEnt
     })
 }
 
-#[cfg(unix)]
 fn wait_until_ready(socket: AgentSocketHandle) -> SandboxResult<Option<AgentIdentity>> {
     let socket_path = socket.socket_path().display().to_string();
     block_on_agent_io("Ping", AGENT_RUNTIME_RECV_TIMEOUT, async move {
@@ -4450,9 +4404,10 @@ mod unix_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn protocol_agent_set_clock_round_trips_and_validates_timestamp() {
+        use crate::runtime::local_socket::LocalListener;
+
         let sandbox_id = SandboxId::new();
         let short = &sandbox_id.as_uuid().simple().to_string()[..12];
         let socket_path = std::env::temp_dir().join(format!("lsb-clk-{short}.sock"));
@@ -4464,16 +4419,16 @@ mod unix_tests {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+                let listener = LocalListener::bind(&server_socket).unwrap();
                 // 1. Ping during register_protocol_client
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = listener.accept().await.unwrap();
                 let ping: AgentRequest = read_frame(&mut stream).await.unwrap();
                 assert_eq!(ping, AgentRequest::Ping);
                 write_frame(&mut stream, &AgentResponse::Pong { identity: None })
                     .await
                     .unwrap();
                 // 2. SetClock request
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = listener.accept().await.unwrap();
                 let req: AgentRequest = read_frame(&mut stream).await.unwrap();
                 assert_eq!(
                     req,
@@ -4508,20 +4463,20 @@ mod unix_tests {
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn vsock_mux_connect_reads_reply_byte_by_byte_without_overreading_payload() {
+        use crate::runtime::local_socket::LocalListener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
         let socket_path = std::env::temp_dir().join(format!("lsb-mux-{short}.sock"));
         let _ = std::fs::remove_file(&socket_path);
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let listener = LocalListener::bind(&socket_path).unwrap();
 
         let trailing_payload = b"\x00\x01\x02\x03binary-frame-immediately-after-ok";
         let server_payload = trailing_payload.to_vec();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut stream = listener.accept().await.unwrap();
             let mut req = [0u8; 13];
             stream.read_exact(&mut req).await.unwrap();
             assert_eq!(&req, b"CONNECT 1024\n");
@@ -4546,32 +4501,32 @@ mod unix_tests {
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn vsock_mux_connect_rejects_oversized_and_non_ok_replies() {
+        use crate::runtime::local_socket::LocalListener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
         let socket_path = std::env::temp_dir().join(format!("lsb-mux-err-{short}.sock"));
         let _ = std::fs::remove_file(&socket_path);
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let listener = LocalListener::bind(&socket_path).unwrap();
 
         let server = tokio::spawn(async move {
             // 1. Oversized reply without newline (> 64 bytes)
-            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut s1 = listener.accept().await.unwrap();
             let mut req = [0u8; 13];
             s1.read_exact(&mut req).await.unwrap();
             let _ = s1.write_all(&[b'A'; 128]).await;
             drop(s1);
 
             // 2. Rejected reply
-            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut s2 = listener.accept().await.unwrap();
             s2.read_exact(&mut req).await.unwrap();
             let _ = s2.write_all(b"ERR connection refused\n").await;
             drop(s2);
 
             // 3. Malformed OK host port
-            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut s3 = listener.accept().await.unwrap();
             s3.read_exact(&mut req).await.unwrap();
             let _ = s3.write_all(b"OK notaport\n").await;
             drop(s3);
@@ -4592,9 +4547,9 @@ mod unix_tests {
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    #[cfg(unix)]
     #[test]
     fn vsock_mux_early_boot_eof_maps_to_retryable_connect_failure_and_recovers() {
+        use crate::runtime::local_socket::LocalListener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let sandbox_id = SandboxId::new();
@@ -4609,9 +4564,9 @@ mod unix_tests {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+                let listener = LocalListener::bind(&server_socket).unwrap();
                 // 1. Direct single-attempt probe: close immediately after CONNECT (early-boot EOF).
-                let (mut s0, _) = listener.accept().await.unwrap();
+                let mut s0 = listener.accept().await.unwrap();
                 let mut req = [0u8; 13];
                 s0.read_exact(&mut req).await.unwrap();
                 assert_eq!(&req, b"CONNECT 1024\n");
@@ -4619,7 +4574,7 @@ mod unix_tests {
 
                 // 2. First two wait_until_ready attempts hit early-boot EOF, third succeeds.
                 for attempt in 0..3 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut stream = listener.accept().await.unwrap();
                     stream.read_exact(&mut req).await.unwrap();
                     assert_eq!(&req, b"CONNECT 1024\n");
                     if attempt < 2 {

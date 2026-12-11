@@ -340,6 +340,12 @@ fn disk_backed_provider_with_fakes(
 }
 
 fn dead_pid() -> u32 {
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .spawn()
+        .unwrap();
+    #[cfg(not(windows))]
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
@@ -1039,7 +1045,10 @@ impl DiskManager for FakeDisk {
         self.prepared.lock().unwrap().push(sandbox_id);
         Ok(DiskHandle {
             sandbox_id,
-            path: SandboxDiskPath::new(&PathBuf::from("/fake-disk"), &sandbox_id.to_string())?,
+            path: SandboxDiskPath::new(
+                &std::env::temp_dir().join("fake-disk"),
+                &sandbox_id.to_string(),
+            )?,
         })
     }
 
@@ -1065,7 +1074,10 @@ impl DiskManager for FakeDisk {
     fn open_existing(&self, sandbox_id: SandboxId) -> SandboxResult<DiskHandle> {
         Ok(DiskHandle {
             sandbox_id,
-            path: SandboxDiskPath::new(&PathBuf::from("/fake-disk"), &sandbox_id.to_string())?,
+            path: SandboxDiskPath::new(
+                &std::env::temp_dir().join("fake-disk"),
+                &sandbox_id.to_string(),
+            )?,
         })
     }
 

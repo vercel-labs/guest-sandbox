@@ -14,7 +14,6 @@ use crate::{
         UnpackVmRequest, UnpackVmRunner,
     },
 };
-use fs2::FileExt;
 use local_sandbox_core::{
     runtime::{ImageResolver, ResolvedSandboxImage},
     validate_file_path, SandboxArchitecture, SandboxError, SandboxResult,
@@ -893,14 +892,13 @@ impl OciImageResolver {
     async fn acquire_disk_lease_shared_async(&self, digest_hex: &str) -> SandboxResult<ImageLease> {
         let lease_path = self.ensure_locks_dir()?.join(format!("{digest_hex}.lease"));
         let file = open_lock_file_raw(&lease_path)?;
-        let contended_kind = fs2::lock_contended_error().kind();
         loop {
-            match FileExt::try_lock_shared(&file) {
+            match file.try_lock_shared() {
                 Ok(()) => return Ok(Arc::new(FileLockGuard(file))),
-                Err(err) if err.kind() == contended_kind => {
+                Err(fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(err) => {
+                Err(fs::TryLockError::Error(err)) => {
                     return Err(SandboxError::provider(format!(
                         "shared lock {}: {err}",
                         lease_path.display()
@@ -1179,7 +1177,7 @@ struct FileLockGuard(File);
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -1195,18 +1193,17 @@ fn open_lock_file_raw(path: &Path) -> SandboxResult<File> {
 
 fn open_and_lock(path: &Path) -> SandboxResult<FileLockGuard> {
     let file = open_lock_file_raw(path)?;
-    FileExt::lock_exclusive(&file)
+    file.lock()
         .map_err(|err| SandboxError::provider(format!("lock {}: {err}", path.display())))?;
     Ok(FileLockGuard(file))
 }
 
 fn try_lock_file_exclusive(path: &Path) -> SandboxResult<Option<FileLockGuard>> {
     let file = open_lock_file_raw(path)?;
-    let contended_kind = fs2::lock_contended_error().kind();
-    match FileExt::try_lock_exclusive(&file) {
+    match file.try_lock() {
         Ok(()) => Ok(Some(FileLockGuard(file))),
-        Err(err) if err.kind() == contended_kind => Ok(None),
-        Err(err) => Err(SandboxError::provider(format!(
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(SandboxError::provider(format!(
             "lock {}: {err}",
             path.display()
         ))),
@@ -1215,14 +1212,13 @@ fn try_lock_file_exclusive(path: &Path) -> SandboxResult<Option<FileLockGuard>> 
 
 async fn lock_file_exclusive_async(path: &Path) -> SandboxResult<FileLockGuard> {
     let file = open_lock_file_raw(path)?;
-    let contended_kind = fs2::lock_contended_error().kind();
     loop {
-        match FileExt::try_lock_exclusive(&file) {
+        match file.try_lock() {
             Ok(()) => return Ok(FileLockGuard(file)),
-            Err(err) if err.kind() == contended_kind => {
+            Err(fs::TryLockError::WouldBlock) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => {
+            Err(fs::TryLockError::Error(err)) => {
                 return Err(SandboxError::provider(format!(
                     "lock {}: {err}",
                     path.display()
@@ -1327,7 +1323,9 @@ fn disk_size_stats(path: &Path) -> SandboxResult<(u64, u64)> {
         .map_err(|err| SandboxError::provider(format!("stat {}: {err}", path.display())))?;
     #[cfg(unix)]
     let physical = meta.blocks().saturating_mul(512);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let physical = local_sandbox_win32::allocated_size_for_path(path).unwrap_or(meta.len());
+    #[cfg(not(any(unix, windows)))]
     let physical = meta.len();
     Ok((meta.len(), physical))
 }

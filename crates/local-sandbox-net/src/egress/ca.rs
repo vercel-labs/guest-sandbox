@@ -2,6 +2,7 @@
 //! single-flight leaf minting, wrapping `local_sandbox_scb::CertAuthority`.
 
 use crate::error::{NetError, NetResult};
+use local_sandbox_core::runtime::rename_atomic;
 use local_sandbox_scb::CertAuthority as ScbCertAuthority;
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -15,7 +16,9 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
 #[cfg(unix)]
@@ -200,6 +203,10 @@ impl EgressAuthority {
     }
 
     fn from_pem_parts_at(cert_pem: &str, key_pem: &str, now: OffsetDateTime) -> NetResult<Self> {
+        let cert_pem_lf = normalize_pem_lf(cert_pem);
+        let key_pem_lf = Zeroizing::new(normalize_pem_lf(key_pem));
+        let cert_pem = cert_pem_lf.as_str();
+        let key_pem = key_pem_lf.as_str();
         let ca_cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|err| {
             NetError::InvalidInput(format!("egress: parse CA certificate: {err}"))
         })?;
@@ -273,7 +280,7 @@ impl EgressAuthority {
         Ok(Self {
             scb_ca,
             ca_cert_der,
-            ca_cert_pem: cert_pem.to_owned(),
+            ca_cert_pem: cert_pem_lf,
             ca_not_after: not_after,
             spki_sha256,
             issuer,
@@ -405,7 +412,7 @@ impl EgressAuthority {
             .map_err(|err| NetError::Backend(format!("egress: sync public cert: {err}")))?;
         drop(file);
 
-        fs::rename(&tmp_path, path)
+        rename_atomic(&tmp_path, path)
             .map_err(|err| NetError::Backend(format!("egress: publish public cert: {err}")))?;
         tmp_guard.defuse();
         Ok(())
@@ -595,6 +602,14 @@ fn load_cert_authority(path: &Path) -> Result<EgressAuthority, LoadError> {
     let mut file = open_keypair_nofollow(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             LoadError::NotFound
+        } else if matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+        ) {
+            LoadError::Other(NetError::InvalidInput(format!(
+                "egress: open CA keypair '{}': {err}",
+                path.display()
+            )))
         } else {
             LoadError::Other(NetError::Backend(format!(
                 "egress: open CA keypair '{}': {err}",
@@ -671,13 +686,20 @@ fn check_keypair_file_info(path: &Path, meta: &fs::Metadata) -> NetResult<()> {
 }
 
 fn open_keypair_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        local_sandbox_win32::open_file_verified_owner_only(path)
     }
-    opts.open(path)
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path)
+    }
 }
 
 fn split_combined_pem(combined_pem: &str) -> NetResult<(String, Zeroizing<String>)> {
@@ -738,6 +760,14 @@ fn split_combined_pem(combined_pem: &str) -> NetResult<(String, Zeroizing<String
     Ok((cert_pem, key_pem))
 }
 
+fn normalize_pem_lf(pem: &str) -> String {
+    let mut normalized = pem.replace("\r\n", "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized
+}
+
 fn persist_cert_authority(path: &Path, authority: EgressAuthority) -> NetResult<EgressAuthority> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     mkdir_all_and_sync(dir)?;
@@ -774,27 +804,42 @@ fn persist_cert_authority(path: &Path, authority: EgressAuthority) -> NetResult<
 }
 
 fn create_0600_file(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::create_file_owner_only(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(path)
+    }
 }
 
 fn mkdir_all_0700(dir: &Path) -> NetResult<()> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        local_sandbox_win32::create_dir_all_owner_only(dir)
+            .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
     }
-    builder
-        .create(dir)
-        .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|err| NetError::Backend(format!("egress: create directory: {err}")))
+    }
 }
 
 fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
@@ -834,13 +879,19 @@ fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
     }
 
     for target in to_create.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&target) {
+        #[cfg(windows)]
+        let created = local_sandbox_win32::create_dir_owner_only(&target);
+        #[cfg(not(windows))]
+        let created = {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&target)
+        };
+        match created {
             Ok(()) => {
                 if let Some(parent) = target.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -873,6 +924,7 @@ fn mkdir_all_and_sync(dir: &Path) -> NetResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> NetResult<()> {
     let target = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -891,6 +943,12 @@ fn sync_dir(dir: &Path) -> NetResult<()> {
             target.display()
         ))
     })
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn sync_dir(_dir: &Path) -> NetResult<()> {
+    Ok(())
 }
 
 struct TempFileGuard {
@@ -919,6 +977,7 @@ impl Drop for TempFileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
@@ -933,6 +992,8 @@ mod tests {
         assert!(lifetime <= CA_VALIDITY);
 
         let meta = fs::metadata(&keypair_path).unwrap();
+        assert!(meta.is_file());
+        #[cfg(unix)]
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
         let ca2 = EgressAuthority::load_or_create_cert_authority(&keypair_path).unwrap();
@@ -940,12 +1001,15 @@ mod tests {
         assert_eq!(ca1.spki_sha256(), ca2.spki_sha256());
 
         // Public PEM refuses symlinks without modifying target.
-        let secret_target = dir.path().join("secret.pem");
-        fs::write(&secret_target, b"keep-me").unwrap();
-        let link_path = dir.path().join(CA_PEM_FILE);
-        std::os::unix::fs::symlink(&secret_target, &link_path).unwrap();
-        assert!(ca2.write_public_pem(&link_path).is_err());
-        assert_eq!(fs::read(&secret_target).unwrap(), b"keep-me");
+        #[cfg(unix)]
+        {
+            let secret_target = dir.path().join("secret.pem");
+            fs::write(&secret_target, b"keep-me").unwrap();
+            let link_path = dir.path().join(CA_PEM_FILE);
+            std::os::unix::fs::symlink(&secret_target, &link_path).unwrap();
+            assert!(ca2.write_public_pem(&link_path).is_err());
+            assert_eq!(fs::read(&secret_target).unwrap(), b"keep-me");
+        }
 
         let pub_path = dir.path().join("public/egress-ca.pem");
         ca2.write_public_pem(&pub_path).unwrap();
@@ -972,6 +1036,7 @@ mod tests {
         assert_eq!(ca2.cached_leaves(), LEAF_CACHE_LIMIT);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_rejects_insecure_perms_and_symlinks() {
         let dir = tempdir().unwrap();

@@ -6,8 +6,10 @@ use crate::{
     reference::validate_sha256_digest,
 };
 use sha2::{Digest, Sha256};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -52,24 +54,38 @@ pub fn sha256_file_hex(path: &Path) -> OciResult<String> {
     Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
-/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix).
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + tag check on Windows).
 pub fn open_regular_nofollow(path: &Path) -> OciResult<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(OciError::Io(std::io::Error::other(format!(
-            "expected regular file at {}",
-            path.display()
-        ))));
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::open_regular_file_nofollow(path).map_err(OciError::Io)
     }
-    Ok(file)
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(OciError::Io(std::io::Error::other(format!(
+                "expected regular file at {}",
+                path.display()
+            ))));
+        }
+        Ok(file)
+    }
 }
 
-/// Refuse pre-existing symlinks before replacing a destination path.
+/// Refuse pre-existing symlinks (and Windows directory junctions / mount points)
+/// before replacing a destination path.
 pub fn reject_if_symlink(path: &Path) -> OciResult<()> {
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::reject_symlink_or_mount_point(path).map_err(OciError::Io)
+    }
+    #[cfg(not(windows))]
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(OciError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -99,6 +115,8 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> OciResult<()>
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     temp.as_file().write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(dest).map_err(|err| OciError::Io(err.error))?;
@@ -175,8 +193,14 @@ pub fn decompress_zstd_verified_cancellable(
     #[cfg(unix)]
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
 
     if sparse {
+        #[cfg(windows)]
+        {
+            let _ = local_sandbox_win32::set_sparse(temp.as_file());
+        }
         temp.as_file().set_len(expected_expanded_size)?;
     }
 

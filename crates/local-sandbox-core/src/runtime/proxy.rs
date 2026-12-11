@@ -6,29 +6,24 @@
 
 use crate::runtime::agent::AgentSocketHandle;
 use crate::{SandboxError, SandboxId, SandboxResult};
-#[cfg(unix)]
 use local_sandbox_protocol::{read_frame, write_frame, AgentRequest, AgentResponse};
 use std::sync::{
     atomic::{AtomicU16, Ordering},
     Mutex,
 };
-#[cfg(unix)]
 use std::{
     collections::BTreeMap,
     io::ErrorKind,
     sync::Arc,
     time::{Duration, Instant},
 };
-#[cfg(unix)]
 use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncWrite},
     net::TcpListener,
     time::timeout,
 };
 
-#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(unix)]
 const PROXY_PIPE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A runtime-owned TLS listener and the exact certificate the network backend must trust.
@@ -72,14 +67,12 @@ pub trait PortProxy: Send + Sync {
     fn stop_all(&self, sandbox_id: SandboxId) -> SandboxResult<()>;
 }
 
-/// Guest-agent socket port proxy for Unix hosts.
-#[cfg(unix)]
+/// Guest-agent socket port proxy.
 #[derive(Default)]
 pub struct AgentPortProxy {
     listeners: Mutex<BTreeMap<(SandboxId, u16), Arc<ProxyState>>>,
 }
 
-#[cfg(unix)]
 struct ProxyState {
     host_port: u16,
     #[allow(dead_code)]
@@ -90,18 +83,15 @@ struct ProxyState {
     service: Mutex<Option<ServiceProxy>>,
 }
 
-#[cfg(unix)]
 struct ServiceProxy {
     endpoint: ServiceEndpoint,
     _drop_signal: DropSignal,
 }
 
-#[cfg(unix)]
 struct DropSignal {
     sender: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-#[cfg(unix)]
 impl Drop for DropSignal {
     fn drop(&mut self) {
         if let Some(sender) = self.sender.take() {
@@ -110,7 +100,6 @@ impl Drop for DropSignal {
     }
 }
 
-#[cfg(unix)]
 impl PortProxy for AgentPortProxy {
     fn start(
         &self,
@@ -213,7 +202,6 @@ impl PortProxy for AgentPortProxy {
     }
 }
 
-#[cfg(unix)]
 fn service_tls_identity() -> SandboxResult<(tokio_rustls::TlsAcceptor, String)> {
     use base64::Engine as _;
     let identity =
@@ -236,7 +224,6 @@ fn service_tls_identity() -> SandboxResult<(tokio_rustls::TlsAcceptor, String)> 
     ))
 }
 
-#[cfg(unix)]
 fn start_listener(
     listener: std::net::TcpListener,
     agent_socket: AgentSocketHandle,
@@ -270,7 +257,6 @@ fn start_listener(
     })
 }
 
-#[cfg(unix)]
 async fn run_proxy_accept_loop(
     listener: std::net::TcpListener,
     agent_socket: AgentSocketHandle,
@@ -322,7 +308,6 @@ async fn run_proxy_accept_loop(
     Ok(())
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn handle_proxy_connection<T: AsyncRead + AsyncWrite + Unpin>(
     client: T,
@@ -455,7 +440,6 @@ async fn handle_proxy_connection<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(unix)]
 fn pipe_error_reason(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::BrokenPipe => "broken_pipe",
@@ -546,9 +530,10 @@ impl PortProxy for FakePortProxy {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::local_socket::LocalListener;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
@@ -568,14 +553,13 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn assert_route_stream(authenticated: bool) {
         use base64::Engine as _;
-        let socket_path = std::path::PathBuf::from(format!(
-            "/tmp/local-sandbox-route-{}.sock",
-            SandboxId::new()
-        ));
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
+        let socket_path = std::env::temp_dir().join(format!("lsb-route-{short}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = LocalListener::bind(&socket_path).unwrap();
         let (continue_stream, resumed) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = listener.accept().await.unwrap();
             let request: AgentRequest = read_frame(&mut socket).await.unwrap();
             assert!(matches!(request, AgentRequest::Connect { port: 7788 }));
             write_frame(&mut socket, &AgentResponse::ConnectOk)
@@ -692,10 +676,10 @@ mod tests {
         let short = &SandboxId::new().as_uuid().simple().to_string()[..12];
         let socket_path = std::env::temp_dir().join(format!("lsb-proxy-mux-{short}.sock"));
         let _ = std::fs::remove_file(&socket_path);
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let listener = LocalListener::bind(&socket_path).unwrap();
 
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = listener.accept().await.unwrap();
             let mut mux_req = [0u8; 13];
             socket.read_exact(&mut mux_req).await.unwrap();
             assert_eq!(&mux_req, b"CONNECT 1024\n");

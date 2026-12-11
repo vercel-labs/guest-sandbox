@@ -894,9 +894,7 @@ node -e "fetch('http://host.containers.internal:{host_echo_port}/ping-resume-2')
     let scb_runtime_config = scb_config.to_runtime_config();
     let scb_network: Arc<dyn NetworkManager> = Arc::new(
         SmoltcpNetworkManager::new(SmoltcpNetworkConfig {
-            transport: SmoltcpTransportMode::VsockFrames {
-                port: DEFAULT_VSOCK_FRAMES_PORT,
-            },
+            transport: SmoltcpTransportMode::vsock_frames(DEFAULT_VSOCK_FRAMES_PORT),
             ..SmoltcpNetworkConfig::default()
         })
         .with_host_lookup(Arc::new(StaticHostLookup {

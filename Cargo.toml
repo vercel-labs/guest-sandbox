@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/local-sandbox-win32",
   "crates/local-sandbox-core",
   "crates/local-sandbox-net",
   "crates/local-sandbox-oci",
@@ -32,13 +33,13 @@ missing_panics_doc = "allow"
 
 [workspace.dependencies]
 anyhow = "1.0.98"
+async-io = "2.6.0"
 axum = "0.8.4"
 base64 = "0.22.1"
 bytes = "1.12.0"
 clap = { version = "4.5.38", features = ["derive", "env"] }
 command-fds = "0.3.4"
 flate2 = "1.1.5"
-fs2 = "0.4.3"
 hickory-proto = "0.26.0"
 hickory-resolver = "0.26.0"
 http = "1.4.2"
@@ -65,7 +66,7 @@ rustls-native-certs = "0.8.3"
 rustls-pki-types = "1.15.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
-sha2 = { version = "0.10.9", features = ["asm"] }
+sha2 = "0.10.9"
 smoltcp = { version = "0.14.0", default-features = false, features = [
   "log",
   "medium-ethernet",
@@ -78,6 +79,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
   "socket-udp",
   "std",
 ] }
+socket2 = "0.6.5"
 subtle = "2.6.1"
 tar = "0.4.44"
 tempfile = "3.27.0"
@@ -94,6 +96,7 @@ tower = "0.5.2"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 uuid = { version = "1.17.0", features = ["serde", "v4"] }
+windows-sys = "0.61.2"
 x509-parser = "0.18.1"
 zeroize = "1.9.0"
 zstd = "0.13.3"
