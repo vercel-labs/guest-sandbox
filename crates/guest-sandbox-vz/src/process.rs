@@ -956,15 +956,12 @@ impl ProcessSpawner for VzProcessSpawner {
             return Err(error);
         }
 
-        let (egress_ca_path, egress_ca_sha256) = match egress_ca {
-            Some((path, sha256)) => (Some(path), Some(sha256)),
-            None => (None, None),
-        };
+        let egress_ca_sha256 = egress_ca.map(|(_, sha256)| sha256);
         let manifest = VmStateManifest {
             version: VM_STATE_MANIFEST_VERSION,
             vzstate_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_STATE_FILE}"),
             disk_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_DISK_FILE}"),
-            egress_ca_path,
+            egress_ca_path: None,
             egress_ca_sha256,
             kernel_sha256,
             initrd_sha256,
@@ -1302,6 +1299,7 @@ for line in sys.stdin:
         let ca_file = ca_dir.join(format!("{sandbox_id}.pem"));
         let valid_ca_pem = generate_test_ca_pem(false);
         fs::write(&ca_file, &valid_ca_pem).unwrap();
+        fs::set_permissions(&ca_file, fs::Permissions::from_mode(0o600)).unwrap();
 
         let kernel = dir.path().join("vmlinux-arm64");
         let initrd = dir.path().join("initrd-arm64.cpio.gz");
@@ -1426,10 +1424,7 @@ for line in sys.stdin:
         assert_eq!(manifest.machine_id_b64, "bWFjaGluZS1pZC12MQ==");
         assert_eq!(manifest.mac_address.as_deref(), Some("52:54:00:aa:bb:cc"));
         assert!(!manifest.rosetta);
-        assert_eq!(
-            manifest.egress_ca_path.as_deref(),
-            Some(ca_file.to_string_lossy().as_ref())
-        );
+        assert!(manifest.egress_ca_path.is_none());
         assert!(manifest.egress_ca_sha256.is_some());
 
         // 3. Because kernel was replaced while the VM ran, restore must reject
@@ -1454,6 +1449,7 @@ for line in sys.stdin:
         );
         let other_ca_pem = generate_test_ca_pem(false);
         fs::write(&ca_file, &other_ca_pem).unwrap();
+        fs::set_permissions(&ca_file, fs::Permissions::from_mode(0o600)).unwrap();
         let wrong_ca = spawner.validate_restore(&sandbox_dir).unwrap_err();
         assert!(
             wrong_ca

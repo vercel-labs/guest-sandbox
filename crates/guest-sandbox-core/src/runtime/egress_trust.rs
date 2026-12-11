@@ -219,12 +219,14 @@ pub fn egress_ca_keypair_path(sandbox_id: SandboxId, runtime_dir: &Path) -> Opti
 
 const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
+const PEM_KEY_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+const PEM_KEY_END: &str = "-----END PRIVATE KEY-----";
 
 /// Validate a persisted host-only egress CA keypair PEM file before restoring a
 /// process-persistent VM checkpoint:
-/// - must exist as a regular file (never a symlink),
-/// - must contain a parseable X.509 CA certificate,
-/// - must not be expired at the current wall-clock time.
+/// - must exist as a regular file (never a symlink) with owner-only permissions,
+/// - must contain both a parseable X.509 CA certificate and a `PRIVATE KEY` PEM block,
+/// - must be currently valid (`notBefore <= now < notAfter`) at the wall-clock time.
 pub fn validate_persisted_egress_ca_file(path: &Path) -> SandboxResult<()> {
     let meta = fs::symlink_metadata(path).map_err(|error| {
         SandboxError::provider(format!(
@@ -238,12 +240,34 @@ pub fn validate_persisted_egress_ca_file(path: &Path) -> SandboxResult<()> {
             path.display()
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(SandboxError::provider(format!(
+                "saved egress CA keypair at {} must have owner-only (0600) permissions",
+                path.display()
+            )));
+        }
+    }
     let contents = fs::read_to_string(path).map_err(|error| {
         SandboxError::provider(format!(
             "failed to read saved egress CA keypair {}: {error}",
             path.display()
         ))
     })?;
+    let key_start = contents.find(PEM_KEY_BEGIN).ok_or_else(|| {
+        SandboxError::provider(format!(
+            "saved egress CA keypair {} is missing a PRIVATE KEY PEM block",
+            path.display()
+        ))
+    })?;
+    if contents[key_start..].find(PEM_KEY_END).is_none() {
+        return Err(SandboxError::provider(format!(
+            "saved egress CA keypair {} has an unterminated PRIVATE KEY PEM block",
+            path.display()
+        )));
+    }
     let start = contents.find(PEM_CERT_BEGIN).ok_or_else(|| {
         SandboxError::provider(format!(
             "saved egress CA keypair {} is missing a CERTIFICATE PEM block",
@@ -267,12 +291,13 @@ pub fn validate_persisted_egress_ca_file(path: &Path) -> SandboxResult<()> {
             path.display()
         ))
     })?;
-    let not_after_unix_secs = parse_x509_not_after_unix_secs(&cert_der).map_err(|detail| {
-        SandboxError::provider(format!(
-            "failed to parse saved egress CA certificate {}: {detail}",
-            path.display()
-        ))
-    })?;
+    let (not_before_unix_secs, not_after_unix_secs) = parse_x509_validity_unix_secs(&cert_der)
+        .map_err(|detail| {
+            SandboxError::provider(format!(
+                "failed to parse saved egress CA certificate {}: {detail}",
+                path.display()
+            ))
+        })?;
     let now_unix_secs = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -280,6 +305,12 @@ pub fn validate_persisted_egress_ca_file(path: &Path) -> SandboxResult<()> {
             .as_secs(),
     )
     .unwrap_or(i64::MAX);
+    if not_before_unix_secs > now_unix_secs {
+        return Err(SandboxError::provider(format!(
+            "cannot restore saved VM state: persisted egress CA certificate at {} is not yet valid",
+            path.display()
+        )));
+    }
     if not_after_unix_secs <= now_unix_secs {
         return Err(SandboxError::provider(format!(
             "cannot restore saved VM state: persisted egress CA certificate at {} has expired; delete or recreate the sandbox to mint a fresh CA",
@@ -315,7 +346,7 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
     Ok((tag, &body_and_tail[..len], &body_and_tail[len..]))
 }
 
-fn parse_x509_not_after_unix_secs(der: &[u8]) -> Result<i64, &'static str> {
+fn parse_x509_validity_unix_secs(der: &[u8]) -> Result<(i64, i64), &'static str> {
     let (cert_tag, cert_body, _) = read_der_tlv(der)?;
     if cert_tag != 0x30 {
         return Err("certificate is not a DER SEQUENCE");
@@ -342,14 +373,15 @@ fn parse_x509_not_after_unix_secs(der: &[u8]) -> Result<i64, &'static str> {
     if val_tag != 0x30 {
         return Err("validity is not a DER SEQUENCE");
     }
-    let (not_before_tag, _, rest) = read_der_tlv(validity)?;
-    if not_before_tag != 0x17 && not_before_tag != 0x18 {
-        return Err("validity.notBefore is not UTCTime or GeneralizedTime");
-    }
+    let (not_before_tag, not_before_bytes, rest) = read_der_tlv(validity)?;
+    let not_before_str =
+        std::str::from_utf8(not_before_bytes).map_err(|_| "non-UTF8 validity.notBefore")?;
+    let not_before = parse_asn1_time_utc_secs(not_before_tag, not_before_str)?;
     let (not_after_tag, not_after_bytes, _) = read_der_tlv(rest)?;
     let not_after_str =
         std::str::from_utf8(not_after_bytes).map_err(|_| "non-UTF8 validity.notAfter")?;
-    parse_asn1_time_utc_secs(not_after_tag, not_after_str)
+    let not_after = parse_asn1_time_utc_secs(not_after_tag, not_after_str)?;
+    Ok((not_before, not_after))
 }
 
 fn parse_asn1_time_utc_secs(tag: u8, text: &str) -> Result<i64, &'static str> {

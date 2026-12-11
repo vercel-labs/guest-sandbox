@@ -580,7 +580,21 @@ impl DiskManager for FilesystemDiskManager {
     fn prepare(&self, sandbox_id: SandboxId) -> SandboxResult<DiskHandle> {
         self.ready()?;
         let path = self.sandbox_dir(sandbox_id)?;
-        match fs::create_dir(path.as_path()) {
+        #[cfg(windows)]
+        let create_result = guest_sandbox_win32::create_dir_owner_only(path.as_path());
+        #[cfg(not(windows))]
+        let create_result = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(path.as_path())
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir(path.as_path())
+            }
+        };
+        match create_result {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return Err(SandboxError::conflict(format!(
@@ -716,19 +730,7 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let clone = Command::new("cp")
-            .arg("-c")
-            .arg(source)
-            .arg(destination)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| {
-                SandboxError::provider(format!("failed to run cp -c for disk image: {err}"))
-            })?;
-        if clone.success() {
-            return Ok(());
-        }
+        clone_image_macos(source, destination)
     }
 
     #[cfg(windows)]
@@ -742,7 +744,7 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
         })
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     fs::copy(source, destination).map(|_| ()).map_err(|error| {
         SandboxError::provider(format!(
             "failed to copy disk image {} -> {}: {error}",
@@ -750,6 +752,70 @@ pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
             destination.display()
         ))
     })
+}
+
+#[cfg(target_os = "macos")]
+fn clone_image_macos(source: &Path, destination: &Path) -> SandboxResult<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let clone = Command::new("cp")
+        .arg("-c")
+        .arg(source)
+        .arg(destination)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| {
+            SandboxError::provider(format!("failed to run cp -c for disk image: {err}"))
+        })?;
+    if clone.success() {
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            let _ = fs::remove_file(destination);
+            SandboxError::provider(format!(
+                "failed to set 0600 permissions on cloned disk image {}: {error}",
+                destination.display()
+            ))
+        })?;
+        return Ok(());
+    }
+
+    let _ = fs::remove_file(destination);
+    let src = fs::File::open(source).map_err(|error| {
+        SandboxError::provider(format!(
+            "failed to open source disk image {}: {error}",
+            source.display()
+        ))
+    })?;
+    let len = src
+        .metadata()
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to stat source disk image {}: {error}",
+                source.display()
+            ))
+        })?
+        .len();
+    let dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to create destination disk image {}: {error}",
+                destination.display()
+            ))
+        })?;
+    if let Err(error) = sparse_copy_file(&src, &dst, len) {
+        drop(dst);
+        let _ = fs::remove_file(destination);
+        return Err(SandboxError::provider(format!(
+            "failed to sparse-copy disk image {} -> {}: {error}",
+            source.display(),
+            destination.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -802,7 +868,7 @@ fn clone_image_linux(source: &Path, destination: &Path) -> SandboxResult<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sparse_copy_file(src: &fs::File, dst: &fs::File, len: u64) -> std::io::Result<()> {
     use rustix::fs::{seek, SeekFrom};
     use rustix::io::Errno;
@@ -841,7 +907,9 @@ fn sparse_copy_file(src: &fs::File, dst: &fs::File, len: u64) -> std::io::Result
             Err(err) => return Err(std::io::Error::from(err)),
         };
         if hole_start <= data_start {
-            break;
+            return Err(std::io::Error::other(format!(
+                "source file mutated concurrently during sparse copy (SEEK_HOLE returned {hole_start} <= SEEK_DATA {data_start})"
+            )));
         }
         copy_file_extent(src, dst, data_start, hole_start - data_start, &mut scratch)?;
         offset = hole_start;
@@ -893,7 +961,7 @@ fn copy_file_extent(
     copy_file_extent_pread_pwrite(src, dst, off_in, off_out, remaining, scratch)
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn copy_file_extent(
     src: &fs::File,
     dst: &fs::File,
@@ -904,7 +972,7 @@ fn copy_file_extent(
     copy_file_extent_pread_pwrite(src, dst, start, start, length, scratch)
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_file_extent_pread_pwrite(
     src: &fs::File,
     dst: &fs::File,

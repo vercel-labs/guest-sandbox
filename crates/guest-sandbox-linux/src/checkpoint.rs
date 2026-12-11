@@ -951,6 +951,7 @@ mod tests {
         let ca_file = ca_dir.join(format!("{sandbox_id}.pem"));
         let valid_ca = generate_test_ca_pem(false);
         fs::write(&ca_file, &valid_ca).unwrap();
+        fs::set_permissions(&ca_file, fs::Permissions::from_mode(0o600)).unwrap();
         let ca_sha = file_sha256_hex(&ca_file).unwrap();
 
         let vmm = dir.path().join("firecracker");
