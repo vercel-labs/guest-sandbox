@@ -1,0 +1,14 @@
+{
+  "name": "guest-sandbox",
+  "description": "Fast, production-shaped local Linux microVM sandboxes with a Vercel Sandbox-compatible API and host-side credential binding.",
+  "siteUrl": "https://guest-sandbox.labs.vercel.dev",
+  "repository": "vercel-labs/guest-sandbox",
+  "sourceVisibility": "internal",
+  "supportUrl": "",
+  "mode": "landing",
+  "headline": "Production-shaped Linux microVMs on any host.",
+  "packageName": "guest-sandbox",
+  "packageVersion": "0.1.0",
+  "packagePrivate": false,
+  "command": "guest-sandbox"
+}

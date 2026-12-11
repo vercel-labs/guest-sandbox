@@ -1,0 +1,62 @@
+---
+title: Using with @vercel/sandbox
+description: Point the official Vercel Sandbox SDK at a local guest-sandbox daemon for local development and testing.
+---
+
+`guest-sandbox-daemon` implements the Vercel Sandbox `/v3/sandboxes` and `/v2/sandboxes` HTTP contracts—including sessions, commands, streamed NDJSON logs, filesystem `readFile` / `writeFiles` / `mkdir`, exposed port routes, snapshots, and `networkPolicy`.
+
+## Pointing `@vercel/sandbox` at a local daemon
+
+Pass the daemon's loopback `endpoint` and bearer `token` to `@vercel/sandbox` via `baseUrl` (or `VERCEL_SANDBOX_API_URL`):
+
+```ts
+import { Sandbox } from "@vercel/sandbox";
+
+const sandbox = await Sandbox.create({
+  baseUrl: process.env.GUEST_SANDBOX_ENDPOINT,
+  token: process.env.GUEST_SANDBOX_TOKEN,
+  runtime: "node24",
+  ports: [3000],
+});
+
+const result = await sandbox.runCommand({
+  cmd: "node",
+  args: ["-v"],
+});
+console.log(await result.stdout());
+
+// Exposed ports are proxied onto host loopback automatically.
+console.log("Dev server URL:", sandbox.domain(3000));
+
+await sandbox.stop();
+```
+
+## Supported API surface
+
+| Capability                                                             | Endpoint                               | Notes                                                         |
+| ---------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| Lifecycle (`create`, `get`, `list`, `stop`, `delete`, `extendTimeout`) | `/v3/sandboxes`, `/v2/sandboxes`       | Supports `persistent: "processes"` on macOS and Linux         |
+| Commands & streamed logs (`runCommand`, `wait`, `kill`, `logs`)        | `/v2/sandboxes/sessions/{id}/cmd`      | NDJSON streaming over vsock                                   |
+| Filesystem (`writeFiles`, `readFile`, `mkdir`)                         | `/v2/sandboxes/sessions/{id}/fs`       | Tar-streamed write, raw byte read                             |
+| Port forwarding (`domain(port)`)                                       | `/v2/sandboxes/sessions/{id}/routes`   | Loopback host listener per exposed guest port                 |
+| Snapshots                                                              | `/v2/sandboxes/snapshots`              | Copy-on-write ext4 cloning (`clonefile` / `FICLONE` / sparse) |
+| Network policy                                                         | `networkPolicy` on create & update     | Enforced inside the host `smoltcp` userspace stack            |
+| Credential-binding grants                                              | `/v1/local/sandboxes/{id}/grants`      | SCB v0.1 host-side substitution & live rotation               |
+| Sandbox-to-sandbox services                                            | `/v2/sandboxes/sessions/{id}/services` | Host-brokered HTTP services between sandboxes                 |
+
+## In-memory mode for fast unit tests
+
+If you want to exercise `@vercel/sandbox` client code in CI without booting microVMs, start the daemon with `--in-memory`:
+
+```bash
+guest-sandbox-daemon --instance-dir /tmp/gs-mem --in-memory
+```
+
+## Discovering daemon capabilities
+
+Query `GET /capabilities` to inspect the active host provider (`vz`, `linux-kvm`, or `windows-whp`), whether live process persistence is supported, and which SCB v0.1 capabilities are advertised:
+
+```bash
+curl -sS -H "Authorization: Bearer $GUEST_SANDBOX_TOKEN" \
+  "$GUEST_SANDBOX_ENDPOINT/capabilities" | jq .
+```

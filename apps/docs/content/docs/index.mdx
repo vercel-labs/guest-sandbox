@@ -1,0 +1,53 @@
+---
+title: Getting Started
+description: Run isolated, production-shaped Linux microVM sandboxes on macOS, Linux, or Windows with a Vercel Sandbox-compatible API.
+---
+
+`guest-sandbox` is a local Linux microVM substrate that implements the same `/v3/sandboxes` and `/v2/sandboxes` HTTP API as [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox). It boots a pinned Linux kernel directly on the host hypervisor—no Docker Desktop, no `sudo`, and no host `TAP` devices—and puts an authenticating egress proxy in front of every VM so real API credentials never enter guest memory.
+
+## Why a microVM instead of a container or host process?
+
+- **Real kernel isolation on every OS**: Apple `Virtualization.framework` on Apple Silicon macOS, rootless Firecracker KVM on Linux (`x86_64`, `arm64`, and WSL2), and OpenVMM on Windows Hypervisor Platform (WHP).
+- **Same API locally and in the cloud**: Point `@vercel/sandbox` at your local `guest-sandbox-daemon` for development, or run standalone coding agents inside isolated VMs.
+- **Credentials stay on the host**: Guests receive opaque placeholder tokens instead of real API keys. The host-side [Sandbox Credential Binding](https://sandbox-credential-binding.labs.vercel.dev) proxy enforces host/path rules, verifies TLS SNI against HTTP `Host`, and substitutes real headers only on the wire.
+- **Fast snapshots and live process persistence**: Clone ext4 disks via copy-on-write (`clonefile` / `FICLONE` / sparse copy), and pause/resume running processes across stops on macOS and Linux.
+
+## Install
+
+`guest-sandbox` ships prebuilt native binaries for `darwin-arm64`, `linux-x64`, `linux-arm64`, and `win32-x64` via npm `optionalDependencies` (zero postinstall scripts):
+
+```bash
+npm install --global guest-sandbox
+```
+
+Or run directly with `npx`:
+
+```bash
+npx guest-sandbox doctor
+```
+
+## Check host readiness and pull the runtime
+
+Run `guest-sandbox doctor` to verify virtualization support and local cache state, then pull the pinned kernel, hypervisor runner, and default `node24` rootfs:
+
+```bash
+guest-sandbox doctor
+guest-sandbox runtime pull
+```
+
+Artifacts are verified by SHA-256 against the compiled-in `runtime-lock.json` and cached under `~/.cache/guest-sandbox/` (or `%LOCALAPPDATA%\guest-sandbox\cache` on Windows).
+
+## Start the daemon
+
+```bash
+guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
+```
+
+When ready, the daemon prints a single JSON readiness event to stdout with its loopback `endpoint` and per-instance bearer `token` (and persists `state.json` inside `--instance-dir` with owner-only permissions).
+
+## Next steps
+
+- [Run a Coding Agent](/docs/quickstart-coding-agent) — launch an isolated coding agent inside a microVM with host-side credential binding.
+- [Using with `@vercel/sandbox`](/docs/vercel-sandbox-sdk) — connect existing Vercel Sandbox SDK code to a local daemon.
+- [Platforms](/docs/platforms) — macOS, Linux KVM, and Windows WHP requirements and capabilities.
+- [Security & Credential Binding](/docs/security) — how the egress proxy keeps secrets out of the VM.

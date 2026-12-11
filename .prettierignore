@@ -1,5 +1,6 @@
 .git/
 .next/
+.source/
 .turbo/
 coverage/
 dist/

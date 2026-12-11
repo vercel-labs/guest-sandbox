@@ -1,0 +1,44 @@
+---
+title: Security & Credential Binding
+description: How guest-sandbox isolates untrusted code and keeps real credentials outside the microVM using Sandbox Credential Binding (SCB).
+---
+
+A microVM keeps untrusted code off the host OS, but sandbox isolation breaks down the moment you put a real API key into guest environment variables or config files. Anything running inside the VM can read `/proc/self/environ`, leak the key into logs or snapshots, or exfiltrate it over HTTPS.
+
+`guest-sandbox` closes that gap by pairing a **zero-host-NIC userspace network stack** (`guest-sandbox-net`) with an embedded **[Sandbox Credential Binding (SCB v0.1)](https://sandbox-credential-binding.labs.vercel.dev)** egress proxy (`guest-sandbox-scb`).
+
+## Holistic trust model
+
+`guest-sandbox` and [Sandbox Credential Binding](https://sandbox-credential-binding.labs.vercel.dev) are designed as two halves of the same architecture:
+
+- **`guest-sandbox`** enforces the compute, filesystem, and network boundary: every VM runs its own Linux kernel with no direct host network interface, and all outbound TCP/UDP/DNS traffic passes through the host daemon's in-process `smoltcp` stack.
+- **[Sandbox Credential Binding (SCB)](https://sandbox-credential-binding.labs.vercel.dev)** defines the credential-brokering protocol, grant schema, fail-closed security invariants, and conformance suite (`SCB-01` through `SCB-21`) implemented inside `guest-sandbox-scb`.
+
+## How egress credential binding works
+
+1. **Placeholders only inside the guest**: The guest receives an opaque placeholder token (for example `scb_ph_v1_...`) in its normal environment variables or config files. Existing CLIs, SDKs, and coding agents work unmodified.
+2. **Selective TLS interception**: Outbound traffic to unbound hosts passes through untouched (subject to `networkPolicy` allow/deny rules). Only hosts with an active grant or transform rule are intercepted using a per-instance local CA that the guest trusts at boot.
+3. **Authority reconciliation before grant lookup**: Before evaluating any grant, the proxy reconciles TLS ClientHello SNI against the HTTP `Host` / `:authority` header and fails closed (`421` / `403`) on mismatch, blocking domain-fronting attacks on shared CDNs.
+4. **Canonical path & slot enforcement**: Paths are normalized per RFC 3986 (rejecting ambiguous `%2f` and backslashes with `400`), duplicate auth headers fail closed, and real secrets are substituted only into the declared slot (`authorization_bearer`, `authorization_basic_password`, custom header, etc.) when the placeholder matches in constant time and the grant has not expired.
+5. **Per-request evaluation & live rotation**: Expiry, revocation, and grant updates are checked on every HTTP/1.1 keep-alive request and HTTP/2 stream—so rotating a short-lived OAuth token on the host takes effect immediately without restarting the guest process or handing a refresh token to the VM.
+
+## Managing grants on a running daemon
+
+Grants are scoped to a single sandbox and managed over the authenticated daemon API (`/v1/local/sandboxes/{id}/grants`) or the CLI:
+
+```bash
+# List active grants (secrets are never returned)
+guest-sandbox grants list \
+  --endpoint "$GUEST_SANDBOX_ENDPOINT" \
+  --token "$GUEST_SANDBOX_TOKEN" \
+  --sandbox "$SANDBOX_ID"
+
+# Revoke a single grant immediately
+guest-sandbox grants revoke \
+  --endpoint "$GUEST_SANDBOX_ENDPOINT" \
+  --token "$GUEST_SANDBOX_TOKEN" \
+  --sandbox "$SANDBOX_ID" \
+  --grant-id ai-gateway
+```
+
+For the full grant schema, threat model, standards mapping, and the 21-case conformance suite, see the [Sandbox Credential Binding documentation](https://sandbox-credential-binding.labs.vercel.dev).

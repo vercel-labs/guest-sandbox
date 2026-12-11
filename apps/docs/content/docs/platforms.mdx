@@ -1,0 +1,43 @@
+---
+title: Platforms
+description: Host requirements, hypervisors, and capabilities across macOS, Linux, and Windows.
+---
+
+`guest-sandbox` boots the same pinned Linux kernel, static PID 1 guest agent, and pure-OCI ext4 root filesystems across all three desktop OSes—using each platform's native virtualization API without requiring Docker Desktop or root privileges.
+
+## Platform matrix
+
+| Platform                  | Architecture      | Hypervisor                                              | Networking                                       | Process persistence (`persistent: "processes"`)          |
+| ------------------------- | ----------------- | ------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| **macOS** (Apple Silicon) | `arm64`           | Apple `Virtualization.framework` via `guest-sandbox-vz` | In-process `smoltcp` over inherited `socketpair` | Supported (live VM memory save/restore)                  |
+| **Linux** (and WSL2)      | `x86_64`, `arm64` | Rootless Firecracker KVM                                | In-process `smoltcp` over `AF_VSOCK`             | Supported (Firecracker `Diff` snapshot + sparse overlay) |
+| **Windows 11**            | `x86_64`          | OpenVMM on Windows Hypervisor Platform (WHP)            | In-process `smoltcp` over hybrid `AF_UNIX` vsock | Disk persistence (live memory checkpoint planned)        |
+
+## macOS (Apple Silicon)
+
+- **Requirements**: Apple Silicon Mac (`arm64`) with `kern.hv_support = 1`.
+- **Optional Rosetta 2**: Only needed if you explicitly request `amd64` container images; `arm64` images run natively without Rosetta.
+- **Storage**: Uses APFS `clonefile` for near-instant copy-on-write sandbox disks and snapshots.
+- **No `sudo` or root helper**: `guest-sandbox-vz` is a small signed Swift binary with the `com.apple.security.virtualization` entitlement.
+
+## Linux (and Windows WSL2)
+
+- **Requirements**: `/dev/kvm` readable and writable by your user (typically membership in the `kvm` group: `sudo usermod -aG kvm "$USER"`).
+- **Rootless**: No `sudo`, no host `TAP` devices, no `ip`/`iptables` calls, and no unprivileged user namespaces. Guest `eth0` is bridged over `AF_VSOCK` straight into the host daemon's in-process `smoltcp` network stack.
+- **WSL2**: Works inside WSL2 when nested virtualization is enabled and `/dev/kvm` is exposed. Keep instance directories on the Linux ext4 filesystem (not `/mnt/c`) for copy-on-write performance and proper Unix socket permissions.
+- **Storage**: Uses `FICLONE` on XFS/Btrfs or sparse `SEEK_DATA`/`SEEK_HOLE` copies on ext4.
+
+## Windows (x86_64)
+
+- **Requirements**: Windows 11 `x86_64` with **Windows Hypervisor Platform** enabled (`dism /online /enable-feature /featurename:HypervisorPlatform /all`).
+- **OpenVMM**: `guest-sandbox runtime pull` downloads and verifies the pinned static-CRT `openvmm.exe` artifact from GHCR automatically.
+- **Self-contained binaries**: Both `guest-sandbox.exe` and `guest-sandbox-daemon.exe` are statically linked against the CRT—no Visual C++ Redistributable required.
+- **Short socket root**: Because `AF_UNIX` paths on Windows have a 108-byte `sun_path` limit, `guest-sandbox` automatically places per-sandbox vsock sockets under a short `%LOCALAPPDATA%` (or `%TEMP%`) path with owner-only Win32 DACLs.
+
+## Diagnostics
+
+Run `guest-sandbox doctor` (or `guest-sandbox doctor --json`) on any OS to check virtualization readiness, `/dev/kvm` or WHP status, disk clone support, and cached runtime artifacts:
+
+```bash
+guest-sandbox doctor
+```
