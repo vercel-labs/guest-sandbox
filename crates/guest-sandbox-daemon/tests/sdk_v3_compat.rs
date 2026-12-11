@@ -1207,4 +1207,18 @@ async fn fork_sandbox_clones_files_defaults_to_deny_all_and_supports_stopped_sou
         .await
         .unwrap();
     assert_eq!(&body2[..], b"from-source\n");
+
+    // UUID-shaped fork name preserves the requested UUID as the fork's identity.
+    let explicit_uuid = "11111111-2222-4333-8444-555555555555";
+    let fork3_resp = send(
+        &app,
+        "POST",
+        "/v2/sandboxes/fork-src/fork",
+        Some(json!({ "name": explicit_uuid })),
+    )
+    .await;
+    assert_eq!(fork3_resp.status(), StatusCode::CREATED);
+    let fork3 = json_body(fork3_resp).await;
+    assert_eq!(fork3["session"]["id"], explicit_uuid);
+    assert_eq!(fork3["sandbox"]["name"], explicit_uuid);
 }

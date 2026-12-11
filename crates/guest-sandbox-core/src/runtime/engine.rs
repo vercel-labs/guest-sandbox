@@ -302,8 +302,13 @@ impl ManagedSandboxProvider {
         source_id: SandboxId,
         request: &ForkSandboxRequest,
     ) -> SandboxResult<SandboxInfo> {
-        let (requested_id, name) = normalize_sandbox_identity(None, request.name.as_deref())?;
+        let (requested_id, name) = normalize_sandbox_identity(request.id, request.name.as_deref())?;
         let fork_id = requested_id.unwrap_or_default();
+        if fork_id == source_id {
+            return Err(SandboxError::conflict(format!(
+                "sandbox already exists: {fork_id}"
+            )));
+        }
         if let Some(policy) = request.network_policy.as_ref() {
             policy.validate()?;
         }
@@ -393,6 +398,16 @@ impl ManagedSandboxProvider {
                     source_image_path: source_base_image.clone(),
                 },
             )?;
+            // Lock the newly reserved fork while staging and attaching its disk so
+            // a concurrent delete/stop cannot race the reservation before `disk` is
+            // attached and persisted.
+            let fork_operation = match self.lock_op(fork_id, incarnation, &op) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    self.remove_reservation(fork_id);
+                    return Err(error);
+                }
+            };
 
             let initial_record = DiskSandboxRecord {
                 info: created_info,
@@ -411,10 +426,22 @@ impl ManagedSandboxProvider {
             {
                 Ok(disk) => disk,
                 Err(error) => {
+                    drop(fork_operation);
                     self.remove_reservation(fork_id);
                     return Err(error);
                 }
             };
+            let cleanup = BootCleanup::with_disk(Some(&disk));
+            if let Err(error) = self.attach_disk(fork_id, &disk) {
+                return Err(self.abort_runtime(fork_id, cleanup, error));
+            }
+            if let Err(error) = self.persist_current(fork_id) {
+                return Err(self.abort_runtime(fork_id, cleanup, error));
+            }
+            if let Err(error) = self.advance(fork_id, SandboxStatus::Starting, None) {
+                return Err(self.abort_runtime(fork_id, cleanup, error));
+            }
+            drop(fork_operation);
 
             Ok((
                 incarnation,
@@ -429,8 +456,8 @@ impl ManagedSandboxProvider {
             ))
         })?;
 
-        // Phase 2: Source op-lock is now released. Boot the forked VM from its
-        // already-cloned disk with fail-closed `NetworkPolicy::deny_all()` default.
+        // Phase 2: Source op-lock is now released and the fork is already in
+        // `Starting` with its disk attached. Lock the fork and boot via `boot_runtime`.
         let (
             incarnation,
             op,
@@ -442,17 +469,7 @@ impl ManagedSandboxProvider {
             persist_processes,
             route_requests,
         ) = staged;
-        let _operation = self.lock_op(fork_id, incarnation, &op)?;
-        let cleanup = BootCleanup::with_disk(Some(&disk));
-        if let Err(error) = self.attach_disk(fork_id, &disk) {
-            return Err(self.abort_runtime(fork_id, cleanup, error));
-        }
-        if let Err(error) = self.persist_current(fork_id) {
-            return Err(self.abort_runtime(fork_id, cleanup, error));
-        }
-        if let Err(error) = self.advance(fork_id, SandboxStatus::Starting, None) {
-            return Err(self.abort_runtime(fork_id, cleanup, error));
-        }
+        let _fork_operation = self.lock_op(fork_id, incarnation, &op)?;
 
         let initial_policy = Some(SetNetworkPolicyRequest::from_policy(
             request

@@ -829,7 +829,7 @@ fn sdk_fork_sandbox_request(
         }
         None => None,
     };
-    let (_, name) = normalize_sandbox_identity(None, request.name.as_deref())?;
+    let (id, name) = normalize_sandbox_identity(None, request.name.as_deref())?;
     let routes = request
         .ports
         .map(|ports| ports.into_iter().map(sdk_route_request).collect::<Vec<_>>());
@@ -846,6 +846,7 @@ fn sdk_fork_sandbox_request(
         .transpose()?;
     let resources = request.resources.map(sdk_sandbox_resources);
     Ok(guest_sandbox_core::ForkSandboxRequest {
+        id,
         name,
         persistence,
         resources,

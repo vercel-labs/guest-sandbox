@@ -454,7 +454,8 @@ impl SandboxProvider for InMemorySandboxProvider {
             if persist_processes {
                 return Err(SandboxError::unsupported("persistent_processes"));
             }
-            let (requested_id, name) = normalize_sandbox_identity(None, request.name.as_deref())?;
+            let (requested_id, name) =
+                normalize_sandbox_identity(request.id, request.name.as_deref())?;
             let fork_id = requested_id.unwrap_or_default();
             if state.sandboxes.contains_key(&fork_id) {
                 return Err(SandboxError::conflict(format!(

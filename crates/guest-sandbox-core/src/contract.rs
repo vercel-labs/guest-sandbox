@@ -751,6 +751,9 @@ impl PersistenceMode {
 /// Request to fork an existing sandbox into a new independent sandbox.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ForkSandboxRequest {
+    /// Optional caller-provided sandbox identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<SandboxId>,
     /// Optional human-readable name, unique among live sandboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
