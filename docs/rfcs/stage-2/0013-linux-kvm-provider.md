@@ -6,15 +6,15 @@ Updated: 2026-12-09
 
 ## Summary
 
-`local-sandbox` should support hardware-virtualized microVM sandboxes on Linux
+`guest-sandbox` should support hardware-virtualized microVM sandboxes on Linux
 (`x86_64` and `arm64`, with Windows 11 WSL2 validated as a follow-on target)
 using Firecracker as the KVM virtual machine monitor, without requiring `sudo`,
 host `TAP` interfaces, Docker, or unprivileged user namespaces.
 
 RFC 0011 already separated the VM runtime (`vmlinux` and an initramfs carrying
-`local-sandbox-guest-agent` as PID 1) from the pure OCI `ext4` root filesystem,
+`guest-sandbox-guest-agent` as PID 1) from the pure OCI `ext4` root filesystem,
 and RFC 0010 and RFC 0012 moved egress policy and Sandbox Credential Binding
-(SCB) into the in-process pure-Rust `local-sandbox-net` stack. On Linux, almost
+(SCB) into the in-process pure-Rust `guest-sandbox-net` stack. On Linux, almost
 the entire codebase already compiles and passes tests. Bringing real microVMs
 to Linux reduces to implementing `ProcessSpawner` for Firecracker, bridging
 guest networking and OCI unpacking over Firecracker's `virtio-vsock` Unix
@@ -26,16 +26,16 @@ modern Linux hosts (notably Ubuntu 24.04, where AppArmor restricts unprivileged
 user namespaces by default), this proposal attaches no host network device to
 Firecracker at all. Instead, PID 1 inside the guest creates a Layer-2 `eth0`
 interface (`IFF_TAP | IFF_NO_PI`) and connects over `AF_VSOCK` to a host-bound
-Unix listener owned by `local-sandbox-net`, relaying raw Ethernet frames
+Unix listener owned by `guest-sandbox-net`, relaying raw Ethernet frames
 directly into our existing `smoltcp` stack. The same guest-initiated
 `virtio-vsock` mechanism pulls OCI layer tarballs into the air-gapped unpacker
 microVM, removing any need for `virtio-fs` or a temporary host staging copy.
 
 ## Motivation
 
-Today, `local-sandbox` boots real microVMs only on Apple Silicon macOS. On
-Linux, `local-sandbox-core`, `local-sandbox-net`, `local-sandbox-scb`,
-`local-sandbox-oci`, `local-sandbox-daemon`, and `local-sandbox-cli` all
+Today, `guest-sandbox` boots real microVMs only on Apple Silicon macOS. On
+Linux, `guest-sandbox-core`, `guest-sandbox-net`, `guest-sandbox-scb`,
+`guest-sandbox-oci`, `guest-sandbox-daemon`, and `guest-sandbox-cli` all
 compile and pass unit tests, yet the daemon has no virtualization provider
 beyond `--in-memory`.
 
@@ -88,7 +88,7 @@ read/write access to `/dev/kvm`.
 
 ```mermaid
 flowchart LR
-    Daemon["local-sandbox-daemon (Rust)<br/>ManagedSandboxProvider + local-sandbox-net (smoltcp) + local-sandbox-scb"]
+    Daemon["guest-sandbox-daemon (Rust)<br/>ManagedSandboxProvider + guest-sandbox-net (smoltcp) + guest-sandbox-scb"]
     FC["firecracker (1 per VM)<br/>KVM + virtio-blk + virtio-vsock (no host NIC)"]
     VM["Linux 6.18 microVM (x86_64 or arm64)<br/>PID 1 guest-agent + eth0 (IFF_TAP) + pure OCI ext4"]
 
@@ -100,17 +100,17 @@ flowchart LR
 
 ### Rootless networking without a host NIC
 
-On macOS, `local-sandbox-net` owns a `socketpair(AF_UNIX, SOCK_DGRAM)` whose
+On macOS, `guest-sandbox-net` owns a `socketpair(AF_UNIX, SOCK_DGRAM)` whose
 other end is handed to `Virtualization.framework` to back the guest's
 `virtio-net` interface. Every Ethernet frame leaving the guest arrives directly
 in `smoltcp`, with no host bridge or kernel routing involved.
 
 On Linux, we preserve that exact boundary by moving the `TAP` device inside the
 guest and letting Firecracker's hybrid `virtio-vsock` carry the Ethernet frames
-out to `local-sandbox-net`. Firecracker starts the VM with a single disk
+out to `guest-sandbox-net`. Firecracker starts the VM with a single disk
 (`/dev/vda`), an entropy device, and a `virtio-vsock` device at
 `<sandbox_dir>/vsock.sock`—and no network interface at all. Inside the guest,
-`local-sandbox-guest-agent` is already PID 1 running as guest root, so it has
+`guest-sandbox-guest-agent` is already PID 1 running as guest root, so it has
 full `CAP_NET_ADMIN` inside the VM's own kernel. During boot, PID 1 opens
 `/dev/net/tun` with `IFF_TAP | IFF_NO_PI`, names the interface `eth0`,
 configures static `192.168.64.2/24` with gateway `192.168.64.254`, and opens a
@@ -137,7 +137,7 @@ virtualization enabled in `.wslconfig` and sandboxes stored on WSL2's Linux
 
 Running the frame relay inside PID 1 does not weaken isolation. Because
 Firecracker attaches no host NIC to the VM, `virtio-vsock` is the only path out
-of the guest, and every byte crossing it terminates inside `local-sandbox-net`.
+of the guest, and every byte crossing it terminates inside `guest-sandbox-net`.
 Even if a workload has root inside the sandbox and compromises the guest
 kernel, it cannot bypass egress policy or SCB or reach the host network. Nor
 can a normal workload accidentally terminate the relay: Linux marks PID 1
@@ -165,7 +165,7 @@ event into the guest kernel, closing the pre-pause vsock stream without
 touching `eth0`. The guest's IP address, routing table, and listening TCP
 sockets remain intact while PID 1 automatically reconnects `(CID=2, 1025)` to
 the restored host session's freshly bound `vsock.sock_1025`. Because
-`local-sandbox-net` uses a fixed gateway MAC (`5a:94:ef:e4:0c:dd`), guest ARP
+`guest-sandbox-net` uses a fixed gateway MAC (`5a:94:ef:e4:0c:dd`), guest ARP
 entries remain valid immediately after resume (while established outbound TCP
 connections reset on restore, matching RFC 0011). Control RPCs on port `1024`
 are already short-lived per request and recover automatically, and
@@ -207,24 +207,24 @@ reflink (`FICLONE`, supported on btrfs, XFS, and bcachefs) and fall back to a
 allocated blocks while preserving the 30 GiB sparse layout.
 
 When `/dev/kvm` is missing or not writable by the current user, daemon startup
-and a new `local-sandbox doctor` subcommand fail early with concrete
+and a new `guest-sandbox doctor` subcommand fail early with concrete
 remediation—identifying whether the user simply needs `kvm` group membership or
 whether nested virtualization needs to be enabled on the host or in
 `.wslconfig`.
 
 ## Reference-level explanation
 
-### Firecracker provider (`crates/local-sandbox-linux`)
+### Firecracker provider (`crates/guest-sandbox-linux`)
 
-`LinuxProvider` mirrors `VzProvider` (`crates/local-sandbox-vz/src/lib.rs`),
+`LinuxProvider` mirrors `VzProvider` (`crates/guest-sandbox-vz/src/lib.rs`),
 wrapping `ManagedSandboxProvider` with `FirecrackerSpawner` and
 `SmoltcpNetworkManager`. The daemon dispatches on `target_os` (`VzProvider` on
 macOS, `LinuxProvider` on Linux) and adds a `--vmm-binary` /
-`LOCAL_SANDBOX_VMM_BINARY` override alongside `--kernel` and `--initrd` (while
-keeping `--vz-runner` / `LOCAL_SANDBOX_VZ_RUNNER` intact on macOS).
+`GUEST_SANDBOX_VMM_BINARY` override alongside `--kernel` and `--initrd` (while
+keeping `--vz-runner` / `GUEST_SANDBOX_VZ_RUNNER` intact on macOS).
 
 `FirecrackerSpawner` implements the six-method `ProcessSpawner` trait
-(`crates/local-sandbox-core/src/runtime/process.rs`) by supervising one
+(`crates/guest-sandbox-core/src/runtime/process.rs`) by supervising one
 `firecracker --api-sock ./fc-api.sock` child process per VM. Every child runs
 with `current_dir(&spec.disk_path)` so relative paths (`./disk.img` matching
 `DISK_IMAGE_FILE`, `./fc-api.sock`, and `./vsock.sock`) stay portable across
@@ -233,7 +233,7 @@ _spawning OS thread_ exits (which would kill live VMs if invoked from a Tokio
 `spawn_blocking` worker thread), `FirecrackerSpawner` owns a single dedicated,
 long-lived spawner thread that spawns every Firecracker child with
 `prctl(PR_SET_PDEATHSIG, SIGKILL)` plus a post-`prctl` `getppid()` check. That
-provides crash-time orphan cleanup matching macOS `local-sandbox-vz`'s
+provides crash-time orphan cleanup matching macOS `guest-sandbox-vz`'s
 stdin-EOF exit without a wrapper process per VM. Because Firecracker's `jailer`
 requires root, host confinement relies on `0700` per-sandbox directories
 protecting the Unix sockets together with Firecracker's built-in default
@@ -257,15 +257,15 @@ the VM over `fc-api.sock`:
 `track_dirty_pages: spec.persist_processes`),
 `PUT /boot-source` (kernel, initrd, and architecture-appropriate boot args:
 `console=ttyS0 8250.nr_uarts=1 reboot=k panic=1 pci=off` on `x86_64` or
-`console=ttyAMA0 panic=1` on `aarch64`, plus `local_sandbox.rosetta=0`,
-`local_sandbox.net=vsock:1025`, and `local_sandbox.poweroff=reboot` on
+`console=ttyAMA0 panic=1` on `aarch64`, plus `guest_sandbox.rosetta=0`,
+`guest_sandbox.net=vsock:1025`, and `guest_sandbox.poweroff=reboot` on
 `x86_64`), `PUT /drives/rootfs` (`path_on_host: "./disk.img"`,
 `is_root_device: false`, letting initramfs PID 1 mount `/dev/vda` and call
 `switch_root`), `PUT /vsock` (`guest_cid: 3`, `uds_path: "./vsock.sock"`), and
 `PUT /entropy`, with no `/network-interfaces` call, followed by `PUT /actions`
 (`InstanceStart`). Note that Firecracker exposes a legacy serial console rather
 than `hvc0` (Kata `6.18.62` stalls if `console=hvc0` is passed without a
-virtio-console device), and `local_sandbox.rosetta=0` is explicit because
+virtio-console device), and `guest_sandbox.rosetta=0` is explicit because
 `cmdline.rs` defaults `rosetta` to `true`.
 
 On restore (`spec.disk_boot_mode == DiskBootMode::RestoreFromState`), `start`
@@ -301,7 +301,7 @@ by calling `ProtocolAgent`. It sends `SIGTERM`, waits within a bounded grace
 window, and escalates to `SIGKILL` (optionally issuing `SendCtrlAltDel` on
 `x86_64`—noting that Firecracker returns `400` for `SendCtrlAltDel` on
 `aarch64`). For guest-initiated poweroff (such as the unpacker VM),
-`pid1::power_off()` checks `local_sandbox.poweroff=reboot` and calls
+`pid1::power_off()` checks `guest_sandbox.poweroff=reboot` and calls
 `reboot(LINUX_REBOOT_CMD_RESTART)` on `x86_64` Firecracker (where `reboot=k`
 triggers the i8042 reset that exits Firecracker cleanly, whereas
 `LINUX_REBOOT_CMD_POWER_OFF` halts vCPUs in a loop without exiting), while
@@ -309,7 +309,7 @@ keeping `LINUX_REBOOT_CMD_POWER_OFF` (PSCI `SYSTEM_OFF`) on `aarch64`.
 
 ### Guest-side `eth0` and cancel-safe `VsockFrameTap`
 
-When the kernel command line contains `local_sandbox.net=vsock:1025`,
+When the kernel command line contains `guest_sandbox.net=vsock:1025`,
 `pid1::bootstrap_before_runtime()` opens `/dev/net/tun` with
 `O_CLOEXEC | O_NONBLOCK`, issues `TUNSETIFF` with `ifr_name = "eth0"` and
 `IFF_TAP | IFF_NO_PI` (which leaves `IFF_VNET_HDR` / GSO / TSO disabled so
@@ -334,7 +334,7 @@ frame is prefixed with a 2-byte little-endian length (`u16`, bounded to
 dropped cleanly rather than tearing down the vsock stream.
 
 On the host, `NetworkAttachment` in
-`crates/local-sandbox-core/src/runtime/network.rs` gains a `VsockFrames`
+`crates/guest-sandbox-core/src/runtime/network.rs` gains a `VsockFrames`
 variant alongside `SocketPair`:
 
 ```rust
@@ -382,7 +382,7 @@ interface, `EgressProxy`, and `ScbProxy`.
 
 Firecracker multiplexes host-initiated vsock streams over `./vsock.sock` via a
 text line handshake (`CONNECT <port>\n` → `OK <host_port>\n`). `RunningProcess`
-(`crates/local-sandbox-core/src/runtime/process.rs`) is extended to expose an
+(`crates/guest-sandbox-core/src/runtime/process.rs`) is extended to expose an
 `AgentSocketEndpoint` (path plus `AgentSocketProtocol`), propagated through
 `engine.rs` into `SandboxAgent::register_protocol_client` and
 `AgentSocketHandle`:
@@ -408,15 +408,15 @@ tunnels close on `pause_and_save_and_stop` and re-dial on demand after resume.
 
 ### Zero-`unsafe` Linux disk cloning
 
-`crates/local-sandbox-core` inherits workspace `unsafe_code = "forbid"`. On
+`crates/guest-sandbox-core` inherits workspace `unsafe_code = "forbid"`. On
 Linux, we enable `rustix`'s `"fs"` feature and replace the `std::fs::copy`
-fallback in `crates/local-sandbox-core/src/runtime/disk.rs:clone_image` with
+fallback in `crates/guest-sandbox-core/src/runtime/disk.rs:clone_image` with
 zero `unsafe` code: open the destination (`0600`), attempt
 `ioctl_ficlone(dst, src)` for an instant CoW clone on btrfs, XFS (`reflink=1`),
 and bcachefs, and on `EOPNOTSUPP`, `EXDEV`, or `EINVAL` set the logical length
 via `ftruncate` and copy only populated extents via `lseek` (`SEEK_DATA` /
 `SEEK_HOLE`) and `copy_file_range` (treating `ENXIO` at a trailing hole as
-clean completion). Only `crates/local-sandbox-linux` needs a narrow
+clean completion). Only `crates/guest-sandbox-linux` needs a narrow
 `unsafe_code = "allow"` for `CommandExt::pre_exec` + `prctl`. As a small
 portability cleanup, `unix_process_definitely_dead` (`process.rs:51`) can also
 replace its `/bin/kill` subprocess call with `rustix::process::test_kill_process`
@@ -425,16 +425,16 @@ so NixOS hosts work without `/bin/kill`.
 ### Shared OCI image cache and two-pass `vsock` unpacking
 
 The OCI image cache and unpack orchestration currently inside
-`crates/local-sandbox-vz` (`image_cache.rs` and `unpack.rs`) are extracted
+`crates/guest-sandbox-vz` (`image_cache.rs` and `unpack.rs`) are extracted
 behind an `UnpackVmRunner` trait and parameterized by host
 `native_architecture` and `supported_architectures` (removing `image_cache.rs`'s
 hardcoded `Arm64` native assumption so Linux `x86_64` resolves `linux/amd64`
 and `node24` natively).
 
 On Linux, the host binds `<unpack_dir>/vsock.sock_1026` (`0600`) and boots a
-zero-NIC Firecracker unpacker VM with `local_sandbox.mode=unpack`,
-`local_sandbox.unpack_transport=vsock:1026`, `local_sandbox.rosetta=0`, and
-`local_sandbox.poweroff=reboot` (on `x86_64`), with `/dev/vda` attached to the
+zero-NIC Firecracker unpacker VM with `guest_sandbox.mode=unpack`,
+`guest_sandbox.unpack_transport=vsock:1026`, `guest_sandbox.rosetta=0`, and
+`guest_sandbox.poweroff=reboot` (on `x86_64`), with `/dev/vda` attached to the
 empty sparse target file sized by `compute_unpack_disk_size_mib`. The guest
 opens a short-lived `(VMADDR_CID_HOST, 1026)` connection per RPC: `GetPlan`
 returns the JSON `UnpackPlan` (label, `oci_config`, and ordered layer
@@ -446,7 +446,7 @@ and extraction logic with zero guest RAM buffering and zero sparse `/dev/vda`
 bloat. Using separate short-lived streams ensures that aborting a layer
 mid-stream on corrupt tar or decompression errors can never desynchronize the
 final `ReportResult` frame. After all layers extract and
-`/etc/local-sandbox/oci-config.json` is written, the guest runs `sync()`,
+`/etc/guest-sandbox/oci-config.json` is written, the guest runs `sync()`,
 `umount()`, and `sync()` **before** sending `ReportResult` (`UnpackResult`),
 closes the socket, and exits.
 
@@ -462,7 +462,7 @@ hypervisor and host target (`darwin-arm64`, `linux-x86_64`, `linux-arm64`):
 {
   "schema_version": 2,
   "kernel": {
-    "reference": "ghcr.io/vercel-labs/local-sandbox/kernel@sha256:...",
+    "reference": "ghcr.io/vercel-labs/guest-sandbox/kernel@sha256:...",
     "build_key": "kata-4.4.0-linux-6.18.62-...",
     "arches": {
       "arm64": {
@@ -477,19 +477,19 @@ hypervisor and host target (`darwin-arm64`, `linux-x86_64`, `linux-arm64`):
   },
   "runners": {
     "vz": {
-      "reference": "ghcr.io/vercel-labs/local-sandbox/vz-runner@sha256:...",
+      "reference": "ghcr.io/vercel-labs/guest-sandbox/vz-runner@sha256:...",
       "protocol_version": 1,
       "build_key": "...",
       "signing": "developer-id-notarized",
       "binaries": {
         "darwin-arm64": {
-          "file": "local-sandbox-vz-darwin-arm64",
+          "file": "guest-sandbox-vz-darwin-arm64",
           "...": "..."
         }
       }
     },
     "firecracker": {
-      "reference": "ghcr.io/vercel-labs/local-sandbox/firecracker@sha256:...",
+      "reference": "ghcr.io/vercel-labs/guest-sandbox/firecracker@sha256:...",
       "version": "v1.11.0",
       "binaries": {
         "linux-x86_64": { "file": "firecracker-linux-x86_64", "...": "..." },
@@ -499,7 +499,7 @@ hypervisor and host target (`darwin-arm64`, `linux-x86_64`, `linux-arm64`):
   },
   "default_image": {
     "runtime": "node24",
-    "reference": "ghcr.io/vercel-labs/local-sandbox/runtime-node24@sha256:...",
+    "reference": "ghcr.io/vercel-labs/guest-sandbox/runtime-node24@sha256:...",
     "build_key": "node24-...",
     "arches": {
       "arm64": {
@@ -513,10 +513,10 @@ hypervisor and host target (`darwin-arm64`, `linux-x86_64`, `linux-arm64`):
 }
 ```
 
-`local-sandbox-oci`'s `find_artifact_descriptor` already matches layers by
+`guest-sandbox-oci`'s `find_artifact_descriptor` already matches layers by
 `org.opencontainers.image.title`, so a single `kernel@sha256:...` and a single
 `runtime-node24@sha256:...` manifest can carry both `arm64` and `x86_64`
-layers. `RuntimeComponent` and `local-sandbox runtime pull` add `firecracker`
+layers. `RuntimeComponent` and `guest-sandbox runtime pull` add `firecracker`
 as the Linux runner component (keeping `vz-runner` on macOS).
 
 Our GHCR publication workflows extend symmetrically while preserving open-source
@@ -528,7 +528,7 @@ license compliance and GPLv2 Corresponding Source archives:
   Containers `4.4.0` (`6.18.62`), verifying `CONFIG_VIRTIO_MMIO=y`,
   `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y` (on `x86_64`),
   `CONFIG_VIRTIO_VSOCKETS=y`, and `CONFIG_TUN=y`, building static
-  `local-sandbox-guest-agent` and `mke2fs` for both `musl` targets, and
+  `guest-sandbox-guest-agent` and `mke2fs` for both `musl` targets, and
   including both architecture configs in `kernel-source`.
 - `runtime-image-ghcr.yml` builds `node24-x86_64.ext4.zst` alongside
   `node24-arm64.ext4.zst` with SHA-256-pinned official Node `24.23.0` binaries
@@ -538,9 +538,9 @@ license compliance and GPLv2 Corresponding Source archives:
   release tarballs (`x86_64` and `aarch64`), verifies their SHA-256 digests,
   generates `THIRD_PARTY_NOTICES.txt` from the matching release tag's
   `Cargo.lock`, bundles Apache-2.0 `LICENSE`, and publishes
-  `ghcr.io/vercel-labs/local-sandbox/firecracker`.
-- `daemon-ghcr.yml` adds `local-sandbox-daemon-linux-x86_64` and
-  `local-sandbox-daemon-linux-arm64` alongside `darwin-arm64`.
+  `ghcr.io/vercel-labs/guest-sandbox/firecracker`.
+- `daemon-ghcr.yml` adds `guest-sandbox-daemon-linux-x86_64` and
+  `guest-sandbox-daemon-linux-arm64` alongside `darwin-arm64`.
 
 On Linux, guests match the host CPU architecture (`linux/amd64` on `x86_64`,
 `linux/arm64` on `arm64`), and OCI pulls return a structured error if an image
@@ -549,14 +549,14 @@ does not publish a matching platform manifest.
 ### Capabilities, diagnostics, and phased rollout
 
 `GET /capabilities` keeps its existing `SandboxCapabilities` contract
-(`crates/local-sandbox-core/src/contract.rs` and
-`crates/local-sandbox-daemon/src/lib.rs`) without inventing incompatible
+(`crates/guest-sandbox-core/src/contract.rs` and
+`crates/guest-sandbox-daemon/src/lib.rs`) without inventing incompatible
 top-level fields: `provider.provider` reports `"kvm-firecracker"`,
 `provider.architectures` reports `["x86_64"]` or `["arm64"]`, and
 `provider.features` includes `snapshots` (disk snapshots) in Phase 1 and adds
 `process_persistence` (`SandboxFeature::ProcessPersistence`) once Phase 2
 passes qualification. `credentialBroker` remains identical to macOS. Phase 1
-also introduces a new `local-sandbox doctor` CLI subcommand checking `/dev/kvm`
+also introduces a new `guest-sandbox doctor` CLI subcommand checking `/dev/kvm`
 availability and permissions, reporting whether the data directory supports
 `FICLONE` reflinks (informational on `ext4`), and verifying cached runtime
 artifacts.
@@ -586,7 +586,7 @@ We validated all four Phase 0 gates on Fedora Linux 44 (`x86_64`, Linux 7.2.11,
 - **Cold boot, PID 1 `eth0`-over-vsock, TLS MITM + SCB, and throughput:** Cold
   boot from `InstanceStart` to PID 1 `switch_root`, `eth0` connected on
   `vsock.sock_1025`, and `CONNECT 1024` `Ping` ready took **154–195 ms**.
-  End-to-end HTTPS through `local-sandbox-net` (`smoltcp` + Stage B TLS MITM +
+  End-to-end HTTPS through `guest-sandbox-net` (`smoltcp` + Stage B TLS MITM +
   `ScbProxy`) injected the real SCB secret upstream, and a rogue non-PID-1
   guest `connect(CID=2, 1025)` was closed immediately while `eth0` stayed up.
   Sustained 64 MiB TCP transfer through `eth0` → `vsock.sock_1025` → `smoltcp`
@@ -617,7 +617,7 @@ behaviors that are now built into the implementation and CI:
   mux (`src/vmm/src/devices/virtio/vsock/csm/connection.rs`) ignores write-only
   `VSOCK_OP_SHUTDOWN` (`VSOCK_FLAGS_SHUTDOWN_SEND`) packets from the guest and
   only drains and closes the host Unix socket once both `RCV` and `SEND` flags
-  are set. Using `tokio::io::copy_bidirectional` in `local-sandbox-guest-agent`
+  are set. Using `tokio::io::copy_bidirectional` in `guest-sandbox-guest-agent`
   deadlocked port-forwarded `Connection: close` responses (and any
   server-closes-first TCP protocol). Replacing it with `relay_connect_stream`
   (returning once the guest TCP peer finishes writing) and issuing `SHUT_RDWR`
@@ -628,11 +628,11 @@ behaviors that are now built into the implementation and CI:
   An ephemeral `setfacl` entry on `/dev/kvm` sufficed for a single cold boot,
   then failed with `EACCES` on a subsequent `PUT /snapshot/load` restore after
   the first microVM exited. Adding the runner user to the `kvm` group and
-  executing under `sg kvm`—matching what `local-sandbox doctor` recommends on
+  executing under `sg kvm`—matching what `guest-sandbox doctor` recommends on
   Linux hosts—kept `/dev/kvm` accessible across consecutive VM lifetimes.
 
 With those fixes in place, the live Firecracker KVM E2E qualification suite
-(`crates/local-sandbox-linux/tests/kvm_e2e.rs`) runs on every PR against real
+(`crates/guest-sandbox-linux/tests/kvm_e2e.rs`) runs on every PR against real
 `/dev/kvm` on `ubuntu-24.04` (~26 s end to end), verifying cold boot
 (`Firecracker v1.18.0`, Node `v24.23.0`, `eth0 192.168.64.2/24`), port
 forwarding over the `CONNECT 1024` mux, `eth0` ↔ `vsock.sock_1025` ↔ `smoltcp`
@@ -643,7 +643,7 @@ and disk mutation overlaid via `SEEK_DATA` onto `active-base.mem`), two-pass
 `vsock.sock_1026` OCI unpacking with `.wh.` whiteouts (`975 ms`), and zero
 leaked Firecracker processes.
 
-Phase 3 is now in progress: enabling multi-arch/Linux `local-sandbox` support
+Phase 3 is now in progress: enabling multi-arch/Linux `guest-sandbox` support
 in downstream consumers (`maintainer`), while live Windows 11 WSL2 and native
 `linux-arm64` KVM hardware validation remain open verification items.
 Cross-platform `Sandbox.fork()` (currently `501 unsupported` on macOS as well)
@@ -685,13 +685,13 @@ hosts will not run `linux/amd64` OCI images (or vice versa) without optional
 ## Rationale and alternatives
 
 The main alternative we seriously considered was **Cloud Hypervisor paired with
-an in-process `vhost-user-net` backend** in `local-sandbox-net`. Cloud
+an in-process `vhost-user-net` backend** in `guest-sandbox-net`. Cloud
 Hypervisor is an Apache-2.0 Rust (`rust-vmm`) VMM that supports
 `vhost-user-net` over a plain host Unix socket, giving the guest a real
 `virtio-net` PCI device with zero guest-agent data-plane involvement while
 staying completely rootless on Ubuntu 24.04 and WSL2. We stepped back from it
 for two reasons: production Vercel Sandbox runs Firecracker, and implementing a
-`vhost-user-net` slave in `local-sandbox-net` (managing `memfd` shared RAM,
+`vhost-user-net` slave in `guest-sandbox-net` (managing `memfd` shared RAM,
 `virtio-queue` rings, `vm-memory` bounds checks, and `vhost-user` reconnection
 across `vm.snapshot` / `vm.restore`) adds roughly 1,500 lines of subtle VMM
 plumbing where Firecracker + PID 1 `eth0`-over-vsock needs a compact
@@ -754,7 +754,7 @@ supporting Firecracker on `amd64` and `arm64`.
 - **Guest-side SHA-256 verification during `vsock` unpack:** Since `OciClient`
   already verifies blob SHA-256 on the host, should `unpacker.rs` re-verify
   SHA-256 during Pass 1 (adding a `sha2` dependency to
-  `local-sandbox-guest-agent`) for defense in depth?
+  `guest-sandbox-guest-agent`) for defense in depth?
 - **Unifying macOS OCI unpacking onto `vsock`:** Now that two-pass `vsock`
   unpacking is running in live KVM CI on Linux, should macOS migrate off
   `virtio-fs` so both platforms share a single unpacker transport?

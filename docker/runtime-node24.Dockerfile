@@ -1,4 +1,4 @@
-# Minimal generic Linux/Node/bash base image for local-sandbox.
+# Minimal generic Linux/Node/bash base image for guest-sandbox.
 FROM amazonlinux:2023
 
 RUN dnf -y install \
@@ -39,9 +39,9 @@ RUN set -eu \
   && printf '%s  /tmp/%s\n' "$node_sha256" "$tarball" | sha256sum -c - \
   && tar -xJf "/tmp/${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
   && rm -f "/tmp/${tarball}" \
-  && install -d -m 0755 /usr/share/licenses/local-sandbox/nodejs \
-  && mv /usr/local/LICENSE /usr/share/licenses/local-sandbox/nodejs/LICENSE \
-  && chmod 0644 /usr/share/licenses/local-sandbox/nodejs/LICENSE \
+  && install -d -m 0755 /usr/share/licenses/guest-sandbox/nodejs \
+  && mv /usr/local/LICENSE /usr/share/licenses/guest-sandbox/nodejs/LICENSE \
+  && chmod 0644 /usr/share/licenses/guest-sandbox/nodejs/LICENSE \
   && rm -f /usr/local/README.md /usr/local/CHANGELOG.md \
   && ln -sf ../local/bin/node /usr/bin/node \
   && ln -sf ../local/bin/npm /usr/bin/npm \
@@ -54,27 +54,27 @@ RUN set -eu \
 # the rootfs so every image carries complete license and SRPM provenance.
 RUN set -eu \
   && arch="$(uname -m)" \
-  && install -d -m 0755 /usr/share/licenses/local-sandbox \
-  && printf '%s\n' "$NODE_VERSION" > /usr/share/licenses/local-sandbox/NODEJS_VERSION \
+  && install -d -m 0755 /usr/share/licenses/guest-sandbox \
+  && printf '%s\n' "$NODE_VERSION" > /usr/share/licenses/guest-sandbox/NODEJS_VERSION \
   && releasever="$(rpm -q --provides system-release 2>/dev/null | sed -n 's/^system-release(releasever) = //p' | head -n 1 || true)" \
   && if [ -z "$releasever" ] && [ -f /etc/dnf/vars/releasever ]; then \
        releasever="$(tr -d '[:space:]' < /etc/dnf/vars/releasever)"; \
      fi \
   && releasever="${releasever:-latest}" \
-  && printf '%s\n' "$releasever" > /usr/share/licenses/local-sandbox/AL2023_RELEASEVER \
+  && printf '%s\n' "$releasever" > /usr/share/licenses/guest-sandbox/AL2023_RELEASEVER \
   && rpm -qa --qf '%{NAME}\t%{EVR}.%{ARCH}\t%{LICENSE}\t%{SOURCERPM}\n' > /tmp/rpm-packages.tsv \
   && printf 'nodejs\t%s.%s\tMIT\tnode-v%s.tar.xz\n' "$NODE_VERSION" "$arch" "$NODE_VERSION" >> /tmp/rpm-packages.tsv \
-  && { printf 'NAME\tEVRA\tLICENSE\tSOURCERPM\n'; LC_ALL=C sort /tmp/rpm-packages.tsv; } > /usr/share/licenses/local-sandbox/PACKAGES.tsv \
+  && { printf 'NAME\tEVRA\tLICENSE\tSOURCERPM\n'; LC_ALL=C sort /tmp/rpm-packages.tsv; } > /usr/share/licenses/guest-sandbox/PACKAGES.tsv \
   && rm -f /tmp/rpm-packages.tsv \
   && printf '%s\n' \
-       'local-sandbox runtime-node24 Third-Party Software Notices' \
+       'guest-sandbox runtime-node24 Third-Party Software Notices' \
        '=========================================================' \
        '' \
        'This root filesystem image combines:' \
        '' \
        '1. Amazon Linux 2023 packages (RPM)' \
        '   - Complete package, version, license, and matching SRPM inventory:' \
-       '     /usr/share/licenses/local-sandbox/PACKAGES.tsv' \
+       '     /usr/share/licenses/guest-sandbox/PACKAGES.tsv' \
        '   - Per-package upstream license texts are installed under:' \
        '     /usr/share/licenses/<package>/' \
        "   - Upstream source packages (SRPMs): Amazon Linux 2023 amazonlinux-source (releasever: ${releasever})" \
@@ -82,28 +82,28 @@ RUN set -eu \
        "2. Node.js v${NODE_VERSION} (official nodejs.org binary distribution)" \
        '   - License: MIT (plus bundled third-party component notices)' \
        '   - Full license and third-party notices:' \
-       '     /usr/share/licenses/local-sandbox/nodejs/LICENSE' \
+       '     /usr/share/licenses/guest-sandbox/nodejs/LICENSE' \
        '   - Official source tarball:' \
        "     https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}.tar.xz" \
        '' \
        '3. Complete Corresponding Source' \
-       '   - See /usr/share/licenses/local-sandbox/SOURCE.txt for retrieval' \
+       '   - See /usr/share/licenses/guest-sandbox/SOURCE.txt for retrieval' \
        '     instructions and the published sibling OCI corresponding-source artifact.' \
-       > /usr/share/licenses/local-sandbox/THIRD_PARTY_NOTICES.txt \
+       > /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt \
   && printf '%s\n' \
-       'Complete Corresponding Source for local-sandbox runtime-node24' \
+       'Complete Corresponding Source for guest-sandbox runtime-node24' \
        '==============================================================' \
        '' \
        "This image contains Amazon Linux 2023 packages (including GPL/LGPL and other" \
        "open-source software) and the official Node.js v${NODE_VERSION} distribution." \
        '' \
-       '- Package & SRPM inventory: /usr/share/licenses/local-sandbox/PACKAGES.tsv' \
-       '- Third-party notices:      /usr/share/licenses/local-sandbox/THIRD_PARTY_NOTICES.txt' \
-       '- Node.js license:          /usr/share/licenses/local-sandbox/nodejs/LICENSE' \
+       '- Package & SRPM inventory: /usr/share/licenses/guest-sandbox/PACKAGES.tsv' \
+       '- Third-party notices:      /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt' \
+       '- Node.js license:          /usr/share/licenses/guest-sandbox/nodejs/LICENSE' \
        '' \
        'For official GHCR-published runtime-node24 images, this file is updated during' \
        'the release build with the exact sibling GHCR OCI artifact reference' \
-       '(ghcr.io/<owner>/local-sandbox/runtime-node24-source) archiving all matching' \
+       '(ghcr.io/<owner>/guest-sandbox/runtime-node24-source) archiving all matching' \
        "Amazon Linux 2023 SRPMs and the official Node.js v${NODE_VERSION} source tarball." \
        '' \
        'Upstream source locations:' \
@@ -112,13 +112,13 @@ RUN set -eu \
        "- Node.js v${NODE_VERSION} source tarball and checksums:" \
        "  https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}.tar.xz" \
        "  https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" \
-       > /usr/share/licenses/local-sandbox/SOURCE.txt \
+       > /usr/share/licenses/guest-sandbox/SOURCE.txt \
   && chmod 0644 \
-       /usr/share/licenses/local-sandbox/NODEJS_VERSION \
-       /usr/share/licenses/local-sandbox/AL2023_RELEASEVER \
-       /usr/share/licenses/local-sandbox/PACKAGES.tsv \
-       /usr/share/licenses/local-sandbox/THIRD_PARTY_NOTICES.txt \
-       /usr/share/licenses/local-sandbox/SOURCE.txt
+       /usr/share/licenses/guest-sandbox/NODEJS_VERSION \
+       /usr/share/licenses/guest-sandbox/AL2023_RELEASEVER \
+       /usr/share/licenses/guest-sandbox/PACKAGES.tsv \
+       /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt \
+       /usr/share/licenses/guest-sandbox/SOURCE.txt
 
 RUN useradd -m -s /bin/bash vercel-sandbox \
   && mkdir -p /vercel/sandbox /etc/sudoers.d \

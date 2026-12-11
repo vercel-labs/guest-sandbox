@@ -1,0 +1,71 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Pure safe Rust implementation of the Sandbox Credential Binding (SCB) v0.1
+//! proxy specification.
+//!
+//! `guest-sandbox-scb` separates credential admission and proxy substitution
+//! from low-level packet tapping:
+//!
+//! - [`parse`] parses and validates SCB `0.1` resolved grants and enforces
+//!   capability negotiation (`scb.core`, `scb.l7_rules`, `scb.inject`,
+//!   `scb.basic_username`, `scb.query`), failing closed with
+//!   [`ErrorCode::Unsupported`] for unimplemented capabilities.
+//! - [`path`] implements RFC 3986 path canonicalization and segment-glob
+//!   matching with `%2F`/`%5C`/`\`/NUL rejection.
+//! - [`store`] manages active grants, same-grant refresh vs. connection
+//!   retirement, fail-closed revocation tombstones, and secret redaction.
+//! - [`eval`] evaluates Stage B HTTPS (and plaintext HTTP refusal) requests
+//!   according to SCB §6.2–§6.5 without scanning request bodies.
+//! - [`ca`] and [`proxy`] provide an `rcgen` + `rustls` + `hyper` Stage B
+//!   MITM proxy with `GrantConnections` keep-alive retirement.
+//! - [`authoring`], [`dial`], and [`handoff`] define the host `SecretSource`
+//!   and placeholder-minting contracts, SSRF/DNS-rebinding-guarded upstream
+//!   dialing, and the L4 handoff wire frame.
+
+pub mod authoring;
+pub mod ca;
+pub mod connect;
+pub mod dial;
+pub mod error;
+pub mod eval;
+pub mod handoff;
+pub mod parse;
+pub mod path;
+pub mod proxy;
+pub mod sources;
+pub mod store;
+pub mod types;
+
+pub use authoring::{
+    mint_placeholder, parse_authoring_grant, parse_authoring_grants, render_guest_artifacts,
+    AuthoringBinding, AuthoringGrant, GrantRefreshConfig, GrantRefreshManager, PreparedGrants,
+    RefreshReport, RenderedGuestEnv, RenderedGuestFile, ResolvedSecretMaterial, SecretRef,
+    SecretResolverRegistry, SecretSource,
+};
+pub use ca::CertAuthority;
+pub use connect::ConnectServer;
+pub use dial::{DialPolicy, IpCidr, PolicyAwareDialer};
+pub use error::{ErrorBody, ErrorCode, ScbError};
+pub use eval::{evaluate_request, EvalOutcome, ProxyRequest, RequestHeader, UpstreamRewrite};
+pub use handoff::{
+    read_handoff_header, write_handoff_header, HandoffHeader, HANDOFF_HEADER_MAX_BYTES,
+    HANDOFF_PROTOCOL_VERSION,
+};
+pub use parse::{parse_resolved_grant, parse_resolved_grants};
+pub use path::{canonicalize_path, segment_glob_match};
+pub use proxy::{
+    GrantConnections, GrantLifecycleObserver, ProxyConfig, ScbProxy, TcpUpstreamDialer,
+    UpstreamDialer,
+};
+pub use sources::{
+    EnvSecretSource, OnePasswordSecretSource, OpCommandOutput, OpCommandRunner,
+    SystemOpCommandRunner, DEFAULT_OP_TIMEOUT,
+};
+pub use store::{redact_known_secrets, Clock, GrantStore, GrantSummary, SystemClock};
+pub use types::{
+    normalize_host, Capability, CredentialDef, Endpoint, EnvTemplate, FileTemplate, GrantMode,
+    Placeholder, Placement, PlacementKind, Profile, ResolvedBinding, ResolvedGrant, ResolvedSecret,
+    Rule, RuleAction, SecretValue, DEFAULT_PLACEHOLDER_PREFIX, HEADER_NAME_MAX_LEN,
+    HEADER_VALUE_MAX_LEN, PLACEHOLDER_MAX_LEN, SPEC_VERSION, SUPPORTED_CAPABILITIES,
+};

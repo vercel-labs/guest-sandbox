@@ -764,6 +764,309 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-sandbox-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "guest-sandbox-core",
+ "guest-sandbox-linux",
+ "guest-sandbox-oci",
+ "guest-sandbox-vz",
+ "guest-sandbox-win32",
+ "guest-sandbox-windows",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
+name = "guest-sandbox-core"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "base64 0.22.1",
+ "guest-sandbox-protocol",
+ "guest-sandbox-scb",
+ "guest-sandbox-win32",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
+name = "guest-sandbox-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "flate2",
+ "guest-sandbox-core",
+ "guest-sandbox-linux",
+ "guest-sandbox-net",
+ "guest-sandbox-oci",
+ "guest-sandbox-scb",
+ "guest-sandbox-vz",
+ "guest-sandbox-win32",
+ "guest-sandbox-windows",
+ "libc",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "guest-sandbox-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "guest-sandbox-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
+name = "guest-sandbox-linux"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "guest-sandbox-core",
+ "guest-sandbox-net",
+ "guest-sandbox-oci",
+ "guest-sandbox-scb",
+ "hickory-proto",
+ "libc",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "guest-sandbox-net"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "guest-sandbox-core",
+ "guest-sandbox-scb",
+ "guest-sandbox-win32",
+ "hickory-proto",
+ "hickory-resolver",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "regex",
+ "ring",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smoltcp",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "guest-sandbox-oci"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "guest-sandbox-core",
+ "guest-sandbox-win32",
+ "libc",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
+name = "guest-sandbox-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "guest-sandbox-scb"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "guest-sandbox-win32",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "ring",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "guest-sandbox-vz"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "command-fds",
+ "flate2",
+ "guest-sandbox-core",
+ "guest-sandbox-net",
+ "guest-sandbox-oci",
+ "guest-sandbox-scb",
+ "rcgen",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "guest-sandbox-win32"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guest-sandbox-windows"
+version = "0.1.0"
+dependencies = [
+ "guest-sandbox-core",
+ "guest-sandbox-net",
+ "guest-sandbox-oci",
+ "guest-sandbox-scb",
+ "guest-sandbox-win32",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guest-sandbox-xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "command-fds",
+ "flate2",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1237,309 +1540,6 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
-
-[[package]]
-name = "local-sandbox-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bytes",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "local-sandbox-core",
- "local-sandbox-linux",
- "local-sandbox-oci",
- "local-sandbox-vz",
- "local-sandbox-win32",
- "local-sandbox-windows",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "zeroize",
- "zstd",
-]
-
-[[package]]
-name = "local-sandbox-core"
-version = "0.1.0"
-dependencies = [
- "async-io",
- "base64 0.22.1",
- "local-sandbox-protocol",
- "local-sandbox-scb",
- "local-sandbox-win32",
- "rcgen",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "uuid",
-]
-
-[[package]]
-name = "local-sandbox-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "flate2",
- "libc",
- "local-sandbox-core",
- "local-sandbox-linux",
- "local-sandbox-net",
- "local-sandbox-oci",
- "local-sandbox-scb",
- "local-sandbox-vz",
- "local-sandbox-win32",
- "local-sandbox-windows",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "local-sandbox-guest-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "flate2",
- "libc",
- "local-sandbox-protocol",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "tokio",
- "uuid",
- "x509-parser",
- "zstd",
-]
-
-[[package]]
-name = "local-sandbox-linux"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "hickory-proto",
- "libc",
- "local-sandbox-core",
- "local-sandbox-net",
- "local-sandbox-oci",
- "local-sandbox-scb",
- "rcgen",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "local-sandbox-net"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "hickory-proto",
- "hickory-resolver",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "local-sandbox-core",
- "local-sandbox-scb",
- "local-sandbox-win32",
- "rcgen",
- "regex",
- "ring",
- "rustix",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "smoltcp",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
- "tokio-rustls",
- "tracing",
- "uuid",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "local-sandbox-oci"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "futures-util",
- "libc",
- "local-sandbox-core",
- "local-sandbox-win32",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "local-sandbox-protocol"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "local-sandbox-scb"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "local-sandbox-win32",
- "rcgen",
- "ring",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
- "tokio-rustls",
- "tracing",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "local-sandbox-vz"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "command-fds",
- "flate2",
- "local-sandbox-core",
- "local-sandbox-net",
- "local-sandbox-oci",
- "local-sandbox-scb",
- "rcgen",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "local-sandbox-win32"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "local-sandbox-windows"
-version = "0.1.0"
-dependencies = [
- "local-sandbox-core",
- "local-sandbox-net",
- "local-sandbox-oci",
- "local-sandbox-scb",
- "local-sandbox-win32",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "local-sandbox-xtask"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "command-fds",
- "flate2",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
-]
 
 [[package]]
 name = "lock_api"

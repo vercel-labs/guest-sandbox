@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/vz-runner
+        default: ghcr.io/vercel-labs/guest-sandbox/vz-runner
         type: string
       signing_mode:
         description: Code signing mode (developer-id requires Apple signing and notarization secrets)
@@ -40,7 +40,7 @@ jobs:
           fetch-depth: 0
       - name: Compute identity
         id: identity
-        working-directory: tools/local-sandbox-vz
+        working-directory: tools/guest-sandbox-vz
         run: |
           build_key=$(./build.sh --print-build-key)
           source_revision=$(git log -1 --format=%H -- .)
@@ -68,7 +68,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
       - name: Build runner binary
-        working-directory: tools/local-sandbox-vz
+        working-directory: tools/guest-sandbox-vz
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
@@ -79,10 +79,10 @@ jobs:
             --version "$VERSION" \
             --build-key "$BUILD_KEY" \
             --source-revision "$SOURCE_REVISION" \
-            --output "$PWD/dist/local-sandbox-vz-darwin-arm64"
+            --output "$PWD/dist/guest-sandbox-vz-darwin-arm64"
       - name: Sign and optionally notarize binary
         id: sign
-        working-directory: tools/local-sandbox-vz
+        working-directory: tools/guest-sandbox-vz
         env:
           SIGNING_MODE: ${{ inputs.signing_mode }}
           APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          binary="$PWD/dist/local-sandbox-vz-darwin-arm64"
+          binary="$PWD/dist/guest-sandbox-vz-darwin-arm64"
 
           has_any_secret=0
           missing_secrets=()
@@ -127,7 +127,7 @@ jobs:
             test "$(uname -m)" = arm64
             rcodesign_dir="$RUNNER_TEMP/rcodesign"
             signing_dir="$RUNNER_TEMP/apple-signing"
-            notary_zip="$RUNNER_TEMP/local-sandbox-vz-darwin-arm64.zip"
+            notary_zip="$RUNNER_TEMP/guest-sandbox-vz-darwin-arm64.zip"
             mkdir -p "$rcodesign_dir" "$signing_dir"
 
             curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
@@ -138,7 +138,7 @@ jobs:
             rcodesign_bin="$rcodesign_dir/rcodesign"
             "$rcodesign_bin" --version
 
-            cargo run --locked --manifest-path ../../Cargo.toml -p local-sandbox-xtask -- \
+            cargo run --locked --manifest-path ../../Cargo.toml -p guest-sandbox-xtask -- \
               prepare-apple-signing --signing-dir "$signing_dir"
 
             cert_info="$("$rcodesign_bin" analyze-certificate \
@@ -155,14 +155,14 @@ jobs:
 
             "$rcodesign_bin" sign \
               --for-notarization \
-              --binary-identifier com.vercel.local-sandbox-vz \
+              --binary-identifier com.vercel.guest-sandbox-vz \
               --entitlements-xml-file "$PWD/entitlements.plist" \
               --p12-file "$signing_dir/developer-id.p12" \
               --p12-password-file "$signing_dir/p12-password" \
               "$binary"
 
             /usr/bin/codesign --verify --strict \
-              -R '=identifier "com.vercel.local-sandbox-vz" and anchor apple generic and certificate leaf[subject.OU] = "JW6Y669B67"' \
+              -R '=identifier "com.vercel.guest-sandbox-vz" and anchor apple generic and certificate leaf[subject.OU] = "JW6Y669B67"' \
               "$binary"
             /usr/bin/codesign -d --entitlements - --xml "$binary" | grep -q "com.apple.security.virtualization" || {
               echo "::error::signed binary is missing com.apple.security.virtualization entitlement"
@@ -203,22 +203,22 @@ jobs:
       - name: Clean up temporary signing artifacts
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/apple-signing" "$RUNNER_TEMP/rcodesign" "$RUNNER_TEMP/local-sandbox-vz-darwin-arm64.zip"
+          rm -rf "$RUNNER_TEMP/apple-signing" "$RUNNER_TEMP/rcodesign" "$RUNNER_TEMP/guest-sandbox-vz-darwin-arm64.zip"
       - name: Verify --version-json and protocol tests
         id: verify_version
-        working-directory: tools/local-sandbox-vz
+        working-directory: tools/guest-sandbox-vz
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          binary="$PWD/dist/local-sandbox-vz-darwin-arm64"
+          binary="$PWD/dist/guest-sandbox-vz-darwin-arm64"
           chmod +x "$binary"
           version_json="$("$binary" --version-json)"
           echo "$version_json"
           protocol_version="$(
-            cargo run --locked -q --manifest-path ../../Cargo.toml -p local-sandbox-xtask -- \
+            cargo run --locked -q --manifest-path ../../Cargo.toml -p guest-sandbox-xtask -- \
               verify-vz-version \
               --version "$VERSION" \
               --build-key "$BUILD_KEY" \
@@ -226,13 +226,13 @@ jobs:
           )"
           echo "protocol_version=$protocol_version" >> "$GITHUB_OUTPUT"
           ./test.sh --binary "$binary"
-          shasum -a 256 "$binary" | awk '{print $1 "  local-sandbox-vz-darwin-arm64"}' \
-            > "$PWD/dist/local-sandbox-vz-darwin-arm64.sha256"
+          shasum -a 256 "$binary" | awk '{print $1 "  guest-sandbox-vz-darwin-arm64"}' \
+            > "$PWD/dist/guest-sandbox-vz-darwin-arm64.sha256"
       - name: Upload runner for publication job
         uses: actions/upload-artifact@v4
         with:
-          name: local-sandbox-vz-darwin-arm64
-          path: tools/local-sandbox-vz/dist/*
+          name: guest-sandbox-vz-darwin-arm64
+          path: tools/guest-sandbox-vz/dist/*
           if-no-files-found: error
 
   publish:
@@ -249,7 +249,7 @@ jobs:
           ref: main
           fetch-depth: 0
       - name: Verify main matches the planned runner build
-        working-directory: tools/local-sandbox-vz
+        working-directory: tools/guest-sandbox-vz
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
@@ -266,13 +266,13 @@ jobs:
       - name: Download runner artifact
         uses: actions/download-artifact@v4
         with:
-          name: local-sandbox-vz-darwin-arm64
+          name: guest-sandbox-vz-darwin-arm64
           path: dist
       - name: Validate artifact authority
         env:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/vz-runner"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/vz-runner"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
@@ -280,8 +280,8 @@ jobs:
       - name: Stage license and verify no unattributed Swift packages
         run: |
           set -euo pipefail
-          if [ -f tools/local-sandbox-vz/Package.swift ] || [ -f tools/local-sandbox-vz/Package.resolved ]; then
-            echo "::error::tools/local-sandbox-vz has SwiftPM dependencies; bundle third-party notices before publishing"
+          if [ -f tools/guest-sandbox-vz/Package.swift ] || [ -f tools/guest-sandbox-vz/Package.resolved ]; then
+            echo "::error::tools/guest-sandbox-vz has SwiftPM dependencies; bundle third-party notices before publishing"
             exit 1
           fi
           cp LICENSE dist/LICENSE
@@ -297,7 +297,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          arm64_sha=$(cut -d' ' -f1 dist/local-sandbox-vz-darwin-arm64.sha256)
+          arm64_sha=$(cut -d' ' -f1 dist/guest-sandbox-vz-darwin-arm64.sha256)
           license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
           jq -n \
             --arg repository "$OCI_REPOSITORY" \
@@ -318,7 +318,7 @@ jobs:
               signing: $signing,
               binaries: {
                 "darwin-arm64": {
-                  file: "local-sandbox-vz-darwin-arm64",
+                  file: "guest-sandbox-vz-darwin-arm64",
                   sha256: $arm64_sha
                 }
               },
@@ -344,13 +344,13 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.vz-runner.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.vz-runner.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
             --annotation "org.opencontainers.image.version=$VERSION" \
             --annotation "org.opencontainers.image.licenses=MIT" \
-            local-sandbox-vz-darwin-arm64:application/vnd.vercel.local-sandbox.vz-runner.binary.v1 \
-            vz-runner-manifest.json:application/vnd.vercel.local-sandbox.vz-runner.manifest.v1 \
+            guest-sandbox-vz-darwin-arm64:application/vnd.vercel.guest-sandbox.vz-runner.binary.v1 \
+            vz-runner-manifest.json:application/vnd.vercel.guest-sandbox.vz-runner.manifest.v1 \
             LICENSE:text/plain
           digest=$(oras manifest fetch --descriptor "$reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
@@ -361,7 +361,7 @@ jobs:
           mkdir verify
           oras pull "$DIGEST_REFERENCE" -o verify
           expected=$(jq -er '.binaries["darwin-arm64"].sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
-          actual=$(sha256sum verify/local-sandbox-vz-darwin-arm64 | cut -d' ' -f1)
+          actual=$(sha256sum verify/guest-sandbox-vz-darwin-arm64 | cut -d' ' -f1)
           test "$actual" = "$expected"
           expected_license=$(jq -er '.licenses.license.sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
           actual_license=$(sha256sum verify/LICENSE | cut -d' ' -f1)

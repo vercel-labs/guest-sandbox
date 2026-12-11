@@ -1,0 +1,687 @@
+//! Guest-agent wire protocol for local sandboxes.
+//!
+//! Messages are serialized as JSON frames prefixed by a four-byte big-endian
+//! length. The same protocol is used by the host-side sandbox provider and the
+//! guest-side sandbox agent.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Encodes bytes as standard padded base64 for `content_base64` fields.
+#[must_use]
+pub fn encode_base64(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD.encode(bytes)
+}
+
+/// Checks a `ReadFile` path. Rejects empty paths, NUL bytes, and any `..`
+/// segment split on either `/` or `\`.
+pub fn validate_read_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("path must not be empty");
+    }
+    if path.contains('\0') {
+        return Err("path must not contain NUL");
+    }
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err("path must not contain ..");
+    }
+    Ok(())
+}
+
+/// Maximum accepted frame payload size.
+pub const MAX_FRAME_SIZE_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Current guest-agent control protocol version.
+///
+/// Version 1 adds host-supplied command ids, a boot-scoped instance fence, and
+/// same-id replay semantics for `RunCommand`. Version 2 adds optional
+/// `RunCommand.timeout_ms`, `ReadFile`, and the file error codes.
+/// Version 4 combines persistent file/control operations with public trust bootstrap
+/// and explicit output-loss reporting. It does not alias either prior v2 schema.
+pub const AGENT_PROTOCOL_VERSION: u16 = 4;
+
+/// Minimum version supporting the combined privileged public-trust contract.
+pub const BROKER_TRUST_PROTOCOL_VERSION: u16 = 4;
+
+mod base64_serde {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        STANDARD.decode(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Request sent from the host provider to the guest agent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentRequest {
+    /// Start a command in the guest.
+    RunCommand {
+        /// Host-supplied command identifier. Older hosts omit it, in which
+        /// case the guest generates an identifier for compatibility.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cmd_id: Option<String>,
+        /// Guest-agent process identity against which this command was
+        /// dispatched. A different process must reject the request.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_instance_id: Option<String>,
+        /// Executable name or path.
+        cmd: String,
+        /// Command arguments.
+        args: Vec<String>,
+        /// Optional working directory.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Optional environment overrides.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+        /// Whether the command should continue running after the response.
+        /// Omitted means `false`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detached: Option<bool>,
+        /// Optional wall-clock limit. On expiry the guest sends SIGTERM to the
+        /// process group, then SIGKILL after 500ms, and reports exit code 124.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Fetch command status and output.
+    GetCommand {
+        /// Agent command identifier.
+        cmd_id: String,
+        /// Whether to wait for command completion before responding. Omitted
+        /// means `false`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wait: Option<bool>,
+    },
+    /// Kill a running command.
+    KillCommand {
+        /// Agent command identifier.
+        cmd_id: String,
+        /// Optional Unix signal number.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
+    },
+    /// Install only the public broker certificate through the privileged control path.
+    InstallTrust {
+        /// Current boot-scoped agent instance; a different instance rejects the request.
+        expected_instance_id: String,
+        /// Public PEM certificate. No private key is accepted or transferred.
+        ca_certificate_pem: String,
+    },
+    /// Write files into the guest filesystem.
+    WriteFiles {
+        /// Files to write.
+        files: Vec<AgentFileEntry>,
+    },
+    /// After `ConnectOk`, the connection becomes a raw TCP proxy.
+    Connect {
+        /// Guest loopback port to connect to.
+        port: u16,
+    },
+    /// Probe guest-agent readiness.
+    Ping,
+    /// Flush guest-side filesystem dirty pages before host snapshotting.
+    Sync,
+    /// Read a regular file from the guest filesystem.
+    ReadFile {
+        /// Absolute or sandbox-relative path. Must not contain NUL or `..`.
+        path: String,
+    },
+    /// Set the guest wall clock (`CLOCK_REALTIME`) to host UTC, e.g. after VM restore.
+    SetClock {
+        /// Whole seconds since the Unix epoch (non-negative).
+        unix_sec: i64,
+        /// Sub-second nanoseconds (`0..1_000_000_000`).
+        unix_nsec: u32,
+    },
+}
+
+/// File write entry transported over the guest-agent protocol.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentFileEntry {
+    /// Absolute or sandbox-relative path understood by the guest agent.
+    pub path: String,
+    /// File contents. Encoded as base64 in JSON.
+    #[serde(with = "base64_serde")]
+    pub content: Vec<u8>,
+    /// Optional Unix file mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+/// Response sent from the guest agent to the host provider.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentResponse {
+    /// Detached command has started.
+    CommandStarted {
+        /// Agent command identifier.
+        cmd_id: String,
+    },
+    /// Command status and captured output.
+    CommandOutput {
+        /// Agent command identifier.
+        cmd_id: String,
+        /// Captured stdout text.
+        stdout: String,
+        /// Captured stderr text.
+        stderr: String,
+        /// Process exit code when complete.
+        exit_code: Option<i32>,
+        /// Whether captured output lost any bytes or a reader failed.
+        #[serde(default)]
+        output_incomplete: bool,
+        /// Whether the command has finished.
+        done: bool,
+    },
+    /// Public broker trust is installed and the system trust store refreshed.
+    InstallTrustOk {
+        /// Guest path to the installed per-sandbox CA PEM (`NODE_EXTRA_CA_CERTS`).
+        /// Older agents omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_path: Option<String>,
+        /// Guest path to the combined root + sandbox CA bundle (`SSL_CERT_FILE`,
+        /// `REQUESTS_CA_BUNDLE`), present only when a base system or image CA
+        /// bundle existed. Older agents omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_path: Option<String>,
+    },
+    /// Files were written successfully.
+    WriteFilesOk,
+    /// Command kill request succeeded.
+    KillOk,
+    /// The connection can transition to raw TCP proxy mode.
+    ConnectOk,
+    /// Readiness probe succeeded.
+    Pong {
+        /// Boot-scoped guest-agent process identity. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<AgentIdentity>,
+    },
+    /// Guest-side filesystem flush completed.
+    SyncOk,
+    /// File contents, base64-encoded in JSON.
+    ReadFileOk {
+        /// Standard padded base64 of the file bytes.
+        content_base64: String,
+    },
+    /// Guest wall clock was updated.
+    SetClockOk,
+    /// Guest-agent operation failed.
+    Error {
+        /// Stable error code for host-side classification.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<AgentErrorCode>,
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+/// Boot-scoped identity for one guest-agent process instance.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentIdentity {
+    /// Random identity generated when the process starts.
+    pub instance_id: String,
+    /// Guest wall-clock time when the process started.
+    pub started_at_unix_ms: u64,
+    /// Guest-agent control protocol version. Older agents decode as version
+    /// zero and are not eligible for accepted-request replay.
+    #[serde(default)]
+    pub protocol_version: u16,
+}
+
+/// Stable guest-agent error code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentErrorCode {
+    /// The requested command id is unknown to the guest agent.
+    CommandNotFound,
+    /// The requested command id is already associated with another payload.
+    CommandIdConflict,
+    /// The guest accepted the command id but lost its execution outcome.
+    CommandStateLost,
+    /// The command targeted another guest-agent process instance.
+    AgentInstanceMismatch,
+    /// The requested file does not exist.
+    FileNotFound,
+    /// The requested file exceeds the read size cap.
+    FileTooLarge,
+    /// The request is malformed or targets a path the agent refuses to read.
+    InvalidRequest,
+}
+
+/// Error returned while reading or writing protocol frames.
+#[derive(Debug, Error)]
+pub enum FrameError {
+    /// Underlying IO error.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON serialization or deserialization error.
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Incoming frame exceeded the accepted size.
+    #[error("frame too large: {0} bytes")]
+    TooLarge(u32),
+}
+
+/// Write one length-prefixed JSON frame.
+pub async fn write_frame<W, T>(writer: &mut W, message: &T) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = serde_json::to_vec(message)?;
+    let len = u32::try_from(body.len()).map_err(|_| FrameError::TooLarge(u32::MAX))?;
+    if len > MAX_FRAME_SIZE_BYTES {
+        return Err(FrameError::TooLarge(len));
+    }
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read one length-prefixed JSON frame.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0_u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf);
+    if len > MAX_FRAME_SIZE_BYTES {
+        return Err(FrameError::TooLarge(len));
+    }
+
+    let mut body = vec![0_u8; len as usize];
+    reader.read_exact(&mut body).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn run_command_frame_round_trips() {
+        let request = AgentRequest::RunCommand {
+            cmd_id: Some("cmd-1".to_string()),
+            expected_instance_id: Some("agent-1".to_string()),
+            cmd: "echo".to_string(),
+            args: vec!["hello".to_string()],
+            cwd: Some("/tmp".to_string()),
+            env: None,
+            detached: None,
+            timeout_ms: None,
+        };
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (_client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, _server_writer) = tokio::io::split(server);
+        write_frame(&mut client_writer, &request).await.unwrap();
+        drop(client_writer);
+
+        let received: AgentRequest = read_frame(&mut server_reader).await.unwrap();
+        assert_eq!(received, request);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "type": "run_command",
+                "cmd_id": "cmd-1",
+                "expected_instance_id": "agent-1",
+                "cmd": "echo",
+                "args": ["hello"],
+                "cwd": "/tmp",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn command_output_frame_round_trips() {
+        let response = AgentResponse::CommandOutput {
+            cmd_id: "cmd-1".to_string(),
+            stdout: "out".to_string(),
+            stderr: "err".to_string(),
+            exit_code: Some(0),
+            output_incomplete: false,
+            done: true,
+        };
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (_client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, _server_writer) = tokio::io::split(server);
+        write_frame(&mut client_writer, &response).await.unwrap();
+        drop(client_writer);
+
+        let received: AgentResponse = read_frame(&mut server_reader).await.unwrap();
+        assert_eq!(received, response);
+    }
+
+    #[test]
+    fn command_state_lost_error_code_round_trips() {
+        let response = AgentResponse::Error {
+            code: Some(AgentErrorCode::CommandStateLost),
+            message: "command start state was lost".to_string(),
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+
+        assert_eq!(
+            encoded,
+            json!({
+                "type": "error",
+                "code": "command_state_lost",
+                "message": "command start state was lost",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentResponse>(encoded).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn pong_decodes_legacy_and_identity_frames() {
+        let legacy = serde_json::from_str::<AgentResponse>(r#"{"type":"pong"}"#).unwrap();
+        assert_eq!(legacy, AgentResponse::Pong { identity: None });
+
+        let legacy_identity = serde_json::from_str::<AgentResponse>(
+            r#"{"type":"pong","identity":{"instance_id":"legacy","started_at_unix_ms":1}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_identity,
+            AgentResponse::Pong {
+                identity: Some(AgentIdentity {
+                    protocol_version: 0,
+                    ..
+                })
+            }
+        ));
+
+        let identity = AgentIdentity {
+            instance_id: "agent-1".to_string(),
+            started_at_unix_ms: 42,
+            protocol_version: AGENT_PROTOCOL_VERSION,
+        };
+        let encoded = serde_json::to_string(&AgentResponse::Pong {
+            identity: Some(identity.clone()),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<AgentResponse>(&encoded).unwrap(),
+            AgentResponse::Pong {
+                identity: Some(identity)
+            }
+        );
+    }
+
+    #[test]
+    fn write_files_payload_uses_base64_json() {
+        let request = AgentRequest::WriteFiles {
+            files: vec![AgentFileEntry {
+                path: "/tmp/hello.txt".to_string(),
+                content: b"hello world".to_vec(),
+                mode: Some(0o644),
+            }],
+        };
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "type": "write_files",
+                "files": [{
+                    "path": "/tmp/hello.txt",
+                    "content": "aGVsbG8gd29ybGQ=",
+                    "mode": 420,
+                }]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_connect_kill_and_sync_messages_round_trip() {
+        let messages = [
+            AgentRequest::Ping,
+            AgentRequest::Connect { port: 3000 },
+            AgentRequest::KillCommand {
+                cmd_id: "cmd-1".to_string(),
+                signal: Some(15),
+            },
+            AgentRequest::Sync,
+        ];
+
+        for message in messages {
+            let (client, server) = tokio::io::duplex(4096);
+            let (_client_reader, mut client_writer) = tokio::io::split(client);
+            let (mut server_reader, _server_writer) = tokio::io::split(server);
+            write_frame(&mut client_writer, &message).await.unwrap();
+            drop(client_writer);
+
+            let received: AgentRequest = read_frame(&mut server_reader).await.unwrap();
+            assert_eq!(received, message);
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_too_large_is_rejected() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (_client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, _server_writer) = tokio::io::split(server);
+
+        client_writer
+            .write_all(&(MAX_FRAME_SIZE_BYTES + 1).to_be_bytes())
+            .await
+            .unwrap();
+        drop(client_writer);
+
+        let result: Result<AgentRequest, FrameError> = read_frame(&mut server_reader).await;
+        assert!(
+            matches!(result, Err(FrameError::TooLarge(size)) if size == MAX_FRAME_SIZE_BYTES + 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn write_frame_rejects_payload_over_max_size() {
+        let payload = "x".repeat(MAX_FRAME_SIZE_BYTES as usize);
+        let mut writer = tokio::io::sink();
+
+        let result = write_frame(&mut writer, &payload).await;
+
+        assert!(matches!(result, Err(FrameError::TooLarge(size)) if size > MAX_FRAME_SIZE_BYTES));
+    }
+
+    #[test]
+    fn optional_request_fields_omit_empty_defaults() {
+        let run = AgentRequest::RunCommand {
+            cmd_id: None,
+            expected_instance_id: None,
+            cmd: "true".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            env: None,
+            detached: None,
+            timeout_ms: None,
+        };
+        let get = AgentRequest::GetCommand {
+            cmd_id: "cmd-1".to_string(),
+            wait: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(run).unwrap(),
+            json!({
+                "type": "run_command",
+                "cmd": "true",
+                "args": [],
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(get).unwrap(),
+            json!({
+                "type": "get_command",
+                "cmd_id": "cmd-1",
+            })
+        );
+    }
+
+    #[test]
+    fn run_command_timeout_is_optional_and_absent_from_v1_frames() {
+        let legacy = serde_json::from_str::<AgentRequest>(
+            r#"{"type":"run_command","cmd":"true","args":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            AgentRequest::RunCommand {
+                timeout_ms: None,
+                ..
+            }
+        ));
+
+        let timed = AgentRequest::RunCommand {
+            cmd_id: None,
+            expected_instance_id: None,
+            cmd: "sleep".to_string(),
+            args: vec!["5".to_string()],
+            cwd: None,
+            env: None,
+            detached: None,
+            timeout_ms: Some(250),
+        };
+        assert_eq!(
+            serde_json::to_value(timed).unwrap(),
+            json!({
+                "type": "run_command",
+                "cmd": "sleep",
+                "args": ["5"],
+                "timeout_ms": 250,
+            })
+        );
+    }
+
+    #[test]
+    fn read_file_wire_shapes_are_stable() {
+        assert_eq!(
+            serde_json::to_value(AgentRequest::ReadFile {
+                path: "/a.txt".to_string(),
+            })
+            .unwrap(),
+            json!({"type": "read_file", "path": "/a.txt"})
+        );
+        assert_eq!(
+            serde_json::to_value(AgentResponse::ReadFileOk {
+                content_base64: encode_base64(b"hi"),
+            })
+            .unwrap(),
+            json!({"type": "read_file_ok", "content_base64": "aGk="})
+        );
+        assert_eq!(
+            serde_json::to_value(AgentErrorCode::FileTooLarge).unwrap(),
+            json!("file_too_large")
+        );
+    }
+
+    #[test]
+    fn validate_read_path_rejects_traversal_and_nul() {
+        for invalid in ["", "a\0b", "../x", "a/../b", "..\\escape", "a\\..\\b", ".."] {
+            assert!(validate_read_path(invalid).is_err(), "{invalid:?}");
+        }
+        for valid in ["/tmp/ok.txt", "dir/..x", "relative/file"] {
+            assert!(validate_read_path(valid).is_ok(), "{valid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_clock_wire_shapes_and_frame_round_trip() {
+        let request = AgentRequest::SetClock {
+            unix_sec: 1_765_000_000,
+            unix_nsec: 123_456_789,
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "type": "set_clock",
+                "unix_sec": 1_765_000_000_i64,
+                "unix_nsec": 123_456_789_u32,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(AgentResponse::SetClockOk).unwrap(),
+            json!({"type": "set_clock_ok"})
+        );
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server);
+
+        write_frame(&mut client_writer, &request).await.unwrap();
+        let received_request: AgentRequest = read_frame(&mut server_reader).await.unwrap();
+        assert_eq!(received_request, request);
+
+        write_frame(&mut server_writer, &AgentResponse::SetClockOk)
+            .await
+            .unwrap();
+        let received_response: AgentResponse = read_frame(&mut client_reader).await.unwrap();
+        assert_eq!(received_response, AgentResponse::SetClockOk);
+    }
+
+    #[test]
+    fn install_trust_ok_decodes_legacy_and_guarded_paths() {
+        let legacy =
+            serde_json::from_str::<AgentResponse>(r#"{"type":"install_trust_ok"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            AgentResponse::InstallTrustOk {
+                ca_path: None,
+                bundle_path: None,
+            }
+        );
+
+        let ca_only = AgentResponse::InstallTrustOk {
+            ca_path: Some("/run/guest-sandbox/ca.pem".to_string()),
+            bundle_path: None,
+        };
+        let encoded_ca_only = serde_json::to_value(&ca_only).unwrap();
+        assert_eq!(
+            encoded_ca_only,
+            json!({
+                "type": "install_trust_ok",
+                "ca_path": "/run/guest-sandbox/ca.pem",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentResponse>(encoded_ca_only).unwrap(),
+            ca_only
+        );
+
+        let with_bundle = AgentResponse::InstallTrustOk {
+            ca_path: Some("/run/guest-sandbox/ca.pem".to_string()),
+            bundle_path: Some("/run/guest-sandbox/ca-bundle.pem".to_string()),
+        };
+        let encoded_with_bundle = serde_json::to_value(&with_bundle).unwrap();
+        assert_eq!(
+            encoded_with_bundle,
+            json!({
+                "type": "install_trust_ok",
+                "ca_path": "/run/guest-sandbox/ca.pem",
+                "bundle_path": "/run/guest-sandbox/ca-bundle.pem",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentResponse>(encoded_with_bundle).unwrap(),
+            with_bundle
+        );
+    }
+}

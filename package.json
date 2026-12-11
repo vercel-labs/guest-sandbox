@@ -1,5 +1,5 @@
 {
-  "name": "local-sandbox-workspace",
+  "name": "guest-sandbox-workspace",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -16,8 +16,8 @@
     "format:toml:check": "taplo format --check Cargo.toml deny.toml rust-toolchain.toml rustfmt.toml \"crates/*/Cargo.toml\"",
     "format:text": "prettier --write . --ignore-unknown",
     "format:text:check": "prettier --check . --ignore-unknown",
-    "test": "node --test packages/local-sandbox-client/test/*.test.mjs",
-    "typecheck": "tsc -p packages/local-sandbox-client/tsconfig.json"
+    "test": "node --test packages/guest-sandbox-client/test/*.test.mjs",
+    "typecheck": "tsc -p packages/guest-sandbox-client/tsconfig.json"
   },
   "devDependencies": {
     "@taplo/cli": "0.7.0",

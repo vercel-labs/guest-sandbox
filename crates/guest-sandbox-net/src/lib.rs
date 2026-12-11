@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Pure-Rust in-process `smoltcp` network stack, egress policy enforcement,
+//! and `ScbProxy` integration for `guest-sandbox`.
+
+pub mod egress;
+pub mod error;
+pub mod manager;
+pub mod network;
+pub mod policy;
+
+pub use error::{NetError, NetResult};
+pub use manager::{
+    SmoltcpNetworkConfig, SmoltcpNetworkManager, SmoltcpNetworkSession, SmoltcpTransportMode,
+    DEFAULT_VSOCK_FRAMES_PORT, DEFAULT_VSOCK_SOCKET_NAME,
+};
+pub use network::{FrameTap, NetBackend, NetOptions, VsockFrameTap, VSOCK_MAX_FRAME_LEN};
+pub use policy::{
+    PolicyMode, PolicySnapshot, PolicyStore, PolicySummary, ServiceRoute, ServiceSnapshot,
+    ServiceSpec, ServiceStore, ServiceSummary, SubnetSet,
+};

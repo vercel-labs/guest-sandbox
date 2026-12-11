@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/runtime-node24
+        default: ghcr.io/vercel-labs/guest-sandbox/runtime-node24
         type: string
       disk_size_gib:
         description: Sparse ext4 root disk size in GiB
@@ -51,7 +51,7 @@ jobs:
               docker/runtime-node24.Dockerfile \
               .github/workflows/runtime-image-ghcr.yml \
               scripts/collect-runtime-node24-source.sh \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-xtask \
               -type f -print0 \
               | LC_ALL=C sort -z \
               | xargs -0 sha256sum
@@ -61,7 +61,7 @@ jobs:
             docker/runtime-node24.Dockerfile \
             .github/workflows/runtime-image-ghcr.yml \
             scripts/collect-runtime-node24-source.sh \
-            crates/local-sandbox-xtask)
+            crates/guest-sandbox-xtask)
           {
             echo "build_key=node24-${combined_hash:0:16}"
             echo "recipe_sha256=$recipe_sha256"
@@ -148,12 +148,12 @@ jobs:
           # Embed finalized build-key SOURCE.txt into the ext4 rootfs and stage
           # lightweight per-arch compliance manifests alongside the runtime disk artifact.
           sudo install -m 0644 -o 0 -g 0 work/SOURCE.txt \
-            work/rootfs/usr/share/licenses/local-sandbox/SOURCE.txt
+            work/rootfs/usr/share/licenses/guest-sandbox/SOURCE.txt
           cp source-dist/LICENSES.txt "dist/LICENSES-${TARGET_ARCH}.txt"
           cp source-dist/PACKAGES.tsv "dist/PACKAGES-${TARGET_ARCH}.tsv"
 
-          sudo install -d -m 0755 -o 0 -g 0 work/rootfs/etc/local-sandbox
-          cat <<'JSON' | sudo tee work/rootfs/etc/local-sandbox/oci-config.json >/dev/null
+          sudo install -d -m 0755 -o 0 -g 0 work/rootfs/etc/guest-sandbox
+          cat <<'JSON' | sudo tee work/rootfs/etc/guest-sandbox/oci-config.json >/dev/null
           {
             "user": "vercel-sandbox",
             "working_dir": "/vercel/sandbox",
@@ -162,8 +162,8 @@ jobs:
             ]
           }
           JSON
-          sudo chmod 0644 work/rootfs/etc/local-sandbox/oci-config.json
-          sudo chown 0:0 work/rootfs/etc/local-sandbox/oci-config.json
+          sudo chmod 0644 work/rootfs/etc/guest-sandbox/oci-config.json
+          sudo chown 0:0 work/rootfs/etc/guest-sandbox/oci-config.json
 
           sudo_stat="$(sudo stat -c '%a %u:%g' work/rootfs/usr/bin/sudo)"
           echo "sudo stat: $sudo_stat"
@@ -191,17 +191,17 @@ jobs:
 
           img="dist/node24-${TARGET_ARCH}.ext4"
           truncate -s "${DISK_SIZE_GIB}G" "$img"
-          sudo mke2fs -t ext4 -d work/rootfs -L local-sandbox -F "$img"
+          sudo mke2fs -t ext4 -d work/rootfs -L guest-sandbox -F "$img"
           sudo chown "$(id -u):$(id -g)" "$img"
           e2fsck -fn "$img"
 
-          cargo run --locked -p local-sandbox-xtask -- verify-ext4 "$img"
+          cargo run --locked -p guest-sandbox-xtask -- verify-ext4 "$img"
           debugfs -R "stat /usr/bin/sudo" "$img"
-          debugfs -R "cat /etc/local-sandbox/oci-config.json" "$img" >/dev/null
-          debugfs -R "cat /usr/share/licenses/local-sandbox/PACKAGES.tsv" "$img" >/dev/null
-          debugfs -R "cat /usr/share/licenses/local-sandbox/SOURCE.txt" "$img" >/dev/null
-          debugfs -R "cat /usr/share/licenses/local-sandbox/THIRD_PARTY_NOTICES.txt" "$img" >/dev/null
-          debugfs -R "cat /usr/share/licenses/local-sandbox/nodejs/LICENSE" "$img" >/dev/null
+          debugfs -R "cat /etc/guest-sandbox/oci-config.json" "$img" >/dev/null
+          debugfs -R "cat /usr/share/licenses/guest-sandbox/PACKAGES.tsv" "$img" >/dev/null
+          debugfs -R "cat /usr/share/licenses/guest-sandbox/SOURCE.txt" "$img" >/dev/null
+          debugfs -R "cat /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt" "$img" >/dev/null
+          debugfs -R "cat /usr/share/licenses/guest-sandbox/nodejs/LICENSE" "$img" >/dev/null
 
           sha256sum "$img" | cut -d' ' -f1 > "${img}.sha256"
           stat -c '%s' "$img" > "${img}.size"
@@ -251,7 +251,7 @@ jobs:
               docker/runtime-node24.Dockerfile \
               .github/workflows/runtime-image-ghcr.yml \
               scripts/collect-runtime-node24-source.sh \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-xtask \
               -type f -print0 \
               | LC_ALL=C sort -z \
               | xargs -0 sha256sum
@@ -262,7 +262,7 @@ jobs:
             docker/runtime-node24.Dockerfile \
             .github/workflows/runtime-image-ghcr.yml \
             scripts/collect-runtime-node24-source.sh \
-            crates/local-sandbox-xtask)
+            crates/guest-sandbox-xtask)
           if [ "$BUILD_KEY" != "$main_build_key" ] || \
             [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
             echo "::error::planned node24 runtime build does not match current main; rerun the workflow from main"
@@ -302,12 +302,12 @@ jobs:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
           set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/runtime-node24"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/runtime-node24"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
           fi
-          source_repository="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/runtime-node24-source"
+          source_repository="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/runtime-node24-source"
           echo "SOURCE_OCI_REPOSITORY=$source_repository" >> "$GITHUB_ENV"
       - name: Merge multi-arch Corresponding Source archives
         env:
@@ -326,7 +326,7 @@ jobs:
           done
 
           mkdir -p source-dist
-          cargo run --locked -p local-sandbox-xtask -- merge-runtime-sources \
+          cargo run --locked -p guest-sandbox-xtask -- merge-runtime-sources \
             --arm64-dir source-arm64 \
             --x86-64-dir source-x86_64 \
             --output-dir source-dist \
@@ -356,22 +356,22 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           source_reference="$SOURCE_OCI_REPOSITORY:$BUILD_KEY"
           oras push "$source_reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.runtime-source.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.runtime-source.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.description=Complete Corresponding Source archive for multi-arch local-sandbox runtime-node24 ($BUILD_KEY)" \
-            --annotation "com.vercel.local-sandbox.build-key=$BUILD_KEY" \
-            "al2023-srpms.tar:application/vnd.vercel.local-sandbox.runtime-source.srpms.v1+tar" \
-            "${node_tarball}:application/vnd.vercel.local-sandbox.runtime-source.nodejs.v1+tar.xz" \
-            "${node_shasums}:application/vnd.vercel.local-sandbox.runtime-source.shasums.v1+txt" \
-            "PACKAGES-arm64.tsv:application/vnd.vercel.local-sandbox.runtime-source.packages.v1+tsv" \
-            "PACKAGES-x86_64.tsv:application/vnd.vercel.local-sandbox.runtime-source.packages.v1+tsv" \
-            "LICENSES-arm64.txt:application/vnd.vercel.local-sandbox.runtime-source.licenses.v1+txt" \
-            "LICENSES-x86_64.txt:application/vnd.vercel.local-sandbox.runtime-source.licenses.v1+txt" \
-            "MANIFEST-arm64.json:application/vnd.vercel.local-sandbox.runtime-source.manifest.v1+json" \
-            "MANIFEST-x86_64.json:application/vnd.vercel.local-sandbox.runtime-source.manifest.v1+json" \
-            "SHA256SUMS:application/vnd.vercel.local-sandbox.runtime-source.checksums.v1+txt" \
-            "MANIFEST.json:application/vnd.vercel.local-sandbox.runtime-source.manifest.v1+json"
+            --annotation "org.opencontainers.image.description=Complete Corresponding Source archive for multi-arch guest-sandbox runtime-node24 ($BUILD_KEY)" \
+            --annotation "com.vercel.guest-sandbox.build-key=$BUILD_KEY" \
+            "al2023-srpms.tar:application/vnd.vercel.guest-sandbox.runtime-source.srpms.v1+tar" \
+            "${node_tarball}:application/vnd.vercel.guest-sandbox.runtime-source.nodejs.v1+tar.xz" \
+            "${node_shasums}:application/vnd.vercel.guest-sandbox.runtime-source.shasums.v1+txt" \
+            "PACKAGES-arm64.tsv:application/vnd.vercel.guest-sandbox.runtime-source.packages.v1+tsv" \
+            "PACKAGES-x86_64.tsv:application/vnd.vercel.guest-sandbox.runtime-source.packages.v1+tsv" \
+            "LICENSES-arm64.txt:application/vnd.vercel.guest-sandbox.runtime-source.licenses.v1+txt" \
+            "LICENSES-x86_64.txt:application/vnd.vercel.guest-sandbox.runtime-source.licenses.v1+txt" \
+            "MANIFEST-arm64.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json" \
+            "MANIFEST-x86_64.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json" \
+            "SHA256SUMS:application/vnd.vercel.guest-sandbox.runtime-source.checksums.v1+txt" \
+            "MANIFEST.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json"
           source_digest=$(oras manifest fetch --descriptor "$source_reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
           {
@@ -419,7 +419,7 @@ jobs:
           node_shasums_sha=$(jq -er '.nodejs.shasums_sha256' source-dist/MANIFEST.json)
 
           cat > dist/SOURCE.txt <<EOF
-          Complete Corresponding Source for local-sandbox runtime-node24 (arm64 + x86_64)
+          Complete Corresponding Source for guest-sandbox runtime-node24 (arm64 + x86_64)
           ===============================================================================
 
           Runtime build key:           $BUILD_KEY
@@ -519,7 +519,7 @@ jobs:
                 source_sha256: $node_source_sha
               },
               licenses: {
-                embedded_dir: "/usr/share/licenses/local-sandbox",
+                embedded_dir: "/usr/share/licenses/guest-sandbox",
                 arm64: {
                   licenses_file: "LICENSES-arm64.txt",
                   licenses_sha256: $arm_licenses_sha,
@@ -556,19 +556,19 @@ jobs:
           set -euo pipefail
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.runtime-image.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.runtime-image.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "com.vercel.local-sandbox.build-key=$BUILD_KEY" \
-            --annotation "com.vercel.local-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
-            node24-arm64.ext4.zst:application/vnd.vercel.local-sandbox.runtime-image.disk.v1+zstd \
-            node24-x86_64.ext4.zst:application/vnd.vercel.local-sandbox.runtime-image.disk.v1+zstd \
-            runtime-node24-manifest.json:application/vnd.vercel.local-sandbox.runtime-image.manifest.v1 \
-            LICENSES-arm64.txt:application/vnd.vercel.local-sandbox.runtime-image.licenses.v1+txt \
-            LICENSES-x86_64.txt:application/vnd.vercel.local-sandbox.runtime-image.licenses.v1+txt \
-            PACKAGES-arm64.tsv:application/vnd.vercel.local-sandbox.runtime-image.packages.v1+tsv \
-            PACKAGES-x86_64.tsv:application/vnd.vercel.local-sandbox.runtime-image.packages.v1+tsv \
-            SOURCE.txt:application/vnd.vercel.local-sandbox.runtime-image.source.v1+txt
+            --annotation "com.vercel.guest-sandbox.build-key=$BUILD_KEY" \
+            --annotation "com.vercel.guest-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
+            node24-arm64.ext4.zst:application/vnd.vercel.guest-sandbox.runtime-image.disk.v1+zstd \
+            node24-x86_64.ext4.zst:application/vnd.vercel.guest-sandbox.runtime-image.disk.v1+zstd \
+            runtime-node24-manifest.json:application/vnd.vercel.guest-sandbox.runtime-image.manifest.v1 \
+            LICENSES-arm64.txt:application/vnd.vercel.guest-sandbox.runtime-image.licenses.v1+txt \
+            LICENSES-x86_64.txt:application/vnd.vercel.guest-sandbox.runtime-image.licenses.v1+txt \
+            PACKAGES-arm64.tsv:application/vnd.vercel.guest-sandbox.runtime-image.packages.v1+tsv \
+            PACKAGES-x86_64.tsv:application/vnd.vercel.guest-sandbox.runtime-image.packages.v1+tsv \
+            SOURCE.txt:application/vnd.vercel.guest-sandbox.runtime-image.source.v1+txt
           digest=$(oras manifest fetch --descriptor "$reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
           echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
@@ -607,7 +607,7 @@ jobs:
           grep -Fq "$SOURCE_DIGEST_REFERENCE" verify/SOURCE.txt
 
           annotated_source_ref=$(oras manifest fetch "$DIGEST_REFERENCE" | \
-            jq -er '.annotations["com.vercel.local-sandbox.corresponding-source"]')
+            jq -er '.annotations["com.vercel.guest-sandbox.corresponding-source"]')
           test "$annotated_source_ref" = "$SOURCE_DIGEST_REFERENCE"
 
           lock_snippet=$(jq \

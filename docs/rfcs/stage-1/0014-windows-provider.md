@@ -6,7 +6,7 @@ Updated: 2026-12-10
 
 ## Summary
 
-`local-sandbox` should support hardware-virtualized microVM sandboxes natively
+`guest-sandbox` should support hardware-virtualized microVM sandboxes natively
 on Windows 11 (`windows-x86_64` in Phase 1, with Windows 10 1803+ best-effort
 and arch-neutral code ready for `windows-arm64` once bare-metal hardware is
 available) using Microsoft's MIT-licensed OpenVMM (`microsoft/openvmm`) on the
@@ -16,12 +16,12 @@ runtime.
 
 RFC 0011 and RFC 0013 already shaped our guest and host around a minimal,
 portable contract: direct Linux kernel boot (`vmlinux` and an initramfs
-carrying `local-sandbox-guest-agent` as PID 1), a pure OCI `ext4` root disk
+carrying `guest-sandbox-guest-agent` as PID 1), a pure OCI `ext4` root disk
 formatted inside the guest, an in-process Rust network stack
-(`local-sandbox-net`) enforcing RFC 0010 Stage A/B egress policy and RFC 0012
+(`guest-sandbox-net`) enforcing RFC 0010 Stage A/B egress policy and RFC 0012
 Sandbox Credential Binding (SCB), and Firecracker-style hybrid `virtio-vsock`
 carrying control RPCs, Layer-2 `eth0` Ethernet frames, and streamed OCI layer
-unpacking over host Unix domain sockets. Meanwhile, `local-sandbox-daemon`
+unpacking over host Unix domain sockets. Meanwhile, `guest-sandbox-daemon`
 already serves callers over localhost HTTP (`127.0.0.1`), so the daemon API
 itself needs no Windows-specific IPC protocol.
 
@@ -43,7 +43,7 @@ WHP hardware is validated.
 
 ## Motivation
 
-`local-sandbox` now boots hardware-virtualized Linux microVMs on Apple Silicon
+`guest-sandbox` now boots hardware-virtualized Linux microVMs on Apple Silicon
 macOS (RFC 0011) and Linux KVM (RFC 0013). Windows is the remaining desktop
 platform, and downstream work in `maintainer` is already adding a native
 Windows host runtime ready for a native Windows microVM backend.
@@ -82,7 +82,7 @@ while staying brutally minimal in Phase 1.
 
 From the perspective of a developer, an SDK caller, or a native Windows host
 like `maintainer`, a Windows sandbox behaves like a macOS or Linux sandbox.
-`local-sandbox-daemon.exe` serves the same `/v2/sandboxes` HTTP API on
+`guest-sandbox-daemon.exe` serves the same `/v2/sandboxes` HTTP API on
 `127.0.0.1`, enforces the same RFC 0010 egress policies and RFC 0012 SCB grants
 in native Windows process memory, and boots the same Amazon Linux 2023 `node24`
 rootfs (or any `linux/amd64` OCI image) without Administrator privileges at
@@ -90,7 +90,7 @@ runtime.
 
 ```mermaid
 flowchart LR
-    Daemon["local-sandbox-daemon.exe (Windows native)<br/>ManagedSandboxProvider + local-sandbox-net (smoltcp) + local-sandbox-scb"]
+    Daemon["guest-sandbox-daemon.exe (Windows native)<br/>ManagedSandboxProvider + guest-sandbox-net (smoltcp) + guest-sandbox-scb"]
     VMM["openvmm.exe (1 per VM, unprivileged)<br/>WinHvPlatform.dll (L1 WHP) + virtio-blk + virtio-vsock (no host NIC)"]
     VM["Linux 6.18 microVM (x86_64)<br/>PID 1 guest-agent + eth0 (IFF_TAP) + pure OCI ext4"]
 
@@ -111,8 +111,8 @@ Administrator command and a reboot.
 
 Following the exact unprivileged model established for Linux in RFC 0013 (where
 `doctor` prints `sudo usermod -aG kvm "$USER"` rather than wrapping `sudo`),
-both `local-sandbox-daemon.exe` and `local-sandbox.exe` stay strictly
-unprivileged at all times. Running `local-sandbox doctor` probes whether
+both `guest-sandbox-daemon.exe` and `guest-sandbox.exe` stay strictly
+unprivileged at all times. Running `guest-sandbox doctor` probes whether
 unprivileged WHP partitions can actually be created, checks firmware
 virtualization if no hypervisor is running, verifies cached runtime artifacts,
 and checks whether sandbox storage supports NTFS sparse files. When
@@ -125,9 +125,9 @@ Once WHP is enabled, Windows reuses the exact guest contract established by RFC
 0011 and RFC 0013. OpenVMM boots our existing Linux kernel and initramfs with a
 single `virtio-blk` disk and a single `virtio-vsock` device—attaching no host
 NIC, no Hyper-V virtual switch, and no Wintun or TAP kernel driver. Inside the
-microVM, PID 1 (`local-sandbox-guest-agent`) creates a standard Layer-2 `eth0`
+microVM, PID 1 (`guest-sandbox-guest-agent`) creates a standard Layer-2 `eth0`
 interface and bridges Ethernet frames over `virtio-vsock` into our in-process
-`local-sandbox-net` stack on Windows. Outbound requests pass through our
+`guest-sandbox-net` stack on Windows. Outbound requests pass through our
 existing `smoltcp` TCP/IP stack, Stage A/B egress filtering, and SCB credential
 substitution in native Windows memory, triggering no Windows Firewall prompts
 for guest egress or localhost port forwards.
@@ -144,7 +144,7 @@ In Phase 1, stopping a Windows sandbox flushes the guest `ext4` filesystem via
 preserving the disk across restarts (`persistent: true`). Production Vercel
 Sandbox (`@vercel/sandbox`) persists the filesystem only (`persistent: true`),
 while `persistent: "processes"` (`SandboxFeature::ProcessPersistence`) is a
-`local-sandbox`-only extension—so Phase 1 already gives Windows full
+`guest-sandbox`-only extension—so Phase 1 already gives Windows full
 persistence parity with both production Vercel Sandbox and `maintainer`
 (mirroring RFC 0013's Phase 1 Linux rollout). Callers that explicitly request
 `persistent: "processes"` receive the standard unsupported-capability error
@@ -158,7 +158,7 @@ This RFC draws a strict ownership line: Windows owns L1 hardware virtualization
 (`WinHvPlatform.dll`), atomic process-tree teardown (Job Objects), sparse disk
 storage (NTFS), and local IPC confinement (NTFS DACLs + `AF_UNIX`). OpenVMM
 owns the user-mode VMM loop, Linux direct kernel loader, `virtio-blk`, and
-hybrid `virtio-vsock` relay. `local-sandbox` owns the HTTP daemon API,
+hybrid `virtio-vsock` relay. `guest-sandbox` owns the HTTP daemon API,
 `smoltcp` egress and SCB proxy, OCI unpacking, sparse disk lifecycle, and
 `doctor` diagnostics. Cross-architecture emulation, Hyper-V vSwitch or Wintun
 drivers, ReFS block cloning, UAC elevation wrappers, and WSL2 nested-VM
@@ -184,32 +184,32 @@ On Windows, the daemon advertises its provider identity through
   `persistent: "processes"` requests with
   `SandboxError::unsupported("persistent_processes")`)
 
-Both host executables—`local-sandbox-daemon.exe` (serving `/v2/sandboxes` on
+Both host executables—`guest-sandbox-daemon.exe` (serving `/v2/sandboxes` on
 `127.0.0.1:0` with bearer-token auth and `--instance-dir`) and
-`local-sandbox.exe` (`health`, `doctor`, `capabilities`, `runtime`, `image`,
+`guest-sandbox.exe` (`health`, `doctor`, `capabilities`, `runtime`, `image`,
 `runtime-image`, `grants`)—remain strictly unprivileged. If an application
 manifest is embedded, it sets both `asInvoker` and `longPathAware`.
 
 Runtime overrides mirror RFC 0013: Windows reuses `--vmm-binary` and
-`LOCAL_SANDBOX_VMM_BINARY` to override the cached `openvmm.exe` path, extends
-`RuntimeComponent` (`local-sandbox runtime pull`) with `Openvmm`, and honors
-the existing `LOCAL_SANDBOX_ROOT_DIR` and `--instance-dir` storage overrides
-(defaulting to `%LOCALAPPDATA%\local-sandbox`).
+`GUEST_SANDBOX_VMM_BINARY` to override the cached `openvmm.exe` path, extends
+`RuntimeComponent` (`guest-sandbox runtime pull`) with `Openvmm`, and honors
+the existing `GUEST_SANDBOX_ROOT_DIR` and `--instance-dir` storage overrides
+(defaulting to `%LOCALAPPDATA%\guest-sandbox`).
 
 ### Workspace portability, `unsafe_code` quarantine, and existing bugs to fix
 
 The workspace root `Cargo.toml` enforces `unsafe_code = "forbid"` across every
-shared crate (`local-sandbox-core`, `local-sandbox-net`, `local-sandbox-oci`,
-`local-sandbox-scb`, `local-sandbox-daemon`, and `local-sandbox-cli`), with
-`local-sandbox-linux` narrowly setting `unsafe_code = "deny"` and per-call
+shared crate (`guest-sandbox-core`, `guest-sandbox-net`, `guest-sandbox-oci`,
+`guest-sandbox-scb`, `guest-sandbox-daemon`, and `guest-sandbox-cli`), with
+`guest-sandbox-linux` narrowly setting `unsafe_code = "deny"` and per-call
 `#[allow(unsafe_code)]`.
 
-Because `local-sandbox-scb` sits below `local-sandbox-core` and both
-`local-sandbox-scb` and `local-sandbox-net` enforce `#![forbid(unsafe_code)]`,
+Because `guest-sandbox-scb` sits below `guest-sandbox-core` and both
+`guest-sandbox-scb` and `guest-sandbox-net` enforce `#![forbid(unsafe_code)]`,
 cross-crate Win32 FFI is quarantined behind safe, `OwnedHandle`-based Rust
 wrappers (`windows-sys`) in a tiny `[target.'cfg(windows)'.dependencies]`-only
-leaf crate, `crates/local-sandbox-win32` (`unsafe_code = "deny"` with explicit
-per-call `// SAFETY:` comments). `local-sandbox-win32` is strictly bounded to
+leaf crate, `crates/guest-sandbox-win32` (`unsafe_code = "deny"` with explicit
+per-call `// SAFETY:` comments). `guest-sandbox-win32` is strictly bounded to
 **four cross-crate primitives**:
 
 1. Handle-based owner-only NTFS DACL creation/verification and reparse-point
@@ -228,35 +228,35 @@ SYNCHRONIZE, FALSE, pid)` + `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`,
 
 Provider-private Win32 FFI—dynamic loading of `WinHvPlatform.dll` /
 `WHvCreatePartition` probing and atomic VM process spawning with Job
-Objects—stays inside `crates/local-sandbox-windows` (`unsafe_code = "deny"`),
-never bloating `local-sandbox-win32`. macOS and Linux builds never compile
+Objects—stays inside `crates/guest-sandbox-windows` (`unsafe_code = "deny"`),
+never bloating `guest-sandbox-win32`. macOS and Linux builds never compile
 either crate.
 
 Compiling and running the shared workspace cleanly on `x86_64-pc-windows-msvc`
 requires fixing concrete Unix assumptions and latent Windows bugs audited in
 HEAD (`3fd859e`):
 
-- **Decouple provider crates and remove `fs2`.** Today `local-sandbox-cli` and
-  `local-sandbox-daemon` unconditionally depend on `local-sandbox-vz`,
-  `local-sandbox-linux`, and `libc` (and `local-sandbox-net` unconditionally
-  depends on `libc`), while `local-sandbox-cli` bounces six `local-sandbox-oci`
-  types through `local-sandbox-vz`. Phase 1 hoists shared default-dir, `ext4`,
-  and env constants into `local-sandbox-core` and `local-sandbox-oci`,
-  target-gates `local-sandbox-{vz,linux,windows}`, `libc`, and
+- **Decouple provider crates and remove `fs2`.** Today `guest-sandbox-cli` and
+  `guest-sandbox-daemon` unconditionally depend on `guest-sandbox-vz`,
+  `guest-sandbox-linux`, and `libc` (and `guest-sandbox-net` unconditionally
+  depends on `libc`), while `guest-sandbox-cli` bounces six `guest-sandbox-oci`
+  types through `guest-sandbox-vz`. Phase 1 hoists shared default-dir, `ext4`,
+  and env constants into `guest-sandbox-core` and `guest-sandbox-oci`,
+  target-gates `guest-sandbox-{vz,linux,windows}`, `libc`, and
   `daemon/src/{vz_runtime,linux_runtime}.rs`, and deletes the unmaintained
   `fs2 0.4.3` crate across the workspace in favor of Rust 1.89+ stdlib
   `File::lock` / `try_lock` (already used in `disk.rs:964` under our Rust 1.95
   MSRV).
 - **Retire silent `#[cfg(not(unix))]` runtime stubs.** Move `rcgen` and
   `tokio-rustls` out of `[target.'cfg(unix)'.dependencies]` in
-  `local-sandbox-core/Cargo.toml`, and lift the `#[cfg(unix)]` gates on
+  `guest-sandbox-core/Cargo.toml`, and lift the `#[cfg(unix)]` gates on
   `AgentPortProxy` (which currently degrades to `FakePortProxy`),
   `AgentSocketHandle::connect` / `ProtocolAgent`, `host_process_definitely_dead`
   (currently returning `false`, breaking recovery and orphan pruning), and
   `SmoltcpNetworkManager` / `VsockFrameTap` / `FrameTap` / `stack::run_reactor`
-  in `local-sandbox-net` (leaving only `NetFdTap` / `SocketPair` / `vm_net_fd`
+  in `guest-sandbox-net` (leaving only `NetFdTap` / `SocketPair` / `vm_net_fd`
   Unix-only). Add Windows console shutdown handlers (`ctrl_break`,
-  `ctrl_close`, `ctrl_shutdown`) in `local-sandbox-daemon/src/main.rs`.
+  `ctrl_close`, `ctrl_shutdown`) in `guest-sandbox-daemon/src/main.rs`.
 - **Fix verified Windows file-sync, rename, and path bugs.**
   - `egress/ca.rs:876-894` (`sync_dir`) unconditionally calls
     `File::open(dir)?.sync_all()`, and `disk.rs:977-981` (`sync_path`) calls
@@ -280,7 +280,7 @@ HEAD (`3fd859e`):
     `Path::canonicalize()` (`daemon/src/lib.rs`, `cli/src/main.rs`,
     `net/src/manager.rs`) so verbatim paths never leak into `runtime.json`,
     Winsock, or OpenVMM CLI arguments.
-- **`local-sandbox-oci` Windows fixes.** Accept Windows in `host_target_for`,
+- **`guest-sandbox-oci` Windows fixes.** Accept Windows in `host_target_for`,
   replace `#[cfg(target_os = "macos")]` / `not(macos)` fallthroughs in
   `RuntimeComponent` (`ALL`, `default_for_target`, `status`), set
   `FSCTL_SET_SPARSE` before `set_len` in `sparse.rs:179-181`, check
@@ -290,7 +290,7 @@ HEAD (`3fd859e`):
 
 ### OpenVMM invocation, direct boot, and lifecycle
 
-For each running microVM, `local-sandbox-windows` spawns a dedicated
+For each running microVM, `guest-sandbox-windows` spawns a dedicated
 `openvmm.exe` process atomically bound to a per-VM Windows Job Object
 (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) using `CreateProcessW` with
 `STARTUPINFOEXW` (`PROC_THREAD_ATTRIBUTE_JOB_LIST` +
@@ -298,7 +298,7 @@ For each running microVM, `local-sandbox-windows` spawns a dedicated
 assignment eliminates the spawn-to-assign race of `Command::spawn()` +
 `AssignProcessToJobObject`, prevents unintended handle inheritance, suppresses
 console flashes under GUI/IDE hosts, and guarantees zero orphaned `openvmm.exe`
-processes if `local-sandbox-daemon.exe` crashes.
+processes if `guest-sandbox-daemon.exe` crashes.
 
 OpenVMM's direct Linux loader (`vm/loader/src/linux.rs`) loads our existing
 GHCR static ELF `vmlinux-x86_64` binary without UEFI firmware (and
@@ -309,8 +309,8 @@ Phase 1 launch topology—running with zero `--hv`, zero VMBus, and zero UEFI:
 - `--single-process` so OpenVMM runs as a single process inside the per-VM Job
   Object rather than spawning a secondary mesh worker process.
 - Direct Linux boot with `-k <vmlinux-x86_64>`, `-r <initrd-x86_64.cpio.gz>`,
-  and `-c` (`console=ttyS0 8250.nr_uarts=1 panic=1 local_sandbox.rosetta=0
-local_sandbox.net=vsock:1025 local_sandbox.hostname=sbx-<short_id>`, omitting
+  and `-c` (`console=ttyS0 8250.nr_uarts=1 panic=1 guest_sandbox.rosetta=0
+guest_sandbox.net=vsock:1025 guest_sandbox.hostname=sbx-<short_id>`, omitting
   Firecracker's `pci=off` so Kata 6.18.62's compiled-in `CONFIG_VIRTIO_PCI`
   enumerates PCIe devices).
 - `-p <vcpus>` and `-m <mib>M`.
@@ -327,7 +327,7 @@ local_sandbox.net=vsock:1025 local_sandbox.hostname=sbx-<short_id>`, omitting
 - No `--net`, no `--kernel-vmnic`, no `--hv`/VMBus, and no graphics or UEFI
   devices.
 
-For stopping a running sandbox in Phase 1, `local-sandbox-windows` follows the
+For stopping a running sandbox in Phase 1, `guest-sandbox-windows` follows the
 exact layering of RFC 0013: `ManagedSandboxProvider::stop` (`engine.rs:632-641`)
 already flushes the guest `ext4` filesystem via `AgentRequest::Sync` before
 invoking `ProcessSpawner::stop` (there is no guest-agent shutdown RPC in
@@ -366,7 +366,7 @@ and secure:
    (already in `Cargo.lock`, with safe Windows `Domain::UNIX` +
    `SockAddr::unix` + `set_no_inherit`) inside **`async-io`** (`polling`/wepoll
    readiness) behind one concrete
-   `local_sandbox_core::runtime::local_socket::{LocalStream, LocalListener}`
+   `guest_sandbox_core::runtime::local_socket::{LocalStream, LocalListener}`
    type (`tokio::net::Unix*` on Unix, zero-cost). Because readiness polling
    never holds in-flight kernel pointers to borrowed Rust buffers, it is
    cancel-safe, consumes zero blocking-pool threads, supports split read/write
@@ -377,7 +377,7 @@ and secure:
 2. **Short decoupled socket directory (no NTFS junctions).** Winsock
    `SOCKADDR_UN.sun_path` is capped at 107 usable UTF-8 bytes (108 including
    NUL). Because `FilesystemDiskManager` names sandbox directories with 36-byte
-   UUIDs, `%LOCALAPPDATA%\local-sandbox\sandboxes\<uuid>\vsock.sock_1025`
+   UUIDs, `%LOCALAPPDATA%\guest-sandbox\sandboxes\<uuid>\vsock.sock_1025`
    exceeds 107 bytes for any username of 8 or more characters, while symlinks
    require Admin/Developer Mode and NTFS directory junctions contradict
    reparse-point rejection and behave poorly with `afunix.sys`. On Windows,
@@ -420,7 +420,7 @@ bytes) sparse raw `ext4` file whose allocated data is roughly 400–500 MiB.
 Phase 1 preserves sparseness end to end on NTFS without taking on ReFS
 chunking complexity:
 
-- **Sparse expansion on pull and unpack.** Whenever `local-sandbox-oci` creates
+- **Sparse expansion on pull and unpack.** Whenever `guest-sandbox-oci` creates
   an empty unpack disk or decompresses `node24-x86_64.ext4.zst`, it sets
   `FSCTL_SET_SPARSE` before `set_len` and skips zero runs so untouched regions
   allocate zero NTFS clusters.
@@ -434,7 +434,7 @@ chunking complexity:
 - **Dev Drive recommendation over Defender exclusions.** Rather than advising
   users to carve manual Windows Defender folder exclusions (which weaken
   endpoint security and are frequently blocked by corporate Intune/tamper
-  protection), `doctor` recommends placing `LOCAL_SANDBOX_ROOT_DIR` on a
+  protection), `doctor` recommends placing `GUEST_SANDBOX_ROOT_DIR` on a
   **Windows 11 Dev Drive** if users hit disk I/O bottlenecks—giving Microsoft's
   native asynchronous Defender performance mode automatically.
 
@@ -446,8 +446,8 @@ critical supply-chain and packaging facts that shape our Windows workflows:
 1. **`openvmm-0.6.0-vendor.tar.gz` contains only `vendor/` and `cargo_config`,
    not OpenVMM's source tree**, and `microsoft/openvmm` `Cargo.toml` requires
    **`rust-version = "1.97"`** (`edition = "2024"`), newer than
-   `local-sandbox`'s `1.95.0` (so `openvmm-ghcr.yml` sets
-   `RUSTUP_TOOLCHAIN=1.97.0` to override `local-sandbox`'s parent
+   `guest-sandbox`'s `1.95.0` (so `openvmm-ghcr.yml` sets
+   `RUSTUP_TOOLCHAIN=1.97.0` to override `guest-sandbox`'s parent
    `rust-toolchain.toml`). `openvmm-ghcr.yml` checks out OpenVMM's exact
    **pinned git commit SHA** (`f5fbeb5b0eacb8540bdf2a7103d747e756260b65`),
    downloads and verifies `openvmm-0.6.0-vendor.tar.gz` by SHA-256, installs a
@@ -469,14 +469,14 @@ critical supply-chain and packaging facts that shape our Windows workflows:
    `scripts/generate-third-party-notices.py` (custom upstream copyright header
    and broader SPDX coverage rather than another inline Python script),
    publishes zstd-compressed `openvmm-windows-x86_64.exe.zst`
-   (`application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd`, shrinking
+   (`application/vnd.vercel.guest-sandbox.openvmm.binary.v1+zstd`, shrinking
    downloads 3.6x from 18.17 MiB to 5.05 MiB), `LICENSE`, and
-   `THIRD_PARTY_NOTICES.txt` to `ghcr.io/vercel-labs/local-sandbox/openvmm`
+   `THIRD_PARTY_NOTICES.txt` to `ghcr.io/vercel-labs/guest-sandbox/openvmm`
    (omitting a bespoke `openvmm-manifest.json` that no Rust client reads, using
    standard OCI manifest annotations instead), and attaches SLSA build
    provenance via `actions/attest-build-provenance`. `runtime-lock.json`
    (`schema_version: 2`) adds an optional `runners.openvmm` entry
-   (backward-compatible for macOS/Linux). On Windows, `local-sandbox-oci`
+   (backward-compatible for macOS/Linux). On Windows, `guest-sandbox-oci`
    deletes the redundant mutable `runtime_dir\openvmm.exe` alias and validates
    and spawns solely from content-addressed `by-sha256/<sha>/openvmm.exe` so
    running VMs or AV scanners never trigger `ERROR_SHARING_VIOLATION` during
@@ -488,7 +488,7 @@ critical supply-chain and packaging facts that shape our Windows workflows:
    "Run Anyway" override, while corporate WDAC/AppLocker blocks unsigned
    binaries under `%LOCALAPPDATA%`. Unsigned builds are therefore used **only
    for internal Phase 0 spikes**. Before external Phase 1 beta, we wire
-   Authenticode signing for `local-sandbox-daemon.exe`, `local-sandbox.exe`,
+   Authenticode signing for `guest-sandbox-daemon.exe`, `guest-sandbox.exe`,
    and `openvmm.exe` via **Azure Artifact Signing** (rebranded from Azure
    Trusted Signing; GitHub Actions OIDC, no hardware HSM token) or Vercel's
    existing cloud-backed HSM Authenticode certificate (preferred if it already
@@ -506,7 +506,7 @@ critical supply-chain and packaging facts that shape our Windows workflows:
 
 ### Host diagnostics (`doctor`)
 
-`local-sandbox doctor` probes host readiness strictly unprivileged and reports
+`guest-sandbox doctor` probes host readiness strictly unprivileged and reports
 text and `--json` (`camelCase`, including `saveRestoreSupported: false` in
 Phase 1):
 
@@ -548,7 +548,7 @@ Hardware and cloud verification established a sharp asymmetry between Windows
   do not expose WHP** (`HypervisorPresent = False`), and GitHub's larger
   Windows `x64` runners mark nested virtualization experimental and
   unsupported. Standard `windows-2025` runners build `openvmm.exe`,
-  `local-sandbox-daemon.exe`, and `local-sandbox.exe`, verify PE imports with
+  `guest-sandbox-daemon.exe`, and `guest-sandbox.exe`, verify PE imports with
   `dumpbin /dependents`, run unit, NTFS sparse/DACL, `AF_UNIX`, and `doctor
 --json` tests, and publish GHCR artifacts.
 - **Cloud `x86_64` WHP is readily available.** Both Azure (`Dv5`/`Dsv5`/`Ddsv5`/
@@ -601,8 +601,8 @@ RFC 0014 gates advancement on concrete, falsifiable criteria:
   itself, reopen the architecture around Managed WSL2 + Firecracker or Hyper-V
   HCS rather than advancing to Stage 1.
 
-- **Phase 1 (`windows-x86_64`, disk-only):** Land `local-sandbox-win32`,
-  shared crate Windows portability and bug fixes, `local-sandbox-windows`,
+- **Phase 1 (`windows-x86_64`, disk-only):** Land `guest-sandbox-win32`,
+  shared crate Windows portability and bug fixes, `guest-sandbox-windows`,
   `openvmm-ghcr.yml`, `daemon-ghcr.yml` Windows targets, `doctor`, live
   `whp_e2e` passing on `x86_64` WHP, and Authenticode signing before external
   beta.
@@ -616,7 +616,7 @@ content-addressed `by-sha256/<sha>/` installs protect users from silent version
 skew, but every intentional OpenVMM upgrade must be re-verified against
 `whp_e2e`. Until Microsoft publishes official signed `openvmm.exe` release
 binaries, we also maintain `openvmm-ghcr.yml` (tracking OpenVMM's `1.97+` Rust
-toolchain independently of `local-sandbox`'s `1.95.0`) plus one additional
+toolchain independently of `guest-sandbox`'s `1.95.0`) plus one additional
 public GHCR package.
 
 On the user experience side, fresh Windows 11 installations still require a
@@ -624,7 +624,7 @@ one-time elevated `HypervisorPlatform` enablement and reboot (even if WSL2 or
 Docker Desktop is already installed). Phase 1 supports `windows-x86_64` and
 filesystem persistence (`persistent: true`) only—giving full persistence parity
 with production Vercel Sandbox (`@vercel/sandbox`), while leaving
-`local-sandbox`'s `persistent: "processes"` extension (`ProcessPersistence`)
+`guest-sandbox`'s `persistent: "processes"` extension (`ProcessPersistence`)
 to a follow-up RFC—and automated live `whp_e2e` CI requires either ephemeral
 cloud `x86_64` nested-virt runners or self-hosted Windows hardware rather than
 free GitHub-hosted Windows runners.
@@ -661,7 +661,7 @@ without a local sandbox backend.
 ## Prior art
 
 RFC 0011 and RFC 0013 established the direct-boot Linux kernel, PID 1
-`guest-agent`, in-process `local-sandbox-net` (`smoltcp` + Stage A/B egress +
+`guest-agent`, in-process `guest-sandbox-net` (`smoltcp` + Stage A/B egress +
 SCB), and Firecracker hybrid `virtio-vsock` bridge (`eth0` on port `1025`, OCI
 unpack on port `1026`) that this RFC carries onto Windows unchanged. Microsoft's
 OpenVMM (`microsoft/openvmm`) provides the WHP hypervisor backend, direct Linux
@@ -716,7 +716,7 @@ One operational question remains open ahead of Phase 1 external beta:
   is measured (or when `Sandbox.fork()` lands across providers), adding chunked
   `< 4 GiB` ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` cloning gives near-instant
   copy-on-write on Windows 11 Dev Drives.
-- **Cross-platform `local-sandbox setup`:** If user feedback shows that
+- **Cross-platform `guest-sandbox setup`:** If user feedback shows that
   one-time privileged host onboarding (Windows `HypervisorPlatform`, Linux
   `kvm` group) merits an explicit opt-in CLI verb beyond `doctor`'s printed
   command, we can design a single cross-platform `setup` contract cleanly in a

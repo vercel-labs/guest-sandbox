@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/firecracker
+        default: ghcr.io/vercel-labs/guest-sandbox/firecracker
         type: string
 
 permissions:
@@ -161,7 +161,7 @@ jobs:
 
           (cd work/firecracker-src && cargo fetch --locked)
 
-          cargo run --locked -p local-sandbox-xtask -- generate-firecracker-notices \
+          cargo run --locked -p guest-sandbox-xtask -- generate-firecracker-notices \
             --repo-dir work/firecracker-src \
             --notice dist/NOTICE \
             --third-party dist/THIRD-PARTY \
@@ -224,7 +224,7 @@ jobs:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
           set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/firecracker"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/firecracker"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
@@ -327,14 +327,14 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.firecracker.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.firecracker.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
             --annotation "org.opencontainers.image.version=$FIRECRACKER_VERSION" \
             --annotation "org.opencontainers.image.licenses=Apache-2.0" \
-            firecracker-linux-x86_64:application/vnd.vercel.local-sandbox.firecracker.binary.v1 \
-            firecracker-linux-arm64:application/vnd.vercel.local-sandbox.firecracker.binary.v1 \
-            firecracker-manifest.json:application/vnd.vercel.local-sandbox.firecracker.manifest.v1 \
+            firecracker-linux-x86_64:application/vnd.vercel.guest-sandbox.firecracker.binary.v1 \
+            firecracker-linux-arm64:application/vnd.vercel.guest-sandbox.firecracker.binary.v1 \
+            firecracker-manifest.json:application/vnd.vercel.guest-sandbox.firecracker.manifest.v1 \
             LICENSE:text/plain \
             NOTICE:text/plain \
             THIRD-PARTY:text/plain \
