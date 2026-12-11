@@ -39,7 +39,7 @@ const sandbox = await Sandbox.create({
   teamId: "team_local",
   projectId: "prj_local",
   fetch: localFetch,
-  runtime: "node24",
+  image: "vercel/sandbox/node:24",
   ports: [3000],
 });
 

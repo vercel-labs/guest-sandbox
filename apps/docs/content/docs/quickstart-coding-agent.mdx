@@ -53,7 +53,7 @@ const sandbox = await Sandbox.create({
   teamId: "team_local",
   projectId: "prj_local",
   fetch: localFetch,
-  runtime: "node24",
+  image: "vercel/sandbox/node:24",
   networkPolicy: {
     allow: ["ai-gateway.vercel.sh", "registry.npmjs.org", "github.com"],
   },
@@ -61,7 +61,7 @@ const sandbox = await Sandbox.create({
 
 // Register a host-side SCB v0.1 authoring grant so the real key never enters guest memory.
 await fetch(
-  `${runtime.endpoint}/v1/local/sandboxes/${sandbox.sandboxId}/grants`,
+  `${runtime.endpoint}/v1/local/sandboxes/${encodeURIComponent(sandbox.name)}/grants`,
   {
     method: "PUT",
     headers: {
