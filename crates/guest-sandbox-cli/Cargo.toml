@@ -37,6 +37,7 @@ tokio = { workspace = true, features = [
   "net",
   "process",
   "rt-multi-thread",
+  "signal",
   "time",
 ] }
 zeroize.workspace = true

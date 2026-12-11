@@ -358,7 +358,10 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
     let sandbox_name = created.sandbox.name;
     let session_id = created.sandbox.current_session_id;
 
-    let run_result = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env).await;
+    let run_result = tokio::select! {
+        res = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env) => res,
+        _ = tokio::signal::ctrl_c() => Ok(130),
+    };
 
     if auto_remove {
         let stop_path = format!("/v2/sandboxes/sessions/{session_id}/stop");
