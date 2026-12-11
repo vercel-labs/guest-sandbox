@@ -1,4 +1,4 @@
-# RFC 0016: Cross-Platform `Sandbox.fork()` (Disk and Live-Process Branching)
+# RFC 0016: Cross-Platform `Sandbox.fork()`
 
 Status: stage-0
 Date: 2026-12-11
@@ -6,118 +6,114 @@ Updated: 2026-12-11
 
 ## Summary
 
-`guest-sandbox` should implement `Sandbox.fork()` (`POST /v2/sandboxes/{sandbox_name}/fork`, currently returning `501 unsupported`) across macOS, Linux, and Windows, enabling callers and coding-agent workflows to branch an existing sandbox into one or more independent child sandboxes with copy-on-write storage and strict network/credential isolation.
+`guest-sandbox` should implement `Sandbox.fork()` (`POST /v2/sandboxes/{sandbox_name}/fork`, currently returning `501 unsupported`) across macOS, Linux, and Windows, matching the `@vercel/sandbox@5.1.0` static `Sandbox.fork({ sourceSandbox, ... })` contract with copy-on-write storage, crash-consistent filesystem quiescence, and fail-closed network and credential isolation.
 
-To keep the contract honest across hypervisors without delaying cross-platform utility, this RFC splits `fork` into two explicit, capability-negotiated modes that mirror our existing `persistent` model:
-
-1. **Disk fork (`mode: "disk"`, default):** Available on **all three platforms** (macOS APFS `clonefile`, Linux `FICLONE` / sparse extent copy, Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / NTFS sparse copy). Flushes guest dirty pages when the source is running, clones the source's ext4 root disk into a new sandbox directory, and cold-boots the forked sandbox with a fresh guest identity, network stack, and empty credential grants.
-2. **Live-process fork (`mode: "processes"`):** Available on **macOS** (`Virtualization.framework` `.vzstate` + APFS `clonefile`) and **Linux** (Firecracker `Diff` snapshot + sparse `vm.mem` / `MAP_PRIVATE`), gated behind `SandboxFeature::ProcessFork` (and returning `501 unsupported` on Windows Phase 1 until OpenVMM supports `VirtioVsockDevice` `SaveRestore`). Forks a stopped-with-checkpoint or running persistent-process sandbox into an independent VM with live processes and RAM intact, while starting with a fresh `guest-sandbox-net` session, cloned egress CA trust continuity, and zero active SCB credential grants.
+Following an architectural review across hypervisor, storage, security, and SDK boundaries, this RFC scopes **Phase 1** strictly to **cross-platform disk fork**—cold-booting a copy-on-write clone of an existing `Running` or `Stopped` sandbox's ext4 root disk on all three desktop OSes (macOS APFS `clonefile`, Linux `FICLONE` / sparse extent copy, Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / NTFS sparse copy). Live-process RAM branching (**Phase 2**) is explicitly deferred until the upstream `@vercel/sandbox` SDK defines a wire contract for it and the hypervisor prerequisites (Firecracker `active-base.mem` generation advancement, synchronous post-restore guest CRNG reseeding, and macOS concurrent `VZGenericMachineIdentifier` validation) are empirically resolved.
 
 ## Motivation
 
-Today, branching a sandbox in `guest-sandbox` requires taking an explicit snapshot (`POST /v2/sandboxes/sessions/{id}/snapshot`), waiting for a cold stop or snapshot copy, and creating a new sandbox from that snapshot—and even then, live processes are lost and the `@vercel/sandbox` SDK's `Sandbox.fork()` endpoint fails closed with `501 unsupported` (`sdk_fork_sandbox_unsupported` in `crates/guest-sandbox-daemon/src/sandbox_sdk.rs`).
+Today, branching a sandbox in `guest-sandbox` requires taking an explicit snapshot (`POST /v2/sandboxes/sessions/{id}/snapshot`), waiting for snapshot persistence, creating a new sandbox from that snapshot, and manually cleaning up the temporary snapshot—and `create_snapshot` cannot snapshot a `Stopped` persistent sandbox at all. Meanwhile, `@vercel/sandbox`'s `Sandbox.fork()` fails closed with `501 unsupported` (`sdk_fork_sandbox_unsupported` in `crates/guest-sandbox-daemon/src/sandbox_sdk.rs`).
 
-For coding agents, parallel test runners, and speculative execution (trying two refactors or dependency upgrades from the same warm build cache or running dev server), `Sandbox.fork()` is the natural primitive:
+Implementing disk-level `Sandbox.fork()` in Phase 1 delivers the core developer and coding-agent workflow immediately on every OS:
 
-- **Warm build/install branching on every OS:** A single `npm install` or `cargo build` sandbox can be forked in milliseconds via APFS `clonefile`, Linux `FICLONE`, or Windows 11 Dev Drive ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` without duplicating physical disk blocks.
-- **Concurrent speculative agents with live state on macOS and Linux:** Both `guest-sandbox-vz` (RFC 0011) and `guest-sandbox-linux` (RFC 0013) already implement paired immutable checkpoints (`checkpoints/<uuid>/` with `0400 disk.img` + VM memory/device state), per-sandbox isolated `smoltcp` network sessions, and persisted egress CA keypairs for TLS continuity. Exposing `fork` turns that existing machinery into a first-class user capability.
-- **SDK parity:** Implementing `POST /v2/sandboxes/{sandbox_name}/fork` closes one of the largest remaining local-meaningful `501 unsupported` gaps in `guest-sandbox-daemon`'s `@vercel/sandbox` v2/v3 compatibility layer.
+- **Instant warm-state branching everywhere:** A single sandbox with dependencies installed (`npm install`, `cargo build`, or a pre-populated repo) can be forked in milliseconds via APFS `clonefile`, Linux `FICLONE`, or Windows 11 Dev Drive ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` without duplicating physical disk blocks or polluting `snapshots/`.
+- **Clean security and entropy boundaries:** Every fork cold-boots with fresh kernel entropy, a fresh hostname and `SandboxId`, a fresh ephemeral Stage B egress CA, an isolated in-process `smoltcp` session, fail-closed `NetworkPolicy::deny_all()` by default, and zero inherited SCB credential grants or service bindings.
+- **Exact `@vercel/sandbox@5.1.0` SDK parity:** Flips the existing `Sandbox.fork({ sourceSandbox, ... })` compatibility check in `packages/guest-sandbox-client/test/sandbox-sdk-facade-compat.test.mjs` from `501` to a live end-to-end test without inventing local-only wire fields.
 
 ## Guide-level explanation
 
-From a caller's perspective, forking a sandbox produces a brand-new, independent sandbox whose filesystem (and optionally live memory/processes) starts as an exact point-in-time copy of the source sandbox:
+From a `@vercel/sandbox` caller's perspective, forking a sandbox uses the standard static `Sandbox.fork()` API:
 
 ```ts
-// Disk fork (works on macOS, Linux, and Windows):
-const branch = await sandbox.fork({ name: "experiment-a" });
+import { Sandbox } from "@vercel/sandbox";
 
-// Live-process fork (macOS and Linux when ProcessFork is advertised):
-const liveBranch = await sandbox.fork({
-  name: "experiment-live",
-  mode: "processes",
+const branch = await Sandbox.fork({
+  ...sdkOptions,
+  sourceSandbox: source.name,
+  name: "experiment-a",
+  ports: [3000],
 });
 ```
 
 Key behavioral guarantees the caller can rely on:
 
+- **Works on both `Running` and `Stopped` sources:** Disk fork supports live running sandboxes (quiescing the guest filesystem before cloning) as well as stopped persistent sandboxes on macOS, Linux, and Windows.
 - **Source independence:** Mutating files, stopping, or deleting the fork never affects the source sandbox, and mutating or deleting the source never invalidates an existing fork.
-- **Fresh host identity and routes:** Each fork receives a new `SandboxId`, its own per-sandbox `smoltcp` network session and `guest-sandbox-net` socket directory, and newly allocated loopback host ports for any copied routes.
-- **Fail-closed security on fork:** Consistent with RFC 0012, forks inherit **zero active SCB credential grants**. Network policy defaults to the source sandbox's policy (or an explicit override in the fork request), and callers must explicitly attach any SCB grants the forked sandbox is allowed to use.
-- **Explicit capability negotiation:** `GET /capabilities` advertises `SandboxFeature::Fork` on all VM providers (and in-memory mode) and `SandboxFeature::ProcessFork` on providers that support live memory branching (macOS VZ and Linux Firecracker). Requesting `mode: "processes"` on a provider without `ProcessFork` fails closed with `501 unsupported` (`fork_processes`).
+- **Inherited configuration with explicit overrides:** By default, the fork inherits the source's `architecture`, `runtime`, `image`, `default_cwd`, `resources`, `labels`, `timeout_ms`, and persistence mode (`persistent`, `persist_processes`), while allowing explicit overrides for `name`, `ports`, `timeout`, `resources`, `persistent`, `networkPolicy`, and `tags`.
+- **Fail-closed security by default:** Forks always start with `NetworkPolicy::deny_all()` (unless an explicit `networkPolicy` is supplied in the fork request), **zero** active SCB credential grants, and **zero** inter-sandbox service bindings—matching `create_sandbox` and `resume_sandbox` under `initial_deny_all: true`.
+- **No new capability flags required:** Disk fork is supported by every VM provider (`vz`, `kvm-firecracker`, `whp-openvmm`) and `InMemorySandboxProvider`, so no redundant `SandboxFeature::Fork` bit is added.
 
 ## Reference-level explanation
 
-### 1. Contract and SDK API
+### 1. Contract and `@vercel/sandbox@5.1.0` HTTP API
 
-Add the following types and trait method to `guest-sandbox-core`:
+Add a minimal, impossible-state-free fork contract to `guest-sandbox-core`:
 
-- `SandboxFeature::Fork` — disk-level `fork_sandbox` is supported.
-- `SandboxFeature::ProcessFork` — live-process (`mode: "processes"`) `fork_sandbox` is supported.
-- `ForkMode` enum: `Disk` (default) | `Processes`.
+- `PersistenceMode` enum: `Ephemeral` | `Disk` | `Processes` (mapping 1-to-1 from `SdkPersistent`: `false` → `Ephemeral`, `true` → `Disk`, `"processes"` → `Processes`). Using `Option<PersistenceMode>` instead of two independent `Option<bool>` fields prevents invalid combinations like `(persistent: false, persist_processes: true)` and makes `None` cleanly inherit `(source.persistent, source.persist_processes)`.
 - `ForkSandboxRequest`:
   - `name: Option<String>` — optional unique sandbox name for the fork.
-  - `mode: ForkMode` — defaults to `ForkMode::Disk`.
-  - `persistent: Option<bool>` — defaults to the source sandbox's `persistent` setting.
-  - `persist_processes: Option<bool>` — defaults to `true` when `mode == ForkMode::Processes`, else `false`.
-  - `labels: Option<BTreeMap<String, String>>` — overrides or inherits source labels.
-  - `network_policy: Option<NetworkPolicy>` — optional policy override (defaults to the source's current policy).
+  - `persistence: Option<PersistenceMode>` — `None` inherits source persistence; `Some(PersistenceMode::Processes)` fails closed with `501 unsupported("persistent_processes")` on providers without `SandboxFeature::ProcessPersistence` (e.g., Windows Phase 1).
+  - `resources: Option<SandboxResources>` — optional vCPU/memory override (validated via `VmResources::from_request`).
+  - `routes: Option<Vec<CreateSandboxRouteRequest>>` — optional exposed ports override (`ports`).
+  - `labels: Option<BTreeMap<String, String>>` — optional labels/tags override (`tags`; `None` inherits source labels).
+  - `network_policy: Option<NetworkPolicy>` — optional explicit policy; **`None` defaults to fail-closed `NetworkPolicy::deny_all()`** (never implicitly inherits `source.policy`).
   - `timeout_ms: Option<u64>` — optional timeout override.
 - `SandboxProvider::fork_sandbox(&self, source_id: SandboxId, request: ForkSandboxRequest) -> ProviderFuture<'_, SandboxInfo>` with a default implementation returning `SandboxError::unsupported("sandbox_fork")`.
 
 In `crates/guest-sandbox-daemon/src/sandbox_sdk.rs`:
 
 - Replace `sdk_fork_sandbox_unsupported` on `POST /v2/sandboxes/{sandbox_name}/fork` with `sdk_fork_sandbox`.
-- Resolve `sandbox_name` via `resolve_sdk_sandbox_id`, parse the optional JSON body, call `state.fork_sandbox(source_id, request)`, and return the standard `{ "sandbox": ..., "session": ... }` response matching `create_sandbox`.
+- Resolve `sandbox_name` via `resolve_sdk_sandbox_id`, parse the optional `@vercel/sandbox@5.1.0` `ForkSandboxParams` JSON body, and **fail closed with `501 unsupported`** for any present unsupported SDK fields (`image`, non-empty `env`, `mounts`, `networkId`, `snapshotExpiration`, `expiryNotificationLeadTime`, `keepLastSnapshots`, non-`"local"` `region`, non-empty `failoverRegions`)—matching `sdk_create_sandbox_request`.
+- Return `201 Created` with `sdk_sandbox_and_session_response(&sandbox, None, false)` (`{ "sandbox": ..., "session": ..., "routes": ... }`), matching `sdk_create_sandbox`.
 
-### 2. Disk fork (`mode: "disk"`) lifecycle
+### 2. Quiescence and disk cloning (`quiesce_and_clone`)
 
-Works identically across macOS, Linux, and Windows (both `Running` and `Stopped` sources):
+Disk-forking a **running** VM requires stronger quiescence than `AgentRequest::Sync` (`libc::sync()`):
 
-1. **Acquire per-sandbox operation lock** on `source_id` so concurrent stops, snapshots, or deletes cannot race the disk copy.
-2. **Quiesce filesystem if `Running`:** Send `AgentRequest::Sync` to flush guest ext4 journal and dirty page-cache buffers to `disk.img` (reusing the exact quiescence path already used by `create_snapshot` and `stop_sandbox`).
-3. **Stage new sandbox directory:** Allocate a new `SandboxId`, create its owner-only sandbox directory, and clone `source/disk.img` into `fork/disk.img` via `clone_image` (APFS `clonefile` on macOS, `FICLONE` / sparse extent copy on Linux, ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / NTFS sparse copy on Windows).
-4. **Boot the fork:** Start a fresh `SmoltcpNetworkManager` session (with the inherited or overridden `NetworkPolicy` and **zero SCB grants**), boot the VM with `DiskBootMode::ExistingDisk` and a fresh guest hostname (`sbx-<fork_short_id>`), allocate fresh host route ports if requested, and return `SandboxInfo` in `Running` state.
-5. **Cleanup on failure:** If any step before the fork reaches `Running` fails, delete the staged fork directory and release its network/route handles without mutating the source sandbox.
+- `libc::sync()` flushes dirty buffers only up to the moment it returns, after which background guest writes immediately resume. On non-atomic copy paths—Linux `ext4` sparse fallback, Windows NTFS sparse fallback, and Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (which splits a 30 GiB disk into 15 × 2 GiB IOCTLs)—concurrent writes can produce a time-skewed ext4 image that violates `jbd2` journal ordering.
+- Add a guest-agent freeze primitive (`AgentRequest::FreezeFilesystem { timeout_ms }` / `AgentRequest::ThawFilesystem`) using Linux `FIFREEZE` / `FITHAW` on `/`, with a mandatory guest-side auto-thaw watchdog timer (e.g., 10 seconds) so a crashed host can never wedge the guest. Because `/run` is already mounted `tmpfs` (`crates/guest-sandbox-guest-agent/src/pid1.rs`), the guest agent can hold `/` frozen safely without touching rootfs.
+- Share one `quiesce_and_clone` helper across both `fork_sandbox` and `create_snapshot` so both paths benefit from crash-consistent live ext4 clones.
 
-### 3. Live-process fork (`mode: "processes"`) lifecycle
+### 3. Atomic staging, boot, and crash recovery
 
-Supported on macOS (`VzProcessSpawner`) and Linux (`FirecrackerSpawner`), where paired checkpoints already exist:
+To prevent mid-fork crashes from leaking partial disks or creating false-resumable `Stopped` sandboxes (since `sandbox_dir_is_orphan` in `crates/guest-sandbox-core/src/runtime/disk.rs` refuses to prune any `<root>/<uuid>/` directory containing `disk.img`, and `recover_status` marks `persistent=true, disk_exists=true, NotLaunched` as resumable):
 
-1. **Validate capability:** Verify `ProcessFork` is enabled on the provider; otherwise fail closed with `SandboxError::unsupported("fork_processes")`.
-2. **Obtain a paired immutable checkpoint (`vm.state` + `vm.mem` + `0400 disk.img`):**
-   - If the source is **`Stopped` with saved state**, validate its existing checkpoint (`validate_restore`) and clone the checkpoint directory into the fork's sandbox directory without modifying the source's checkpoint.
-   - If the source is **`Running`**, add a `ProcessSpawner::checkpoint_live(&self, handle, sandbox_dir) -> SandboxResult<PathBuf>` hook (or pause → save checkpoint → resume source):
-     - **Linux Firecracker:** Pause microVM (`PATCH /vm { "state": "Paused" }`), write a sparse `Diff` snapshot (`PUT /snapshot/create`), copy the paired checkpoint + overlaid sparse `vm.mem` + cloned `disk.img` into the fork directory, and resume the source microVM (`PATCH /vm { "state": "Resumed" }`).
-     - **macOS `Virtualization.framework`:** Pause VM, save `.vzstate` + APFS `clonefile` of `disk.img` into the fork directory, and resume the source VM.
-3. **Stage B egress CA continuity (RFC 0011 / RFC 0012):**
-   - A live-forked guest already trusts the source sandbox's Stage B interception CA inside its running processes (`NODE_EXTRA_CA_CERTS`, OpenSSL trust store).
-   - Copy the source's persisted host-only `0600` egress CA keypair (`egress-ca-keypairs/<source_id>.pem`) to `egress-ca-keypairs/<fork_id>.pem` (owner-only `0600`) so the fork's `SmoltcpNetworkManager` can mint leaf certs trusted by live guest processes while keeping the two sandboxes' lifecycle cleanup completely independent.
-   - Do **not** copy any SCB grants, host service bindings, or in-flight TCP connections; existing guest TCP sockets observe normal disconnect/reset on the new `smoltcp` session and reconnect cleanly.
-4. **Boot the fork from checkpoint:** Start a fresh `SmoltcpNetworkManager` session backed by `egress-ca-keypairs/<fork_id>.pem`, restore the forked VM via `DiskBootMode::RestoreFromState` (mapping its own cloned `active-base.mem` and `disk.img`), discard the fork's staging checkpoint once `Running`, and return `SandboxInfo`.
-5. **Source guest identity note:** Live-forked guests retain the source's in-memory hostname until reset or reboot; host-side routing, `SandboxId`, `smoltcp` sessions, and agent socket paths are strictly isolated per `SandboxId`.
+1. **Acquire per-sandbox op-lock on `source_id`:** Verify the source is `Running` or `Stopped` (and not `liveness_unproven`) and read its inherited configuration and `source/disk.img` path.
+2. **Stage in `.fork-staging-<uuid>/`:** Allocate a new `SandboxId`, create `<root>/.fork-staging-<uuid>/` with owner-only permissions (`0700` on Unix, owner-only DACL on Windows), freeze `/` if the source is `Running`, clone `source/disk.img` into `.fork-staging-<uuid>/disk.img` via `clone_image`, thaw `/` immediately in a `finally`/drop guard, and release the source op-lock (keeping the source lock window to milliseconds).
+3. **Sync and commit atomically:** Call `sync_path` on `.fork-staging-<uuid>/disk.img`, write `owner.json` and `sandbox.json`, sync the staging directory, and atomically commit via `rename_atomic("<root>/.fork-staging-<uuid>", "<root>/<fork_id>")` + `sync_dir(root)`.
+4. **Boot the fork via `boot_runtime`:** Reuse `ManagedSandboxProvider::boot_runtime` with `DiskBootMode::ExistingDisk`, a fresh `SmoltcpNetworkManager` session (fresh ephemeral egress CA, `NetworkPolicy::deny_all()` unless overridden, zero SCB grants, zero service bindings), a fresh guest hostname (`sbx-<fork_short_id>`), and newly allocated `127.0.0.1:0` loopback ports via `AgentPortProxy`.
+5. **Startup sweep:** Extend `prune_orphaned_sandbox_dirs()` to sweep stale `.fork-staging-*` directories (matching `remove_stale_snapshot_staging`) and orphaned `egress-ca-keypairs/*.pem` files whose `<root>/<id>` directory does not exist.
 
-### 4. Storage and security invariants
+### 4. Security invariants and known limitations
 
-- **Copy-on-write everywhere possible:** Both `disk.img` and (on Linux) `vm.mem` are cloned via `clone_image` so multiple concurrent forks share immutable parent extents until written.
-- **No cross-sandbox shared mutable files:** Every fork owns its own `disk.img`, `active-base.mem`, `egress-ca-keypairs/<fork_id>.pem`, and vsock/socketpair directory. Deleting the source never breaks a running or stopped fork.
-- **Fail-closed SCB grants:** `fork_sandbox` never clones `GrantStore` entries from the source. Callers must issue fresh `set_grants` calls for each fork if credential binding is desired.
-- **Owner-only permissions:** Forked directories, disks, checkpoints, and CA keypairs inherit the same `0700`/`0600` POSIX modes and Win32 owner-only DACLs enforced by `guest-sandbox-core` and `guest-sandbox-win32`.
+- **Fail-closed `NetworkPolicy`:** Forked sandboxes never implicitly inherit `source.policy` (preventing silent cloning of `NetworkPolicy::has_secrets()` transform headers and preserving `initial_deny_all: true` parity with `create_sandbox` and `resume_sandbox`).
+- **Zero SCB grants and zero service bindings:** `ScbRegistry` and `service_authority` are never copied onto the fork. Callers must explicitly attach any SCB grants or service bindings the fork is allowed to use.
+- **Stale SCB placeholders and non-SCB secrets on disk:** Config files written onto `disk.img` by prior `apply_sandbox_grants` calls (e.g., `~/.npmrc` containing `scb_ph_v1_...` placeholders) remain on the cloned disk. Because the fork's `GrantStore` is empty, those placeholders are unrecognized and pass through without secret substitution (yielding upstream `401`, with zero real secret leakage). Non-SCB secrets written directly to guest disk (`.env`, `~/.ssh`) are unavoidably cloned; callers must rely on SCB for fail-closed credential isolation across forks.
+- **Storage hardening prerequisites (paired with Phase 1 implementation):**
+  - Replace macOS `cp -c` shell-out + silent dense `fs::copy` fallback in `disk.rs` with direct `clonefile(2)` + `0600` mode + sparse fallback.
+  - Return an `io::Error` instead of silently truncating in Linux `sparse_copy_file` if `hole_start <= data_start`.
+  - Create destination files/directories with `create_file_owner_only` / `create_dir_owner_only` in Windows `clone_sparse_file` and `FilesystemDiskManager::prepare`, and verify empirically that `openvmm.exe` opens `disk.img` with `FILE_SHARE_READ` so live Windows forks do not hit `ERROR_SHARING_VIOLATION`.
 
 ## Drawbacks
 
-- **Brief pause on live-process fork of a running source:** Pausing the source VM to capture a consistent RAM + disk checkpoint introduces a short pause (tens to hundreds of milliseconds depending on dirty RAM size) for the source sandbox.
-- **Guest randomness / nonce reuse after live-process fork:** Forking a running Linux VM clones the kernel's CSPRNG state at the instant of pause. While `virtio-rng` reseeds the guest kernel on subsequent entropy draws, cryptographic applications running inside a live-forked VM could briefly share pre-fork userspace PRNG state. Documenting this clearly (and defaulting `fork()` to `mode: "disk"`, which cold-boots with fresh entropy) mitigates accidental misuse.
-- **Duplicate-MAC / network isolation:** Sharing an L2 bridge across live-forked VMs would collide guest MAC/IP addresses. Because `guest-sandbox-net` already gives every sandbox its own isolated in-process `smoltcp` instance over a private `socketpair` or `AF_VSOCK`, duplicate guest IPs (`192.168.64.2`) never collide on the host.
+- **Cold boot latency vs. live RAM fork:** Phase 1 forks cold-boot the cloned ext4 disk (~1–3 seconds) rather than resuming live guest processes in RAM. In exchange, every fork gets fresh kernel entropy, clean network/process state, and identical semantics across macOS, Linux, and Windows.
+- **Brief guest filesystem freeze on live source:** Holding `FIFREEZE` around `clone_image` briefly pauses guest disk writes on the source VM (milliseconds on APFS/XFS/Btrfs/ReFS; longer on ext4/NTFS sparse fallback). Stopping the source first avoids any live-write pause.
 
 ## Rationale and alternatives
 
-- **Why two modes (`disk` and `processes`) instead of live-process-only?** Making `mode: "disk"` the default gives immediate, consistent `Sandbox.fork()` support across macOS, Linux, and Windows—with fresh kernel entropy and instant CoW cloning on APFS, Btrfs/XFS, and ReFS Dev Drives—while `mode: "processes"` unlocks sub-second live RAM branching on macOS and Linux without blocking on Windows OpenVMM `VirtioVsockDevice` `SaveRestore`.
-- **Why copy the egress CA keypair on `mode: "processes"` instead of minting a fresh CA?** Running guest processes cache CA bundles at process startup (`NODE_EXTRA_CA_CERTS`, Go/OpenSSL root pools). A fresh CA would break HTTPS inside live-forked processes until they restart. Copying the host-only `0600` keypair preserves TLS continuity while keeping the CA private key strictly on the host and keeping source/fork lifetimes decoupled.
-- **Alternative: requiring explicit snapshot + create instead of `fork`.** Forces callers to manage temporary snapshot lifecycles and still cannot branch live processes or satisfy the `@vercel/sandbox` `Sandbox.fork()` API.
+- **Why scope Phase 1 to disk fork and defer live-process fork to Phase 2?** `@vercel/sandbox@5.1.0` has no `mode` parameter on `Sandbox.fork()`, and live-process fork introduces four substantial hypervisor/security problems that do not exist for disk fork: (1) Firecracker `PUT /snapshot/create { "snapshot_type": "Diff" }` clears KVM's dirty-page bitmap, so resuming the source without atomically advancing `active-base.mem` to a new merged inode corrupts the source's next snapshot; (2) Linux `virtio-rng` feeds `hwrng` asynchronously rather than synchronously reseeding CRNG on `getrandom()`, requiring a host-driven `AgentRequest::ReseedRng` (`RNDADDENTROPY` + `RNDRESEEDCRNG`) to avoid duplicate TLS nonces/UUIDs across forks; (3) macOS `Virtualization.framework` requires concurrent VMs restored from `.vzstate` to share the exact `VZGenericMachineIdentifier` and `VZMACAddress`, which is empirically untested; and (4) live-process fork requires copying host-only `0600` egress CA keypairs (sharing a 14-day expiry cliff) and carefully handling `commands.json` and `PATCH /vm { "state": "Resumed" }` failures. Deferring Phase 2 lets Phase 1 ship cleanly and cross-platform with zero `ProcessSpawner` or `SandboxFeature` churn.
+- **Why a dedicated `fork_sandbox` method instead of composing `create_snapshot` + `create_sandbox`?** `create_snapshot` rejects `Stopped` sandboxes, pollutes `list_snapshots` / `snapshots/` with temporary artifacts, requires two clones + two fsync barriers, and does not inherit source sandbox configuration. Reusing `quiesce_and_clone` + `boot_runtime` inside `ManagedSandboxProvider::fork_sandbox` avoids all of those issues with minimal code.
 
 ## Unresolved questions
 
-1. **Default `fork()` payload compatibility with `@vercel/sandbox`:** Confirm exact request/response field names (`name`, `timeout`, `networkPolicy`, `ports`, `mode`) expected by the latest `@vercel/sandbox` client SDK before promoting to Stage 1.
-2. **CLI ergonomics:** Should `guest-sandbox fork <source> [name] [--processes]` be added alongside RFC 0015's developer CLI lifecycle commands?
-3. **Concurrent live-fork memory sharing on Linux:** Should Stage 1 Linux live-process fork clone `vm.mem` per fork via `FICLONE` / sparse copy (simplest, fully independent) or support read-only `MAP_PRIVATE` sharing of a common parent `vm.mem`? Starting with `clone_image` (instant on Btrfs/XFS, sparse on ext4) keeps deletion/lifetime semantics trivial and can be optimized later if needed.
-4. **Windows `ProcessFork`:** Deferred to the follow-up RFC for Windows `ProcessPersistence` once `VirtioVsockDevice` `SaveRestore` lands in OpenVMM.
+1. **Windows `openvmm.exe` live-disk sharing mode:** Empirically verify on Windows 11 (`NTFS` and `ReFS` Dev Drive) whether `openvmm.exe` opens `disk.img` with `FILE_SHARE_READ` so `clone_sparse_file` succeeds while the source VM is running (and document fallback/requirement to stop the source first if OpenVMM holds an exclusive handle).
+2. **CLI `guest-sandbox fork` verb:** Confirm whether to add `guest-sandbox fork <source> [--name <name>] [--json]` (aligned with RFC 0015's `--name` flag convention) in Phase 1 or as a thin follow-up PR once the daemon endpoint and SDK compatibility tests land.
+
+## Future possibilities (Phase 2: Live-process fork)
+
+Once `@vercel/sandbox` defines a wire contract for live-process branching, Phase 2 can build on Phase 1 on macOS and Linux after resolving:
+
+- **Firecracker base-memory generation swapping:** Update `FirecrackerProcess::active_base_mem` to `Mutex<Option<PathBuf>>` and atomically advance it to a newly merged sparse memory inode on every live `Diff` checkpoint before resuming the source (and reconcile source state if `PATCH /vm { "state": "Resumed" }` fails). Never share a single `MAP_PRIVATE` parent `vm.mem` across sandboxes; keep per-sandbox `clone_image` for independent deletion.
+- **Synchronous post-restore entropy reseeding:** Add `AgentRequest::ReseedRng { entropy: [u8; 64] }` (`ioctl(RNDADDENTROPY)` + `RNDRESEEDCRNG`) invoked right after `sync_guest_clock` on `DiskBootMode::RestoreFromState`, and document that pre-fork userspace PRNG state in live processes cannot be reseeded externally.
+- **macOS VZ concurrent identity check:** Empirically validate running source and fork concurrently on Apple Silicon with identical `VZGenericMachineIdentifier`, `VZMACAddress`, and Rosetta configuration.
+- **CA keypair & manifest cleanup:** Unify `validate_persisted_egress_ca_file` with `EgressAuthority::load_cert_authority`, drop the redundant `egress_ca_path` field from `VmStateManifest` (relying on `egress_ca_sha256` + derived path), require `persist_processes == true` on both source and fork, and start forked sandboxes with an empty host `AgentClient` command table (`commands.json` not cloned).
