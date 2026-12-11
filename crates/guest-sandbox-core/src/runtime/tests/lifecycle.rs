@@ -2202,10 +2202,15 @@ async fn process_persistence_preserves_command_metadata_across_stop_and_restart(
 
 #[test]
 fn validate_persisted_egress_ca_file_accepts_valid_and_rejects_expired() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = disk_root_config().root_dir;
     std::fs::create_dir_all(&dir).unwrap();
     let valid_path = dir.join("valid.pem");
     let expired_path = dir.join("expired.pem");
+    let future_path = dir.join("future.pem");
+    let no_key_path = dir.join("no-key.pem");
 
     let mut valid_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
     valid_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
@@ -2216,8 +2221,41 @@ fn validate_persisted_egress_ca_file_accepts_valid_and_rejects_expired() {
         format!("{}\n{}", valid_cert.pem(), key.serialize_pem()),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = crate::runtime::validate_persisted_egress_ca_file(&valid_path).unwrap_err();
+        assert!(perm_err.to_string().contains("0600"), "{perm_err}");
+        std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     crate::runtime::validate_persisted_egress_ca_file(&valid_path)
         .expect("fresh CA cert should validate");
+
+    // Missing PRIVATE KEY block must fail.
+    std::fs::write(&no_key_path, valid_cert.pem()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&no_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key_err = crate::runtime::validate_persisted_egress_ca_file(&no_key_path).unwrap_err();
+    assert!(key_err.to_string().contains("PRIVATE KEY"), "{key_err}");
+
+    // Not-yet-valid CA cert must fail.
+    let mut future_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    future_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    future_params.not_before = rcgen::date_time_ymd(2099, 1, 1);
+    future_params.not_after = rcgen::date_time_ymd(2099, 1, 15);
+    let future_cert = future_params.self_signed(&key).unwrap();
+    std::fs::write(
+        &future_path,
+        format!("{}\n{}", future_cert.pem(), key.serialize_pem()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&future_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let future_err = crate::runtime::validate_persisted_egress_ca_file(&future_path).unwrap_err();
+    assert!(
+        future_err.to_string().contains("not yet valid"),
+        "{future_err}"
+    );
 
     let mut expired_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
     expired_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
@@ -2229,6 +2267,8 @@ fn validate_persisted_egress_ca_file_accepts_valid_and_rejects_expired() {
         format!("{}\n{}", expired_cert.pem(), key.serialize_pem()),
     )
     .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&expired_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = crate::runtime::validate_persisted_egress_ca_file(&expired_path).unwrap_err();
     assert!(err.to_string().contains("expired"), "{err}");
 }

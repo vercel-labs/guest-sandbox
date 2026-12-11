@@ -1,7 +1,7 @@
 //! NTFS sparse file IOCTLs and handle-based physical allocated size queries.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::fs::MetadataExt;
@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use crate::acl::{open_regular_file_nofollow, reject_symlink_or_mount_point, wide_null};
+use crate::acl::{
+    create_file_owner_only, open_regular_file_nofollow, reject_symlink_or_mount_point, wide_null,
+};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 const RANGE_BATCH_LEN: usize = 256;
@@ -369,12 +371,12 @@ pub fn clone_sparse_file(src: &Path, dst: &Path) -> io::Result<()> {
     let src_is_sparse = (src_meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
 
     reject_symlink_or_mount_point(dst)?;
-    let mut dst_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)?;
+    match std::fs::remove_file(dst) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut dst_file = create_file_owner_only(dst)?;
 
     if logical_len == 0 {
         let _ = set_sparse(&dst_file);
@@ -518,6 +520,7 @@ fn copy_skipping_zeros(src: &mut File, dst: &mut File, buffer: &mut [u8]) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn refs_clone_extents_aligns_tail_and_chunks_under_4gib() {

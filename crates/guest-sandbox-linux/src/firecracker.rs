@@ -1497,16 +1497,13 @@ impl ProcessSpawner for FirecrackerSpawner {
                 },
             )?;
 
-            let (egress_ca_path, egress_ca_sha256) = match egress_ca {
-                Some((path, sha256)) => (Some(path), Some(sha256)),
-                None => (None, None),
-            };
+            let egress_ca_sha256 = egress_ca.map(|(_, sha256)| sha256);
             let manifest = VmStateManifest {
                 version: VM_STATE_MANIFEST_VERSION,
                 state_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_STATE_FILE}"),
                 mem_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_MEM_FILE}"),
                 disk_path: format!("{CHECKPOINTS_DIR}/{checkpoint_id}/{CHECKPOINT_DISK_FILE}"),
-                egress_ca_path,
+                egress_ca_path: None,
                 egress_ca_sha256,
                 kernel_sha256,
                 initrd_sha256,
