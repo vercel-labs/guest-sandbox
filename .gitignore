@@ -17,3 +17,5 @@ packages/*/dist/
 
 .cache/
 .runtime/
+.vercel
+.env*
