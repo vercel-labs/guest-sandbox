@@ -28,6 +28,7 @@ const SANDBOX_RECORD_FILE: &str = "sandbox.json";
 const SNAPSHOT_RECORD_FILE: &str = "snapshot.json";
 const SNAPSHOTS_DIR_NAME: &str = "snapshots";
 const SNAPSHOT_STAGING_PREFIX: &str = ".staging-";
+const FORK_STAGING_PREFIX: &str = ".fork-staging-";
 const ROOT_LOCK_FILE: &str = ".lock";
 
 /// Runtime launch progress persisted with a sandbox record.
@@ -370,6 +371,36 @@ pub trait DiskManager: Send + Sync {
     /// Create a fresh directory for `sandbox_id`. Fails if it already exists.
     fn prepare(&self, sandbox_id: SandboxId) -> SandboxResult<DiskHandle>;
 
+    /// Atomically stage a forked sandbox directory (`disk.img` + `owner.json` +
+    /// `sandbox.json`) inside `.fork-staging-<uuid>/` and rename it into place.
+    ///
+    /// Default implementation prepares a fresh directory and copies `source_disk/disk.img`
+    /// if present (sufficient for in-memory/fake disk managers in tests).
+    fn prepare_fork(
+        &self,
+        source: &DiskHandle,
+        fork_id: SandboxId,
+        record: &SandboxRecord,
+    ) -> SandboxResult<DiskHandle> {
+        let handle = self.prepare(fork_id)?;
+        let src_img = source.path.as_path().join(DISK_IMAGE_FILE);
+        if src_img.is_file() {
+            let dst_img = handle.path.as_path().join(DISK_IMAGE_FILE);
+            if let Err(error) = clone_image(&src_img, &dst_img) {
+                let _ = self.cleanup(&handle);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.save_sandbox_record(&handle, record) {
+            if !matches!(error, SandboxError::Provider { ref message } if message == "disk manager does not persist records")
+            {
+                let _ = self.cleanup(&handle);
+                return Err(error);
+            }
+        }
+        Ok(handle)
+    }
+
     /// Reopens an existing sandbox disk for recovery. Never creates or removes the path.
     fn open_existing(&self, _sandbox_id: SandboxId) -> SandboxResult<DiskHandle> {
         Err(SandboxError::provider(
@@ -617,6 +648,82 @@ impl DiskManager for FilesystemDiskManager {
             return Err(error);
         }
         Ok(DiskHandle { sandbox_id, path })
+    }
+
+    fn prepare_fork(
+        &self,
+        source: &DiskHandle,
+        fork_id: SandboxId,
+        record: &SandboxRecord,
+    ) -> SandboxResult<DiskHandle> {
+        self.ready()?;
+        let final_path = self.sandbox_dir(fork_id)?;
+        if final_path.as_path().exists() {
+            return Err(SandboxError::conflict(format!(
+                "sandbox disk already exists: {fork_id}"
+            )));
+        }
+        let source_image = source.path.as_path().join(DISK_IMAGE_FILE);
+        if !source_image.is_file() {
+            return Err(SandboxError::provider(format!(
+                "source sandbox disk image is missing: {}",
+                source_image.display()
+            )));
+        }
+
+        let staging_dir = self
+            .root_dir
+            .join(format!("{FORK_STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        let create_result = guest_sandbox_win32::create_dir_owner_only(&staging_dir);
+        #[cfg(not(windows))]
+        let create_result = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&staging_dir)
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir(&staging_dir)
+            }
+        };
+        create_result.map_err(|error| {
+            SandboxError::provider(format!("failed to create fork staging directory: {error}"))
+        })?;
+
+        let result = (|| -> SandboxResult<()> {
+            let staged_image = staging_dir.join(DISK_IMAGE_FILE);
+            clone_image(&source_image, &staged_image)?;
+            sync_path(&staged_image, "forked disk image")?;
+            write_json_atomic(
+                &staging_dir.join(OWNER_FILE),
+                &OwnerRecord {
+                    pid: std::process::id(),
+                },
+            )?;
+            write_json_atomic(&staging_dir.join(SANDBOX_RECORD_FILE), record)?;
+            sync_dir(&staging_dir).map_err(|error| {
+                SandboxError::provider(format!("failed to sync fork staging directory: {error}"))
+            })?;
+            rename_atomic(&staging_dir, final_path.as_path()).map_err(|error| {
+                SandboxError::provider(format!(
+                    "failed to commit forked sandbox directory: {error}"
+                ))
+            })?;
+            let _ = sync_dir(&self.root_dir);
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(error);
+        }
+
+        Ok(DiskHandle {
+            sandbox_id: fork_id,
+            path: final_path,
+        })
     }
 
     fn open_existing(&self, sandbox_id: SandboxId) -> SandboxResult<DiskHandle> {
@@ -1174,7 +1281,9 @@ fn prune_orphaned_sandbox_dirs(root: &Path, is_default_root: bool) {
             let _ = fs::remove_dir_all(&dir);
         }
     }
-    remove_stale_snapshot_staging(&root.join(SNAPSHOTS_DIR_NAME));
+    remove_stale_prefixed_dirs(root, FORK_STAGING_PREFIX);
+    remove_stale_prefixed_dirs(&root.join(SNAPSHOTS_DIR_NAME), SNAPSHOT_STAGING_PREFIX);
+    remove_orphaned_egress_ca_keypairs(root);
 }
 
 /// Reopens a test root, retrying briefly if its lock remains held.
@@ -1193,17 +1302,40 @@ pub(crate) fn open_root_when_unlocked(
     }
 }
 
-fn remove_stale_snapshot_staging(snapshots_root: &Path) {
-    let Ok(entries) = fs::read_dir(snapshots_root) else {
+fn remove_stale_prefixed_dirs(parent: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
         let is_staging = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(SNAPSHOT_STAGING_PREFIX));
+            .is_some_and(|name| name.starts_with(prefix));
         if is_staging {
             let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn remove_orphaned_egress_ca_keypairs(root: &Path) {
+    let ca_dir = root.join("egress-ca-keypairs");
+    let Ok(entries) = fs::read_dir(&ca_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".pem"))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(stem).is_err() {
+            continue;
+        }
+        if !root.join(stem).exists() {
+            let _ = fs::remove_file(&path);
         }
     }
 }

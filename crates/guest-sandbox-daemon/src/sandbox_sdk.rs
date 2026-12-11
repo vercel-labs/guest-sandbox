@@ -117,10 +117,7 @@ pub(crate) fn add_routes(router: Router<DaemonState>) -> Router<DaemonState> {
             "/v2/sandboxes/sessions/{session_id}/services",
             get(sdk_get_services).post(sdk_set_services),
         )
-        .route(
-            "/v2/sandboxes/{sandbox_name}/fork",
-            post(sdk_fork_sandbox_unsupported),
-        )
+        .route("/v2/sandboxes/{sandbox_name}/fork", post(sdk_fork_sandbox))
         .route(
             "/v2/sandboxes/{sandbox_name}",
             get(sdk_get_sandbox)
@@ -740,8 +737,123 @@ async fn sdk_interactive_unsupported() -> Result<Response, DaemonError> {
     Err(SandboxError::unsupported("interactive_session").into())
 }
 
-async fn sdk_fork_sandbox_unsupported() -> Result<Response, DaemonError> {
-    Err(SandboxError::unsupported("sandbox_fork").into())
+#[derive(Deserialize, Default)]
+struct SdkForkSandboxRequest {
+    name: Option<String>,
+    persistent: Option<SdkPersistent>,
+    ports: Option<Vec<u16>>,
+    timeout: Option<u64>,
+    image: Option<String>,
+    resources: Option<SdkSandboxResources>,
+    #[serde(default, rename = "networkPolicy", alias = "network_policy")]
+    network_policy: Option<Value>,
+    #[serde(default, rename = "networkId")]
+    network_id: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    tags: Option<BTreeMap<String, String>>,
+    region: Option<String>,
+    #[serde(default, rename = "failoverRegions")]
+    failover_regions: Vec<String>,
+    #[serde(default)]
+    mounts: BTreeMap<String, Value>,
+    #[serde(rename = "snapshotExpiration")]
+    snapshot_expiration: Option<u64>,
+    #[serde(rename = "expiryNotificationLeadTime")]
+    expiry_notification_lead_time: Option<u64>,
+    #[serde(rename = "keepLastSnapshots")]
+    keep_last_snapshots: Option<Value>,
+}
+
+async fn sdk_fork_sandbox(
+    State(state): State<DaemonState>,
+    Path(sandbox_name): Path<String>,
+    body: Body,
+) -> Result<impl IntoResponse, DaemonError> {
+    let source_id = resolve_sdk_sandbox_id(&state, &sandbox_name).await?;
+    let raw = read_optional_sdk_json::<SdkForkSandboxRequest>(body).await?;
+    let fork_request = sdk_fork_sandbox_request(raw)?;
+    let sandbox = state.fork_sandbox(source_id, fork_request).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(sdk_sandbox_and_session_response(&sandbox, None, false)),
+    ))
+}
+
+fn sdk_fork_sandbox_request(
+    request: SdkForkSandboxRequest,
+) -> Result<guest_sandbox_core::ForkSandboxRequest, SandboxError> {
+    if request.image.is_some() {
+        return Err(SandboxError::unsupported("fork_image_override"));
+    }
+    if !request.env.is_empty() {
+        return Err(SandboxError::unsupported("create_environment"));
+    }
+    if request.network_id.is_some() {
+        return Err(SandboxError::unsupported("network_id"));
+    }
+    if !request.mounts.is_empty() {
+        return Err(SandboxError::unsupported("mounts"));
+    }
+    if request.snapshot_expiration.is_some() {
+        return Err(SandboxError::unsupported("snapshot_expiration"));
+    }
+    if request.expiry_notification_lead_time.is_some() {
+        return Err(SandboxError::unsupported("expiry_notification_lead_time"));
+    }
+    if request
+        .keep_last_snapshots
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(SandboxError::unsupported("keep_last_snapshots"));
+    }
+    if request
+        .region
+        .as_deref()
+        .is_some_and(|region| region != SDK_DEFAULT_REGION)
+    {
+        return Err(SandboxError::unsupported("region"));
+    }
+    if !request.failover_regions.is_empty() {
+        return Err(SandboxError::unsupported("failover_regions"));
+    }
+
+    let persistence = match request.persistent {
+        Some(raw) => {
+            let (persistent, persist_processes) = parse_sdk_persistent(Some(raw))?;
+            Some(guest_sandbox_core::PersistenceMode::from_flags(
+                persistent,
+                persist_processes,
+            ))
+        }
+        None => None,
+    };
+    let (_, name) = normalize_sandbox_identity(None, request.name.as_deref())?;
+    let routes = request
+        .ports
+        .map(|ports| ports.into_iter().map(sdk_route_request).collect::<Vec<_>>());
+    if let Some(routes) = routes.as_deref() {
+        validate_route_requests(routes)?;
+    }
+    if let Some(timeout_ms) = request.timeout {
+        validate_sandbox_timeout(timeout_ms)?;
+    }
+    let network_policy = request
+        .network_policy
+        .as_ref()
+        .map(NetworkPolicy::parse_sdk_value)
+        .transpose()?;
+    let resources = request.resources.map(sdk_sandbox_resources);
+    Ok(guest_sandbox_core::ForkSandboxRequest {
+        name,
+        persistence,
+        resources,
+        routes,
+        labels: request.tags,
+        network_policy,
+        timeout_ms: request.timeout,
+    })
 }
 
 async fn sdk_update_sandbox(

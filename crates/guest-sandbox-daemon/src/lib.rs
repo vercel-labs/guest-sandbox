@@ -293,6 +293,22 @@ impl DaemonState {
         .await
     }
 
+    pub(crate) async fn fork_sandbox(
+        &self,
+        source_id: SandboxId,
+        request: guest_sandbox_core::ForkSandboxRequest,
+    ) -> Result<SandboxInfo, SandboxError> {
+        normalize_sandbox_identity(None, request.name.as_deref())?;
+        let state = self.clone();
+        self.run_admitted_provider_operation("fork sandbox", move |provider| async move {
+            let forked = provider.fork_sandbox(source_id, request).await?;
+            let _lifecycle = state.sandbox_lifecycle.lock(forked.id).await;
+            schedule_expiry(state.clone(), forked.id, forked.expires_at_unix_ms);
+            Ok(forked)
+        })
+        .await
+    }
+
     pub(crate) async fn delete_sandbox(
         &self,
         sandbox_id: SandboxId,

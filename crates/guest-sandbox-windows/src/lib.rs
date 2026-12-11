@@ -253,6 +253,14 @@ impl SandboxProvider for WindowsProvider {
         self.inner.create_sandbox(request)
     }
 
+    fn fork_sandbox(
+        &self,
+        source_id: SandboxId,
+        request: guest_sandbox_core::ForkSandboxRequest,
+    ) -> ProviderFuture<'_, SandboxInfo> {
+        self.inner.fork_sandbox(source_id, request)
+    }
+
     fn get_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
         self.inner.get_sandbox(sandbox_id)
     }
