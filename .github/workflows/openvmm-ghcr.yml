@@ -210,42 +210,20 @@ jobs:
           }
 
           Write-Host "PE import gate passed ($($dlls.Count) System32/API-set DLLs): $($dlls -join ', ')"
-      - name: Compress binary, copy LICENSE, and generate THIRD_PARTY_NOTICES.txt
+      - name: Stage binary, copy LICENSE, and generate THIRD_PARTY_NOTICES.txt
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          $zstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
-          if ($zstdCmd) {
-            $zstd = $zstdCmd.Source
-          } elseif (Test-Path 'C:\Program Files\Git\usr\bin\zstd.exe') {
-            $zstd = 'C:\Program Files\Git\usr\bin\zstd.exe'
-          } elseif (Test-Path 'C:\msys64\usr\bin\zstd.exe') {
-            $zstd = 'C:\msys64\usr\bin\zstd.exe'
-          } else {
-            choco install zstd --no-progress -y
-            $zstd = (Get-Command zstd).Source
-          }
-          & $zstd --version
-
           $openvmmExe = (Resolve-Path work\openvmm\target\release\openvmm.exe).Path
-          $uncompressedSha = (Get-FileHash -Algorithm SHA256 -Path $openvmmExe).Hash.ToLowerInvariant()
-          $uncompressedSize = (Get-Item $openvmmExe).Length
-
-          $compressedPath = Join-Path (Resolve-Path dist).Path 'openvmm-windows-x86_64.exe.zst'
-          & $zstd -19 --force $openvmmExe -o $compressedPath
-          & $zstd -t $compressedPath
-
-          $compressedSha = (Get-FileHash -Algorithm SHA256 -Path $compressedPath).Hash.ToLowerInvariant()
-          $compressedSize = (Get-Item $compressedPath).Length
+          Copy-Item -Path $openvmmExe -Destination dist\openvmm.exe -Force
 
           Copy-Item -Path work\openvmm\LICENSE -Destination dist\LICENSE -Force
           if ((Get-Item dist\LICENSE).Length -eq 0) {
             throw "dist\LICENSE is empty"
           }
-          $licenseSha = (Get-FileHash -Algorithm SHA256 -Path dist\LICENSE).Hash.ToLowerInvariant()
 
           # Override parent rust-toolchain.toml so `cargo metadata` runs under Rust 1.97.0.
           $env:RUSTUP_TOOLCHAIN = $env:OPENVMM_RUST_TOOLCHAIN
@@ -261,7 +239,114 @@ jobs:
           if ((Get-Item dist\THIRD_PARTY_NOTICES.txt).Length -eq 0) {
             throw "dist\THIRD_PARTY_NOTICES.txt is empty"
           }
-          $noticesSha = (Get-FileHash -Algorithm SHA256 -Path dist\THIRD_PARTY_NOTICES.txt).Hash.ToLowerInvariant()
+      - name: Upload unsigned OpenVMM build bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-openvmm-windows-x86_64
+          path: |
+            dist/openvmm.exe
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.txt
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign and compress OpenVMM (windows-x86_64)
+    needs: [plan, build]
+    # Not windows-latest: Azure/artifact-signing-action#92.
+    runs-on: windows-2022
+    timeout-minutes: 20
+    environment: windows-code-signing
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+    steps:
+      - name: Require signing variables
+        run: |
+          $missing = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE') |
+            Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          foreach ($name in $missing) {
+            Write-Output "::error::$name is not set on the windows-code-signing environment"
+          }
+          if ($missing) { exit 1 }
+      - name: Download unsigned OpenVMM bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-openvmm-windows-x86_64
+          path: ${{ runner.temp }}\openvmm-sign
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign openvmm.exe
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ runner.temp }}\openvmm-sign\openvmm.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-azure-cli-credential: false
+      - name: Verify signature, compress signed binary, and emit build-metadata.json
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $dir = Join-Path $env:RUNNER_TEMP 'openvmm-sign'
+          $openvmmExe = Join-Path $dir 'openvmm.exe'
+
+          $sig = Get-AuthenticodeSignature -FilePath $openvmmExe
+          $valid = $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode'
+          $timestamped = $null -ne $sig.TimeStamperCertificate
+          $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+          $vercel = $subject -match '(^|, )O="Vercel, Inc\."(,|$)'
+          Write-Output "openvmm.exe: Status=$($sig.Status) Timestamped=$timestamped Vercel=$vercel"
+          if (-not ($valid -and $timestamped -and $vercel)) {
+            Write-Output '::error::openvmm.exe does not carry a valid, timestamped Vercel, Inc. Authenticode signature'
+            exit 1
+          }
+
+          $zstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
+          if ($zstdCmd) {
+            $zstd = $zstdCmd.Source
+          } elseif (Test-Path 'C:\Program Files\Git\usr\bin\zstd.exe') {
+            $zstd = 'C:\Program Files\Git\usr\bin\zstd.exe'
+          } elseif (Test-Path 'C:\msys64\usr\bin\zstd.exe') {
+            $zstd = 'C:\msys64\usr\bin\zstd.exe'
+          } else {
+            choco install zstd --no-progress -y
+            $zstd = (Get-Command zstd).Source
+          }
+          & $zstd --version
+
+          $uncompressedSha = (Get-FileHash -Algorithm SHA256 -Path $openvmmExe).Hash.ToLowerInvariant()
+          $uncompressedSize = (Get-Item $openvmmExe).Length
+
+          $compressedPath = Join-Path $dir 'openvmm-windows-x86_64.exe.zst'
+          & $zstd -19 --force $openvmmExe -o $compressedPath
+          & $zstd -t $compressedPath
+
+          $compressedSha = (Get-FileHash -Algorithm SHA256 -Path $compressedPath).Hash.ToLowerInvariant()
+          $compressedSize = (Get-Item $compressedPath).Length
+          $licenseSha = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $dir 'LICENSE')).Hash.ToLowerInvariant()
+          $noticesSha = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $dir 'THIRD_PARTY_NOTICES.txt')).Hash.ToLowerInvariant()
 
           $metadata = [ordered]@{
             version             = $env:OPENVMM_VERSION
@@ -277,32 +362,32 @@ jobs:
             license_sha256      = $licenseSha
             notices_sha256      = $noticesSha
           }
-          $metadata | ConvertTo-Json -Depth 4 | Set-Content -Path dist\build-metadata.json -Encoding utf8NoBOM
+          $metadata | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dir 'build-metadata.json') -Encoding utf8NoBOM
 
           @(
-            "### Built OpenVMM (windows-x86_64)"
+            "### Built and signed OpenVMM (windows-x86_64)"
             ""
             "- Version: ``$($env:OPENVMM_VERSION)`` (commit ``$($env:OPENVMM_COMMIT)``)"
             "- Build key: ``$($env:BUILD_KEY)``"
-            "- Uncompressed ``openvmm.exe``: ``$uncompressedSha`` ($uncompressedSize bytes)"
+            "- Uncompressed signed ``openvmm.exe``: ``$uncompressedSha`` ($uncompressedSize bytes)"
             "- Compressed ``openvmm-windows-x86_64.exe.zst``: ``$compressedSha`` ($compressedSize bytes)"
             "- ``LICENSE`` SHA-256: ``$licenseSha``"
             "- ``THIRD_PARTY_NOTICES.txt`` SHA-256: ``$noticesSha``"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
-      - name: Upload OpenVMM build bundle
+      - name: Upload signed OpenVMM build bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openvmm-windows-x86_64
           path: |
-            dist/openvmm-windows-x86_64.exe.zst
-            dist/LICENSE
-            dist/THIRD_PARTY_NOTICES.txt
-            dist/build-metadata.json
+            ${{ runner.temp }}/openvmm-sign/openvmm-windows-x86_64.exe.zst
+            ${{ runner.temp }}/openvmm-sign/LICENSE
+            ${{ runner.temp }}/openvmm-sign/THIRD_PARTY_NOTICES.txt
+            ${{ runner.temp }}/openvmm-sign/build-metadata.json
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: [plan, build]
+    needs: [plan, sign-windows]
     if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
     defaults:

@@ -1,0 +1,105 @@
+name: Windows signing check
+
+# Checks that this repository can sign Windows executables with Azure Artifact Signing, the account and certificate
+# profile the Vercel CLI signs with, through this repository's Azure app registration federated credential for the
+# windows-code-signing environment. It signs a throwaway executable made on the runner and keeps nothing: no checkout,
+# nothing from this repository runs, nothing is uploaded. It prints whether the signature is valid, timestamped, and
+# Vercel's, and no identity.
+#
+# Run it by hand from a ref the environment allows (main or v* tags):
+#   gh workflow run windows-signing-check.yml --repo vercel-labs/guest-sandbox --ref main
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: Sign a throwaway executable
+    # Not windows-latest: Azure/artifact-signing-action#92.
+    runs-on: windows-2022
+    timeout-minutes: 15
+    environment: windows-code-signing
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+    steps:
+      - name: Require the signing variables
+        shell: pwsh
+        run: |
+          $missing = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE') |
+            Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          foreach ($name in $missing) {
+            Write-Output "::error::$name is not set on the windows-code-signing environment"
+          }
+          if ($missing) { exit 1 }
+
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Get a signing token
+        shell: pwsh
+        run: |
+          $expires = az account get-access-token --resource https://codesigning.azure.net --query expiresOn --output tsv
+          if ($LASTEXITCODE -ne 0 -or -not $expires) {
+            Write-Output '::error::No Artifact Signing data-plane token for this login'
+            exit 1
+          }
+          Write-Output "Got an Artifact Signing token (expires $expires)"
+
+      - name: Make an unsigned executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'signing-check'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $source = Join-Path $dir 'check.cs'
+          Set-Content -Path $source -Encoding ASCII -Value 'static class Check { static void Main() { System.Console.WriteLine("signing check"); } }'
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /target:exe "/out:$dir\check.exe" $source
+          if ($LASTEXITCODE -ne 0) { throw "csc exited with $LASTEXITCODE" }
+          $before = (Get-AuthenticodeSignature -FilePath "$dir\check.exe").Status
+          if ($before -ne 'NotSigned') { throw "the new executable reads $before before signing, not NotSigned" }
+          Write-Output 'Made an unsigned executable'
+
+      - name: Sign it
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ runner.temp }}\signing-check\check.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-azure-cli-credential: false
+
+      - name: Check the signature
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -FilePath (Join-Path $env:RUNNER_TEMP 'signing-check\check.exe')
+          $valid = $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode'
+          $timestamped = $null -ne $sig.TimeStamperCertificate
+          $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+          $vercel = $subject -match '(^|, )O="Vercel, Inc\."(,|$)'
+          Write-Output "Status: $($sig.Status)"
+          Write-Output "Timestamped: $(if ($timestamped) { 'yes' } else { 'no' })"
+          Write-Output "Signer is Vercel, Inc.: $(if ($vercel) { 'yes' } else { 'no' })"
+          if (-not ($valid -and $timestamped -and $vercel)) {
+            Write-Output '::error::The signature is not a valid, timestamped Authenticode signature from Vercel, Inc.'
+            exit 1
+          }

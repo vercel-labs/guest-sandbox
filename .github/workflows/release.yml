@@ -186,16 +186,95 @@ jobs:
               throw "Static CRT gate failed for ${bin}: unexpected dynamic CRT import"
             }
           }
-      - name: Upload platform binaries
+      - name: Upload unsigned Windows binaries for signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-win32-x64
+          path: dist/**
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign win32-x64 binaries
+    needs: [plan, build-windows]
+    # Not windows-latest: Azure/artifact-signing-action#92.
+    runs-on: windows-2022
+    timeout-minutes: 20
+    environment: windows-code-signing
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+    steps:
+      - name: Require signing variables
+        run: |
+          $missing = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE') |
+            Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          foreach ($name in $missing) {
+            Write-Output "::error::$name is not set on the windows-code-signing environment"
+          }
+          if ($missing) { exit 1 }
+      - name: Download unsigned Windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-win32-x64
+          path: ${{ runner.temp }}\sign-win32-x64
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign Windows executables
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ runner.temp }}\sign-win32-x64\bin\guest-sandbox.exe
+            ${{ runner.temp }}\sign-win32-x64\bin\guest-sandbox-daemon.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-azure-cli-credential: false
+      - name: Verify Authenticode signatures
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'sign-win32-x64\bin'
+          foreach ($name in @('guest-sandbox.exe', 'guest-sandbox-daemon.exe')) {
+            $path = Join-Path $dir $name
+            $sig = Get-AuthenticodeSignature -FilePath $path
+            $valid = $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode'
+            $timestamped = $null -ne $sig.TimeStamperCertificate
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+            $vercel = $subject -match '(^|, )O="Vercel, Inc\."(,|$)'
+            Write-Output "${name}: Status=$($sig.Status) Timestamped=$timestamped Vercel=$vercel"
+            if (-not ($valid -and $timestamped -and $vercel)) {
+              Write-Output "::error::${name} does not carry a valid, timestamped Vercel, Inc. Authenticode signature"
+              exit 1
+            }
+          }
+      - name: Upload signed platform binaries
         uses: actions/upload-artifact@v4
         with:
           name: release-win32-x64
-          path: dist/**
+          path: ${{ runner.temp }}\sign-win32-x64\**
           if-no-files-found: error
 
   publish-npm:
     name: Pack and publish npm packages
-    needs: [plan, build-unix, build-windows]
+    needs: [plan, build-unix, sign-windows]
     runs-on: ubuntu-latest
     environment: Release
     permissions:
@@ -300,7 +379,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release with binary archives
-    needs: [plan, build-unix, build-windows, publish-npm]
+    needs: [plan, build-unix, sign-windows, publish-npm]
     if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     environment: Release
