@@ -35,6 +35,11 @@ interfaces, and failure semantics.
   reusing direct Linux boot and Firecracker-style hybrid `virtio-vsock` over
   Windows `AF_UNIX`, NTFS sparse disk cloning, and ground-truth WHP `doctor`
   diagnostics.
+- [RFC 0015: Developer CLI, Ergonomic Credential Binding, and Interactive Sandboxes](stage-0/0015-developer-cli-and-interactive-sandboxes.md)
+  — Adding an auto-managed per-user default daemon, Vercel `sandbox`-aligned
+  lifecycle verbs (`run`, `create`, `exec`, `connect`, `ls`, `stop`, `cp`,
+  `snapshot`), `--copy` / `--mount` workspace modes, built-in `--grant` SCB
+  provider profiles, and interactive PTY support over `/interactive`.
 
 ## Stages
 
