@@ -5,8 +5,8 @@ use crate::{
     error::{OciError, OciResult},
     reference::ImageReference,
     runtime_lock::{
-        current_host_arch, current_host_target, KernelArchArtifacts, PlainArtifact, RuntimeLock,
-        RUNTIME_LOCK_SCHEMA_VERSION,
+        current_host_arch, current_host_target, CompressedBinaryArtifact, KernelArchArtifacts,
+        PlainArtifact, RuntimeLock, RUNTIME_LOCK_SCHEMA_VERSION,
     },
     sparse::{
         atomic_write_bytes, decompress_zstd_verified_cancellable, open_regular_nofollow,
@@ -14,9 +14,11 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,6 +36,7 @@ const VMLINUX_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.kernel.im
 const INITRD_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.initrd.v1+gzip";
 const VZ_RUNNER_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.vz-runner.binary.v1";
 const FIRECRACKER_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.firecracker.binary.v1";
+const OPENVMM_MEDIA_TYPE: &str = "application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd";
 const NODE24_DISK_MEDIA_TYPE: &str =
     "application/vnd.vercel.local-sandbox.runtime-image.disk.v1+zstd";
 const MAX_KERNEL_OR_BINARY_BYTES: u64 = 512 * 1024 * 1024;
@@ -49,6 +52,8 @@ pub enum RuntimeComponent {
     VzRunner,
     /// Upstream Linux KVM Firecracker static VMM binary (`firecracker`).
     Firecracker,
+    /// Native Windows Hypervisor Platform `OpenVMM` binary (`openvmm.exe`).
+    Openvmm,
     /// Default prebuilt `node24` 30 GiB sparse ext4 root filesystem (`default.ext4`).
     Node24,
 }
@@ -63,18 +68,24 @@ impl RuntimeComponent {
     pub const ALL: &'static [Self] = &[Self::Kernel, Self::Firecracker, Self::Node24];
 
     /// Default runtime components for the current host OS in installation order.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    pub const ALL: &'static [Self] = &[Self::Kernel, Self::Openvmm, Self::Node24];
+
+    /// Default runtime components for the current host OS in installation order.
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     pub const ALL: &'static [Self] = &[Self::Kernel, Self::Node24];
 
     /// Default runtime components for a given `runtime-lock.json` target key
     /// (`darwin-*` selects `VzRunner`; `linux-*` selects `Firecracker`; `windows-*`
-    /// selects `Kernel` and `Node24` until `OpenVMM` is pinned).
+    /// selects `Openvmm`).
     #[must_use]
     pub fn default_for_target(target: &str) -> &'static [Self] {
         if target.starts_with("darwin-") {
             &[Self::Kernel, Self::VzRunner, Self::Node24]
         } else if target.starts_with("linux-") {
             &[Self::Kernel, Self::Firecracker, Self::Node24]
+        } else if target.starts_with("windows-") {
+            &[Self::Kernel, Self::Openvmm, Self::Node24]
         } else {
             &[Self::Kernel, Self::Node24]
         }
@@ -93,6 +104,7 @@ impl RuntimeComponent {
             Self::Kernel => "kernel",
             Self::VzRunner => "vz-runner",
             Self::Firecracker => "firecracker",
+            Self::Openvmm => "openvmm",
             Self::Node24 => "node24",
         }
     }
@@ -222,10 +234,27 @@ pub struct RuntimeInstallReport {
     /// Immutable digest-keyed path to `firecracker` when pinned for this target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_firecracker_path: Option<PathBuf>,
+    /// Immutable digest-keyed path to `openvmm.exe` when pinned for this target.
+    ///
+    /// Windows intentionally omits a mutable `runtime_dir\openvmm.exe` alias so
+    /// upgrades install side-by-side without contending with running VMM image locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_openvmm_path: Option<PathBuf>,
     /// Target path to `default.ext4`.
     pub default_image_path: PathBuf,
     /// Expected expanded SHA-256 hex digest of `default.ext4` from `runtime-lock.json`.
     pub default_image_expected_sha256: String,
+}
+
+struct StatusCheck {
+    component: RuntimeComponent,
+    path: PathBuf,
+    reference: String,
+    expected_sha256: String,
+    expected_size: u64,
+    is_ext4: bool,
+    requires_executable: bool,
+    key: String,
 }
 
 /// Installs and verifies GHCR artifacts pinned in a [`RuntimeLock`].
@@ -265,7 +294,8 @@ impl RuntimeInstaller {
     }
 
     /// Override the target guest architecture (`"arm64"` or `"x86_64"`) and host platform
-    /// (`"darwin-arm64"`, `"linux-x86_64"`, or `"linux-arm64"`).
+    /// (`"darwin-arm64"`, `"linux-x86_64"`, `"linux-arm64"`, `"windows-x86_64"`, or
+    /// `"windows-arm64"`).
     #[must_use]
     pub fn with_target(
         mut self,
@@ -286,17 +316,6 @@ impl RuntimeInstaller {
     /// Inspect cache status for all locked components applicable to this host target
     /// without making network requests.
     pub fn status(&self) -> OciResult<Vec<RuntimeArtifactStatus>> {
-        struct StatusCheck {
-            component: RuntimeComponent,
-            path: PathBuf,
-            reference: String,
-            expected_sha256: String,
-            expected_size: u64,
-            is_ext4: bool,
-            requires_executable: bool,
-            key: String,
-        }
-
         let receipt = read_installed_lock(&self.paths.runtime_dir);
         let kernel = self.lock.kernel_for_arch(&self.target_arch)?;
         let default_img = self.lock.default_image_for_arch(&self.target_arch)?;
@@ -324,32 +343,8 @@ impl RuntimeInstaller {
             },
         ];
 
-        if self.target_platform.starts_with("darwin-") {
-            let runner_bin = self.selected_vz_runner_binary()?;
-            checks.push(StatusCheck {
-                component: RuntimeComponent::VzRunner,
-                path: self.paths.vz_runner_path(),
-                reference: self.lock.runners.vz.reference.clone(),
-                expected_sha256: runner_bin.sha256.clone(),
-                expected_size: runner_bin.size,
-                is_ext4: false,
-                requires_executable: true,
-                key: "vz_runner".to_string(),
-            });
-        } else if self.target_platform.starts_with("linux-") {
-            if let Ok(fc_entry) = self.lock.firecracker_runner() {
-                let fc_bin = self.selected_firecracker_binary()?;
-                checks.push(StatusCheck {
-                    component: RuntimeComponent::Firecracker,
-                    path: self.paths.firecracker_path(),
-                    reference: fc_entry.reference.clone(),
-                    expected_sha256: fc_bin.sha256.clone(),
-                    expected_size: fc_bin.size,
-                    is_ext4: false,
-                    requires_executable: true,
-                    key: "firecracker".to_string(),
-                });
-            }
+        if let Some(runner_check) = self.runner_status_check()? {
+            checks.push(runner_check);
         }
 
         checks.push(StatusCheck {
@@ -384,6 +379,51 @@ impl RuntimeInstaller {
             });
         }
         Ok(statuses)
+    }
+
+    fn runner_status_check(&self) -> OciResult<Option<StatusCheck>> {
+        if self.target_platform.starts_with("darwin-") {
+            let runner_bin = self.selected_vz_runner_binary()?;
+            return Ok(Some(StatusCheck {
+                component: RuntimeComponent::VzRunner,
+                path: self.paths.vz_runner_path(),
+                reference: self.lock.runners.vz.reference.clone(),
+                expected_sha256: runner_bin.sha256.clone(),
+                expected_size: runner_bin.size,
+                is_ext4: false,
+                requires_executable: true,
+                key: "vz_runner".to_string(),
+            }));
+        }
+        if self.target_platform.starts_with("linux-") {
+            if let Ok(fc_entry) = self.lock.firecracker_runner() {
+                let fc_bin = self.selected_firecracker_binary()?;
+                return Ok(Some(StatusCheck {
+                    component: RuntimeComponent::Firecracker,
+                    path: self.paths.firecracker_path(),
+                    reference: fc_entry.reference.clone(),
+                    expected_sha256: fc_bin.sha256.clone(),
+                    expected_size: fc_bin.size,
+                    is_ext4: false,
+                    requires_executable: true,
+                    key: "firecracker".to_string(),
+                }));
+            }
+        } else if self.target_platform.starts_with("windows-") {
+            let ov_entry = self.lock.openvmm_runner()?;
+            let ov_bin = self.selected_openvmm_binary()?;
+            return Ok(Some(StatusCheck {
+                component: RuntimeComponent::Openvmm,
+                path: self.immutable_binary_path(&ov_bin.uncompressed_sha256, "openvmm.exe"),
+                reference: ov_entry.reference.clone(),
+                expected_sha256: ov_bin.uncompressed_sha256.clone(),
+                expected_size: ov_bin.uncompressed_size,
+                is_ext4: false,
+                requires_executable: false,
+                key: "openvmm".to_string(),
+            }));
+        }
+        Ok(None)
     }
 
     /// Ensure all requested `components` exist locally and match the pinned lockfile.
@@ -469,6 +509,9 @@ impl RuntimeInstaller {
                 RuntimeComponent::Firecracker => {
                     self.install_firecracker(&client, &mut receipt).await?;
                 }
+                RuntimeComponent::Openvmm => {
+                    self.install_openvmm(&client, &mut receipt).await?;
+                }
                 RuntimeComponent::Node24 => {
                     self.install_node24(&client, &mut receipt).await?;
                 }
@@ -501,6 +544,10 @@ impl RuntimeInstaller {
             .selected_firecracker_binary()
             .ok()
             .map(|bin| self.immutable_binary_path(&bin.sha256, "firecracker"));
+        let immutable_openvmm_path = self
+            .selected_openvmm_binary()
+            .ok()
+            .map(|bin| self.immutable_binary_path(&bin.uncompressed_sha256, "openvmm.exe"));
         let default_image_expected_sha256 = self
             .lock
             .default_image_for_arch(&self.target_arch)
@@ -518,6 +565,7 @@ impl RuntimeInstaller {
             immutable_vz_runner_path,
             firecracker_path: self.paths.firecracker_path(),
             immutable_firecracker_path,
+            immutable_openvmm_path,
             default_image_path: self.paths.default_image_path(),
             default_image_expected_sha256,
         }
@@ -650,6 +698,10 @@ impl RuntimeInstaller {
             .firecracker_binary_for_target(&self.target_platform)
     }
 
+    fn selected_openvmm_binary(&self) -> OciResult<&CompressedBinaryArtifact> {
+        self.lock.openvmm_binary_for_target(&self.target_platform)
+    }
+
     fn is_executable_pair_valid(
         dest: &Path,
         immutable: &Path,
@@ -740,6 +792,20 @@ impl RuntimeInstaller {
                     bin,
                     receipt.entries.get("firecracker"),
                 )
+            }
+            RuntimeComponent::Openvmm => {
+                let ov = self.lock.openvmm_runner()?;
+                let bin = self.selected_openvmm_binary()?;
+                let immutable = self.immutable_binary_path(&bin.uncompressed_sha256, "openvmm.exe");
+                classify_cached_artifact(
+                    &immutable,
+                    &ov.reference,
+                    &bin.uncompressed_sha256,
+                    bin.uncompressed_size,
+                    false,
+                    false,
+                    receipt.entries.get("openvmm"),
+                ) == ArtifactCacheState::Verified
             }
             RuntimeComponent::Node24 => {
                 let default_img = self.lock.default_image_for_arch(&self.target_arch)?;
@@ -910,6 +976,69 @@ impl RuntimeInstaller {
         receipt.entries.insert(
             "firecracker".to_string(),
             record_receipt(&dest, &fc.reference, &bin.sha256, bin.size)?,
+        );
+        Ok(())
+    }
+
+    async fn install_openvmm(
+        &self,
+        client: &OciClient,
+        receipt: &mut InstalledLockState,
+    ) -> OciResult<()> {
+        let ov = self.lock.openvmm_runner()?;
+        let bin = self.selected_openvmm_binary()?.clone();
+        let img_ref = ImageReference::parse(&ov.reference)?;
+        let manifest = fetch_single_manifest(client, &img_ref).await?;
+        let layer = find_artifact_descriptor(&manifest, &bin.file, OPENVMM_MEDIA_TYPE).ok_or_else(
+            || {
+                OciError::InvalidManifest(format!(
+                    "OCI artifact {img_ref} missing layer {}",
+                    bin.file
+                ))
+            },
+        )?;
+        verify_layer_digest(&bin.file, &layer.digest, &bin.compressed_sha256)?;
+
+        let staging = tempfile::Builder::new()
+            .prefix(".tmp-openvmm-")
+            .tempdir_in(&self.paths.runtime_dir)?;
+        let zst_path = staging.path().join(&bin.file);
+        let len = client
+            .download_blob_to_file(
+                &img_ref,
+                &layer.digest,
+                &zst_path,
+                MAX_KERNEL_OR_BINARY_BYTES,
+            )
+            .await?;
+        if len != bin.compressed_size {
+            return Err(OciError::DigestMismatch(format!(
+                "downloaded {} size {len} differed from lock {}",
+                bin.file, bin.compressed_size
+            )));
+        }
+
+        let immutable_dest = self.immutable_binary_path(&bin.uncompressed_sha256, "openvmm.exe");
+        decompress_zstd_blocking(
+            zst_path,
+            immutable_dest.clone(),
+            bin.compressed_sha256.clone(),
+            bin.uncompressed_size,
+            bin.uncompressed_sha256.clone(),
+            false,
+            0o755,
+        )
+        .await?;
+
+        receipt.schema_version = RUNTIME_LOCK_SCHEMA_VERSION;
+        receipt.entries.insert(
+            "openvmm".to_string(),
+            record_receipt(
+                &immutable_dest,
+                &ov.reference,
+                &bin.uncompressed_sha256,
+                bin.uncompressed_size,
+            )?,
         );
         Ok(())
     }
@@ -1170,12 +1299,19 @@ fn persist_file_atomic(src: &Path, dest: &Path, mode: u32) -> OciResult<()> {
 
 fn open_pull_lock(runtime_dir: &Path) -> OciResult<fs::File> {
     let path = runtime_dir.join(PULL_LOCK_FILENAME);
-    reject_if_symlink(&path)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    {
+        local_sandbox_win32::open_or_create_lock_file_owner_only(&path).map_err(OciError::Io)
+    }
+    #[cfg(not(windows))]
+    {
+        reject_if_symlink(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        Ok(opts.open(path)?)
+    }
 }
 
 fn read_installed_lock(runtime_dir: &Path) -> InstalledLockState {
@@ -1270,9 +1406,10 @@ mod tests {
     use super::*;
     use crate::auth::CredentialLookupOptions;
     use crate::runtime_lock::{
-        CompressedExt4Artifact, CompressedKernelArtifact, DefaultImageArchArtifacts,
-        DefaultImageLockEntry, FirecrackerRunnerLockEntry, KernelArchArtifacts, KernelLockEntry,
-        RunnerLockEntry, RunnersLockEntry,
+        CompressedBinaryArtifact, CompressedExt4Artifact, CompressedKernelArtifact,
+        DefaultImageArchArtifacts, DefaultImageLockEntry, FirecrackerRunnerLockEntry,
+        KernelArchArtifacts, KernelLockEntry, OpenvmmRunnerLockEntry, RunnerLockEntry,
+        RunnersLockEntry,
     };
     use axum::{
         body::Body,
@@ -1332,6 +1469,8 @@ mod tests {
         let vz_bin = b"fake-local-sandbox-vz-binary".to_vec();
         let fc_x86_bin = b"fake-firecracker-linux-x86_64-binary".to_vec();
         let fc_arm_bin = b"fake-firecracker-linux-arm64-binary".to_vec();
+        let openvmm_x86_raw = b"MZ-fake-openvmm-windows-x86_64-pe-binary".to_vec();
+        let openvmm_x86_zst = zstd_compress(&openvmm_x86_raw);
 
         let mut ext4_arm_raw = vec![0_u8; 2 * 1024 * 1024];
         ext4_arm_raw[0x438] = 0x53;
@@ -1416,6 +1555,14 @@ mod tests {
                     fc_arm_bin.clone(),
                 ),
             ],
+        );
+        let openvmm_digest = insert_artifact(
+            "vercel-labs/local-sandbox/openvmm",
+            vec![(
+                "openvmm-windows-x86_64.exe.zst",
+                OPENVMM_MEDIA_TYPE,
+                openvmm_x86_zst.clone(),
+            )],
         );
         let node24_digest = insert_artifact(
             "vercel-labs/local-sandbox/runtime-node24",
@@ -1565,6 +1712,18 @@ mod tests {
             },
         );
 
+        let mut openvmm_bins = BTreeMap::new();
+        openvmm_bins.insert(
+            "windows-x86_64".to_string(),
+            CompressedBinaryArtifact {
+                file: "openvmm-windows-x86_64.exe.zst".to_string(),
+                compressed_sha256: blob_sha256(&openvmm_x86_zst),
+                compressed_size: openvmm_x86_zst.len() as u64,
+                uncompressed_sha256: blob_sha256(&openvmm_x86_raw),
+                uncompressed_size: openvmm_x86_raw.len() as u64,
+            },
+        );
+
         let mut img_arches = BTreeMap::new();
         img_arches.insert(
             "arm64".to_string(),
@@ -1610,6 +1769,12 @@ mod tests {
                     reference: format!("{addr}/vercel-labs/local-sandbox/firecracker@{fc_digest}"),
                     version: "v1.18.0".to_string(),
                     binaries: fc_bins,
+                }),
+                openvmm: Some(OpenvmmRunnerLockEntry {
+                    reference: format!("{addr}/vercel-labs/local-sandbox/openvmm@{openvmm_digest}"),
+                    version: "v0.6.0".to_string(),
+                    build_key: "openvmm-v0.6.0-test".to_string(),
+                    binaries: openvmm_bins,
                 }),
             },
             default_image: DefaultImageLockEntry {
@@ -1812,6 +1977,116 @@ mod tests {
         assert!(second.pulled.is_empty());
         assert_eq!(second.cached, linux_components);
         assert_eq!(requests.load(Ordering::SeqCst), reqs_after_pull);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_installer_selects_windows_x86_64_and_immutable_openvmm_only() {
+        let (_addr, lock, requests, handle) = start_mock_ghcr().await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimeInstallPaths {
+            runtime_dir: dir.path().join("runtime"),
+            images_dir: dir.path().join("images"),
+            default_image_filename: "default.ext4".to_string(),
+        };
+        let installer = RuntimeInstaller::new(lock.clone(), paths.clone(), test_client_config())
+            .with_target("x86_64", "windows-x86_64");
+        let windows_components = installer.default_components();
+        assert_eq!(
+            windows_components,
+            [
+                RuntimeComponent::Kernel,
+                RuntimeComponent::Openvmm,
+                RuntimeComponent::Node24,
+            ]
+        );
+
+        let offline_err = installer
+            .ensure_components(windows_components, true, false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(offline_err, OciError::Offline(_)));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        let report = installer
+            .ensure_components(windows_components, false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.pulled, windows_components);
+        assert!(report.cached.is_empty());
+        assert_eq!(report.kernel_path, paths.kernel_path_for_arch("x86_64"));
+        assert_eq!(report.initrd_path, paths.initrd_path_for_arch("x86_64"));
+        assert!(report.immutable_vz_runner_path.is_none());
+        assert!(report.immutable_firecracker_path.is_none());
+
+        let imm_openvmm = report
+            .immutable_openvmm_path
+            .as_ref()
+            .expect("windows-x86_64 immutable openvmm path");
+        assert!(imm_openvmm.is_file());
+        assert_eq!(
+            fs::read(imm_openvmm).unwrap(),
+            b"MZ-fake-openvmm-windows-x86_64-pe-binary"
+        );
+        // Windows intentionally omits a mutable `runtime_dir\openvmm.exe` alias.
+        assert!(!paths.runtime_dir.join("openvmm.exe").exists());
+        validate_ext4_magic(&paths.default_image_path()).unwrap();
+
+        let statuses = installer.status().unwrap();
+        assert_eq!(statuses.len(), 4);
+        assert!(statuses
+            .iter()
+            .all(|s| s.state == ArtifactCacheState::Verified));
+        let openvmm_status = statuses
+            .iter()
+            .find(|s| s.component == RuntimeComponent::Openvmm)
+            .expect("openvmm status entry");
+        assert_eq!(openvmm_status.path, *imm_openvmm);
+
+        let reqs_after_pull = requests.load(Ordering::SeqCst);
+        let second = installer
+            .ensure_components(windows_components, true, false, None)
+            .await
+            .unwrap();
+        assert!(second.pulled.is_empty());
+        assert_eq!(second.cached, windows_components);
+        assert_eq!(requests.load(Ordering::SeqCst), reqs_after_pull);
+
+        // Corrupt immutable openvmm.exe -> offline fails, online repairs only Openvmm.
+        fs::write(imm_openvmm, b"corrupt-openvmm").unwrap();
+        assert!(matches!(
+            installer
+                .ensure_components(windows_components, true, false, None)
+                .await
+                .unwrap_err(),
+            OciError::Offline(_)
+        ));
+        let repaired = installer
+            .ensure_components(windows_components, false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(repaired.pulled, vec![RuntimeComponent::Openvmm]);
+        assert_eq!(repaired.cached.len(), 2);
+        assert_eq!(
+            fs::read(imm_openvmm).unwrap(),
+            b"MZ-fake-openvmm-windows-x86_64-pe-binary"
+        );
+        assert!(!paths.runtime_dir.join("openvmm.exe").exists());
+
+        // `windows-arm64` is intentionally unpinned in Phase 1 and fails with PlatformNotFound.
+        let arm64_installer = RuntimeInstaller::new(lock, paths, test_client_config())
+            .with_target("arm64", "windows-arm64");
+        assert!(matches!(
+            arm64_installer.status(),
+            Err(OciError::PlatformNotFound { .. })
+        ));
+        assert!(matches!(
+            arm64_installer
+                .ensure_components(&[RuntimeComponent::Openvmm], false, false, None)
+                .await,
+            Err(OciError::PlatformNotFound { .. })
+        ));
 
         handle.abort();
     }

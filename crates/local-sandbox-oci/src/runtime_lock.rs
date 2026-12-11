@@ -17,7 +17,7 @@ pub fn current_host_arch() -> OciResult<&'static str> {
 }
 
 /// Map the current host OS and CPU architecture to its `runtime-lock.json` target key
-/// (`"darwin-arm64"`, `"linux-x86_64"`, or `"linux-arm64"`).
+/// (`"darwin-arm64"`, `"linux-x86_64"`, `"linux-arm64"`, `"windows-x86_64"`, or `"windows-arm64"`).
 pub fn current_host_target() -> OciResult<&'static str> {
     host_target_for(std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -54,7 +54,8 @@ pub struct RuntimeLock {
     pub schema_version: u32,
     /// Pinned Kata kernel + initrd OCI artifact keyed by guest architecture.
     pub kernel: KernelLockEntry,
-    /// Pinned hypervisor runner OCI artifacts (`vz` on macOS, `firecracker` on Linux).
+    /// Pinned hypervisor runner OCI artifacts (`vz` on macOS, `firecracker` on Linux,
+    /// `openvmm` on Windows).
     pub runners: RunnersLockEntry,
     /// Pinned prebuilt default pure-ext4 rootfs image (`node24`) keyed by guest architecture.
     pub default_image: DefaultImageLockEntry,
@@ -106,7 +107,8 @@ pub struct PlainArtifact {
     pub size: u64,
 }
 
-/// Pinned hypervisor runners grouped by provider (`vz` on macOS, `firecracker` on Linux).
+/// Pinned hypervisor runners grouped by provider (`vz` on macOS, `firecracker` on Linux,
+/// `openvmm` on Windows).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RunnersLockEntry {
     /// Pinned `local-sandbox-vz` Swift runner OCI artifact (macOS).
@@ -114,6 +116,9 @@ pub struct RunnersLockEntry {
     /// Optional pinned upstream Firecracker static VMM OCI artifact (Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firecracker: Option<FirecrackerRunnerLockEntry>,
+    /// Optional pinned `OpenVMM` native WHP VMM OCI artifact (Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvmm: Option<OpenvmmRunnerLockEntry>,
 }
 
 /// Pinned `local-sandbox-vz` Swift runner artifact descriptor.
@@ -140,6 +145,34 @@ pub struct FirecrackerRunnerLockEntry {
     pub version: String,
     /// Per-target static binaries (`linux-x86_64`, `linux-arm64`).
     pub binaries: BTreeMap<String, PlainArtifact>,
+}
+
+/// Pinned `OpenVMM` WHP VMM binary artifact descriptor (Windows).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenvmmRunnerLockEntry {
+    /// Exact `ghcr.io/.../openvmm@sha256:...` digest reference.
+    pub reference: String,
+    /// Upstream `OpenVMM` release tag (e.g. `v0.6.0`).
+    pub version: String,
+    /// Deterministic build key from `openvmm-ghcr.yml`.
+    pub build_key: String,
+    /// Per-target zstd-compressed binaries (`windows-x86_64`).
+    pub binaries: BTreeMap<String, CompressedBinaryArtifact>,
+}
+
+/// Compressed executable artifact entry (e.g. `openvmm-windows-x86_64.exe.zst` -> `openvmm.exe`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompressedBinaryArtifact {
+    /// ORAS layer filename (`openvmm-windows-x86_64.exe.zst`).
+    pub file: String,
+    /// Compressed zstd layer blob SHA-256 (64 lowercase hex).
+    pub compressed_sha256: String,
+    /// Compressed zstd layer byte length.
+    pub compressed_size: u64,
+    /// Uncompressed binary SHA-256 (64 lowercase hex).
+    pub uncompressed_sha256: String,
+    /// Uncompressed binary byte length.
+    pub uncompressed_size: u64,
 }
 
 /// Pinned prebuilt `node24` sparse ext4 rootfs artifact descriptor across guest architectures.
@@ -250,6 +283,28 @@ impl RuntimeLock {
             })
     }
 
+    /// Return the pinned `OpenVMM` runner lock entry when configured.
+    pub fn openvmm_runner(&self) -> OciResult<&OpenvmmRunnerLockEntry> {
+        self.runners
+            .openvmm
+            .as_ref()
+            .ok_or_else(|| OciError::PlatformNotFound {
+                reference: "runtime-lock.json".to_string(),
+                detail: "openvmm runner is not yet pinned in runtime-lock.json".to_string(),
+            })
+    }
+
+    /// Resolve the pinned `OpenVMM` binary for `target` (e.g. `"windows-x86_64"`).
+    pub fn openvmm_binary_for_target(&self, target: &str) -> OciResult<&CompressedBinaryArtifact> {
+        let ov = self.openvmm_runner()?;
+        ov.binaries
+            .get(target)
+            .ok_or_else(|| OciError::PlatformNotFound {
+                reference: ov.reference.clone(),
+                detail: format!("missing openvmm binary for target {target:?}"),
+            })
+    }
+
     /// Validate schema version, digest references, and 64-hex hashes.
     pub fn validate(&self) -> OciResult<()> {
         if self.schema_version != RUNTIME_LOCK_SCHEMA_VERSION {
@@ -317,6 +372,30 @@ impl RuntimeLock {
                 )?;
             }
         }
+
+        if let Some(ov) = &self.runners.openvmm {
+            validate_pinned_ref("runners.openvmm", &ov.reference)?;
+            if ov.version.trim().is_empty() {
+                return Err(OciError::InvalidManifest(
+                    "runtime lock runners.openvmm.version must not be empty".to_string(),
+                ));
+            }
+            if ov.build_key.trim().is_empty() {
+                return Err(OciError::InvalidManifest(
+                    "runtime lock runners.openvmm.build_key must not be empty".to_string(),
+                ));
+            }
+            for (target, bin) in &ov.binaries {
+                validate_hex64(
+                    &format!("runners.openvmm.binaries.{target}.compressed_sha256"),
+                    &bin.compressed_sha256,
+                )?;
+                validate_hex64(
+                    &format!("runners.openvmm.binaries.{target}.uncompressed_sha256"),
+                    &bin.uncompressed_sha256,
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -356,13 +435,24 @@ mod tests {
         let vz_bin = lock
             .vz_binary_for_target("darwin-arm64")
             .expect("darwin-arm64 vz-runner pinned");
+        let openvmm_runner = lock.openvmm_runner().expect("openvmm runner pinned");
+        let openvmm_bin = lock
+            .openvmm_binary_for_target("windows-x86_64")
+            .expect("windows-x86_64 openvmm pinned");
         assert_ne!(arm_kernel.vmlinux_zst.compressed_sha256, zero);
         assert_ne!(arm_kernel.initrd_gz.sha256, zero);
         assert_ne!(arm_img.disk_zst.expanded_sha256, zero);
         assert_ne!(vz_bin.sha256, zero);
+        assert_ne!(openvmm_bin.compressed_sha256, zero);
+        assert_ne!(openvmm_bin.uncompressed_sha256, zero);
         assert!(!lock.kernel.reference.contains(&zero));
         assert!(!lock.runners.vz.reference.contains(&zero));
+        assert!(!openvmm_runner.reference.contains(&zero));
         assert!(!lock.default_image.reference.contains(&zero));
+        assert!(matches!(
+            lock.openvmm_binary_for_target("windows-arm64"),
+            Err(OciError::PlatformNotFound { .. })
+        ));
     }
 
     #[test]
