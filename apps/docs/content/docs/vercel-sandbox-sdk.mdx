@@ -7,14 +7,38 @@ description: Point the official Vercel Sandbox SDK at a local guest-sandbox daem
 
 ## Pointing `@vercel/sandbox` at a local daemon
 
-Pass the daemon's loopback `endpoint` and bearer `token` to `@vercel/sandbox` via `baseUrl` (or `VERCEL_SANDBOX_API_URL`):
+Read the daemon's loopback `endpoint` and bearer `token` from `<instance-dir>/runtime.json` and route `@vercel/sandbox` requests to it with a small `fetch` wrapper (with placeholder `teamId` / `projectId` values):
 
 ```ts
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
 import { Sandbox } from "@vercel/sandbox";
 
+const runtime = JSON.parse(
+  fs.readFileSync(
+    path.join(os.homedir(), ".guest-sandbox/dev/runtime.json"),
+    "utf8",
+  ),
+);
+
+const localFetch: typeof fetch = (input, init) => {
+  const url = new URL(
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url,
+  );
+  const target = new URL(url.pathname + url.search, runtime.endpoint);
+  return fetch(target, init);
+};
+
 const sandbox = await Sandbox.create({
-  baseUrl: process.env.GUEST_SANDBOX_ENDPOINT,
-  token: process.env.GUEST_SANDBOX_TOKEN,
+  token: runtime.token,
+  teamId: "team_local",
+  projectId: "prj_local",
+  fetch: localFetch,
   runtime: "node24",
   ports: [3000],
 });

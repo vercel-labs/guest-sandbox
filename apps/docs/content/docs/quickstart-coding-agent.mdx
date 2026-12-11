@@ -13,11 +13,11 @@ In one terminal, start `guest-sandbox-daemon`:
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/agent-demo
 ```
 
-The daemon prints a `guest-sandbox-daemon-ready` JSON line containing `endpoint` (a loopback URL) and `token` (a fresh bearer token for this instance). If you haven't run `guest-sandbox runtime pull` yet, the daemon pulls and verifies the pinned kernel, runner, and `node24` disk image automatically.
+The daemon prints a `guest-sandbox-daemon-ready` JSON line containing `endpoint` (a loopback URL) and `token` (a fresh bearer token for this instance), and writes the same connection info to `~/.guest-sandbox/agent-demo/runtime.json`. If you haven't run `guest-sandbox runtime pull` yet, the daemon pulls and verifies the pinned kernel, runner, and `node24` disk image automatically.
 
 ## 2. Create a sandbox and bind credentials at the egress proxy
 
-Instead of passing `ANTHROPIC_API_KEY` or `AI_GATEWAY_API_KEY` directly into the VM, give the guest an opaque placeholder (`scb_ph_v1_...`) and register an [SCB v0.1](https://sandbox-credential-binding.labs.vercel.dev) grant on the host daemon. When the agent calls the provider over HTTPS, `guest-sandbox-daemon` checks the target host, header slot, and TTL, then substitutes the real secret on the wire.
+Instead of passing `AI_GATEWAY_API_KEY` directly into the VM, give the guest an opaque placeholder (`scb_ph_v1_...`) and register an [SCB v0.1](https://sandbox-credential-binding.labs.vercel.dev) authoring grant on the host daemon. When the agent calls the provider over HTTPS, `guest-sandbox-daemon` checks the target host, header slot, and TTL, then substitutes the real secret on the wire.
 
 ```ts
 import fs from "node:fs";
@@ -25,46 +25,88 @@ import path from "node:path";
 import os from "node:os";
 import { Sandbox } from "@vercel/sandbox";
 
-const state = JSON.parse(
+const runtime = JSON.parse(
   fs.readFileSync(
-    path.join(os.homedir(), ".guest-sandbox/agent-demo/state.json"),
+    path.join(os.homedir(), ".guest-sandbox/agent-demo/runtime.json"),
     "utf8",
   ),
 );
 
 const placeholder = "scb_ph_v1_demo_ai_gateway_placeholder";
 
+// Route @vercel/sandbox requests to the local daemon (using a custom fetch
+// until @vercel/sandbox exposes `baseUrl` natively).
+const localFetch: typeof fetch = (input, init) => {
+  const url = new URL(
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url,
+  );
+  const target = new URL(url.pathname + url.search, runtime.endpoint);
+  return fetch(target, init);
+};
+
 const sandbox = await Sandbox.create({
-  baseUrl: state.endpoint,
-  token: state.token,
+  token: runtime.token,
+  teamId: "team_local",
+  projectId: "prj_local",
+  fetch: localFetch,
   runtime: "node24",
   networkPolicy: {
-    mode: "custom",
     allow: ["ai-gateway.vercel.sh", "registry.npmjs.org", "github.com"],
   },
 });
 
-// Register a host-side SCB grant so the real key never enters guest memory.
+// Register a host-side SCB v0.1 authoring grant so the real key never enters guest memory.
 await fetch(
-  `${state.endpoint}/v1/local/sandboxes/${sandbox.sandboxId}/grants`,
+  `${runtime.endpoint}/v1/local/sandboxes/${sandbox.sandboxId}/grants`,
   {
     method: "PUT",
     headers: {
-      authorization: `Bearer ${state.token}`,
+      authorization: `Bearer ${runtime.token}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify({
-      grants: [
-        {
-          id: "ai-gateway",
-          placeholder,
-          secret: process.env.AI_GATEWAY_API_KEY,
-          target: { hosts: ["ai-gateway.vercel.sh"] },
-          binding: { slot: "authorization_bearer" },
-          expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    body: JSON.stringify([
+      {
+        spec_version: "0.1",
+        grant_id: "ai-gateway",
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        mode: "placeholder",
+        profile: {
+          spec_version: "0.1",
+          id: "profile-ai-gateway",
+          credentials: [
+            {
+              id: "token",
+              env: ["AI_GATEWAY_API_KEY"],
+              files: [],
+              placements: [{ kind: "authorization", scheme: "bearer" }],
+            },
+          ],
+          endpoints: [
+            {
+              host: "ai-gateway.vercel.sh",
+              port: 443,
+              rules: [
+                {
+                  action: "allow",
+                  methods: ["GET", "POST"],
+                  paths: ["/**"],
+                },
+              ],
+            },
+          ],
         },
-      ],
-    }),
+        bindings: {
+          token: {
+            placeholder,
+            secret: { kind: "inline", value: process.env.AI_GATEWAY_API_KEY },
+          },
+        },
+      },
+    ]),
   },
 );
 ```
@@ -72,10 +114,8 @@ await fetch(
 You can also inspect, rotate, or revoke grants from the CLI while the sandbox is running:
 
 ```bash
-guest-sandbox grants list \
-  --endpoint "$GUEST_SANDBOX_ENDPOINT" \
-  --token "$GUEST_SANDBOX_TOKEN" \
-  --sandbox "$SANDBOX_ID"
+guest-sandbox grants list "$SANDBOX_ID" \
+  --runtime-config ~/.guest-sandbox/agent-demo/runtime.json
 ```
 
 ## 3. Upload a workspace and run your coding agent

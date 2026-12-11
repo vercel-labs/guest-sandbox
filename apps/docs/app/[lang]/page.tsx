@@ -27,8 +27,9 @@ const landingLinks = [
   },
 ];
 
-const quickPreview = `npx guest-sandbox doctor
-npx guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev`;
+const quickPreview = `npm install --global guest-sandbox
+guest-sandbox doctor
+guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev`;
 
 export default async function Home() {
   if (project.mode === "docs") redirect("/docs");

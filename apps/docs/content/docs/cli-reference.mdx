@@ -48,17 +48,17 @@ guest-sandbox image unpack \
   --output ./rootfs.ext4 \
   --workdir /vercel/sandbox
 
-guest-sandbox image validate ./rootfs.ext4
+guest-sandbox image check --image ./rootfs.ext4
 ```
 
 ### `guest-sandbox grants`
 
-Inspect, apply, or revoke SCB v0.1 credential-binding grants on a running daemon.
+Inspect, apply, or revoke SCB v0.1 credential-binding grants on a running daemon. Pass `--runtime-config <path/to/runtime.json>` (or `--endpoint` and `--token`).
 
 ```bash
-guest-sandbox grants list --endpoint "$GUEST_SANDBOX_ENDPOINT" --token "$GUEST_SANDBOX_TOKEN" --sandbox "$SANDBOX_ID"
-guest-sandbox grants set --endpoint "$GUEST_SANDBOX_ENDPOINT" --token "$GUEST_SANDBOX_TOKEN" --sandbox "$SANDBOX_ID" --file ./grants.json
-guest-sandbox grants revoke --endpoint "$GUEST_SANDBOX_ENDPOINT" --token "$GUEST_SANDBOX_TOKEN" --sandbox "$SANDBOX_ID" --grant-id ai-gateway
+guest-sandbox grants list "$SANDBOX_ID" --runtime-config ~/.guest-sandbox/dev/runtime.json
+guest-sandbox grants set "$SANDBOX_ID" --file ./grants.json --runtime-config ~/.guest-sandbox/dev/runtime.json
+guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway --runtime-config ~/.guest-sandbox/dev/runtime.json
 ```
 
 ## `guest-sandbox-daemon`
