@@ -280,28 +280,6 @@ jobs:
             -p guest-sandbox-windows \
             -p guest-sandbox-daemon \
             -p guest-sandbox-cli
-      - name: Build static-CRT Windows E2E binaries
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:RUSTFLAGS = "-C target-feature=+crt-static"
-          cargo test --no-run -p guest-sandbox-windows --test whp_e2e
-          cargo build -p guest-sandbox-cli
-          New-Item -ItemType Directory -Force -Path dist-win-e2e | Out-Null
-          $testExe = Get-ChildItem -Path target\debug\deps -Filter 'whp_e2e-*.exe' |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if (-not $testExe) { throw "whp_e2e test executable not found" }
-          Copy-Item -Path $testExe.FullName -Destination dist-win-e2e\whp_e2e.exe -Force
-          Copy-Item -Path target\debug\guest-sandbox.exe -Destination dist-win-e2e\guest-sandbox.exe -Force
-      - name: Upload Windows E2E binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-whp-e2e-bins
-          path: dist-win-e2e/*
-          retention-days: 1
-          if-no-files-found: error
 
   rust:
     name: Rust
