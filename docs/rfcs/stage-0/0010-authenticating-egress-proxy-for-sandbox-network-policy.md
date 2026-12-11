@@ -2,7 +2,7 @@
 
 ## Summary
 
-`local-sandbox` honors the `@vercel/sandbox` network-policy surface by routing
+`guest-sandbox` honors the `@vercel/sandbox` network-policy surface by routing
 guest egress through a host-owned policy backend. Compatibility is behavioral:
 the public contract defines network-level host/CIDR filtering, request matching,
 header-injecting transforms, and request forwarding, while keeping real
@@ -31,7 +31,7 @@ placing real secrets inside guest state:
 - A host-side credential broker mints short-lived tokens, composes per-host
   transform rules (for example, `api.github.com` or an AI/API gateway), and
   applies them via `setNetworkPolicy` with a bounded lease expiry header
-  (`X-Local-Sandbox-Lease-Expires-At`).
+  (`X-Guest-Sandbox-Lease-Expires-At`).
 - The guest holds only sentinel placeholder credentials (such as a `REDACTED`
   token in CLI config). Guest tools send requests with the sentinel; the host
   egress proxy swaps the sentinel for the real token on the wire. Real secrets
@@ -47,22 +47,22 @@ rules.
 
 ## Detailed design
 
-A host-owned, in-process pure-Rust userspace network stack (`crates/local-sandbox-net`,
+A host-owned, in-process pure-Rust userspace network stack (`crates/guest-sandbox-net`,
 built on `smoltcp` with `#![forbid(unsafe_code)]`) terminates guest Ethernet
 frames directly inside the daemon process. Each sandbox VM attaches its virtio
-network device (`VZFileHandleNetworkDeviceAttachment` in `local-sandbox-vz`)
+network device (`VZFileHandleNetworkDeviceAttachment` in `guest-sandbox-vz`)
 over a private inherited `socketpair(AF_UNIX, SOCK_DGRAM)` file descriptor.
-`local-sandbox-net` owns Ethernet switching, ARP, ICMP, DHCP, policy-gated DNS,
+`guest-sandbox-net` owns Ethernet switching, ARP, ICMP, DHCP, policy-gated DNS,
 packet admission, policy evaluation, and outbound forwarding.
 
-_(Historical note: an initial prototype implemented `local-sandbox-net` as an
+_(Historical note: an initial prototype implemented `guest-sandbox-net` as an
 external Go helper process using `gvisor-tap-vsock` behind `vfkit`. That
 external helper and `vfkit` were subsequently retired in favor of the in-process
 pure-Rust `smoltcp` crate and native `Virtualization.framework` per RFC 0011,
 while preserving the exact Stage A / Stage B security boundary described below.)_
 
 **Stage A — host enforcement without interception.** Guest egress passes through
-`local-sandbox-net`, which inspects TLS ClientHello SNI and plain HTTP `Host`
+`guest-sandbox-net`, which inspects TLS ClientHello SNI and plain HTTP `Host`
 headers to enforce the allow-map (`*`, exact hosts, and `*.suffix` wildcards)
 without decrypting traffic. This makes `deny-all` and host-only allow-lists
 enforceable locally.
@@ -75,7 +75,7 @@ disposable guest trust store at boot — never into the developer's host OS trus
 store, keeping RFC 0003's host trust boundary intact). With plaintext HTTP in
 hand, the proxy evaluates `match` clauses, injects or replaces headers from
 `transform`, honors `forwardURL`, and delegates SCB grant evaluation to the
-embedded `local-sandbox-scb` engine. Hosts without inspection demands pass
+embedded `guest-sandbox-scb` engine. Hosts without inspection demands pass
 through at the TCP/SNI level without interception.
 
 Empty subnet structures carry no enforcement demand. Non-empty subnet allow/deny
@@ -86,7 +86,7 @@ abused to reach disallowed CIDR ranges or host loopback addresses.
 
 The daemon allocates one `socketpair(AF_UNIX, SOCK_DGRAM)` and starts one
 isolated `SmoltcpNetworkSession` before booting each sandbox VM, handing the
-peer file descriptor to `local-sandbox-vz`. Each session owns its own per-sandbox
+peer file descriptor to `guest-sandbox-vz`. Each session owns its own per-sandbox
 interception CA, policy store, active connection registry, and lease expiry
 timer. If a sandbox's network session fails or stops, the sandbox fails closed
 rather than leaving a restrictive policy silently unenforced.
@@ -122,7 +122,7 @@ never request headers or credentials.
   - unclassified protocols (missing/malformed identity, HTTP `CONNECT`, QUIC,
     external UDP, external ICMP) rejected.
 
-After a `Host` or SNI identity is approved, `local-sandbox-net` resolves and dials
+After a `Host` or SNI identity is approved, `guest-sandbox-net` resolves and dials
 that hostname on the requested transport port rather than dialing the guest-chosen
 destination IP. This prevents an allowed name from being used as a label for a
 connection to an arbitrary IP address.
@@ -143,7 +143,7 @@ connection to an arbitrary IP address.
 - **Run an external Go network helper binary**: Used during initial prototyping,
   but added a separate Go toolchain, GHCR binary distribution, per-VM process
   supervision, and IPC serialization overhead compared to embedding a pure-Rust
-  `smoltcp` stack directly in `local-sandbox-daemon`.
+  `smoltcp` stack directly in `guest-sandbox-daemon`.
 - **Keep the `unsupported` boundary permanently**: Leaves credential-brokering
   workflows (`gh`, git over HTTPS, authenticated API gateways) unusable in local
   sandboxes.

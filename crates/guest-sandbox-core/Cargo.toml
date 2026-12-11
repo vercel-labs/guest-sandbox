@@ -1,0 +1,42 @@
+[package]
+name = "guest-sandbox-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+guest-sandbox-protocol = { path = "../guest-sandbox-protocol" }
+guest-sandbox-scb = { path = "../guest-sandbox-scb" }
+rcgen.workspace = true
+rustls = { workspace = true, features = ["ring"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tokio-rustls.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+async-io.workspace = true
+guest-sandbox-win32 = { path = "../guest-sandbox-win32" }
+socket2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

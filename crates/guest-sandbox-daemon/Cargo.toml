@@ -1,0 +1,52 @@
+[package]
+name = "guest-sandbox-daemon"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+flate2.workspace = true
+guest-sandbox-core = { path = "../guest-sandbox-core" }
+guest-sandbox-oci = { path = "../guest-sandbox-oci" }
+guest-sandbox-scb = { path = "../guest-sandbox-scb" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guest-sandbox-vz = { path = "../guest-sandbox-vz" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+guest-sandbox-linux = { path = "../guest-sandbox-linux" }
+
+[target.'cfg(windows)'.dependencies]
+guest-sandbox-win32 = { path = "../guest-sandbox-win32" }
+guest-sandbox-windows = { path = "../guest-sandbox-windows" }
+
+[dev-dependencies]
+guest-sandbox-net = { path = "../guest-sandbox-net" }
+rustls = { workspace = true, features = ["ring"] }
+rustls-pki-types.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+zeroize.workspace = true

@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/kernel
+        default: ghcr.io/vercel-labs/guest-sandbox/kernel
         type: string
 
 permissions:
@@ -56,9 +56,9 @@ jobs:
           set -euo pipefail
           source_hash=$(
             find \
-              crates/local-sandbox-guest-agent \
-              crates/local-sandbox-protocol \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-guest-agent \
+              crates/guest-sandbox-protocol \
+              crates/guest-sandbox-xtask \
               scripts/build-initrd.sh \
               .github/workflows/kernel-ghcr.yml \
               Cargo.toml \
@@ -71,9 +71,9 @@ jobs:
               | cut -d' ' -f1
           )
           source_revision=$(git log -1 --format=%H -- \
-            crates/local-sandbox-guest-agent \
-            crates/local-sandbox-protocol \
-            crates/local-sandbox-xtask \
+            crates/guest-sandbox-guest-agent \
+            crates/guest-sandbox-protocol \
+            crates/guest-sandbox-xtask \
             scripts/build-initrd.sh \
             .github/workflows/kernel-ghcr.yml \
             LICENSE)
@@ -141,7 +141,7 @@ jobs:
           kconfig="work/${config_member#./}"
 
           file "$vmlinux" | tee work/kernel-file.txt
-          cargo run --locked -p local-sandbox-xtask -- verify-kernel --arch "$TARGET_ARCH" "$vmlinux"
+          cargo run --locked -p guest-sandbox-xtask -- verify-kernel --arch "$TARGET_ARCH" "$vmlinux"
           if [ "$TARGET_ARCH" = "arm64" ]; then
             required_opts=(
               CONFIG_PCI_HOST_GENERIC=y
@@ -290,9 +290,9 @@ jobs:
             "${CC_ENV}=${zig_cc}" \
             "${AR_ENV}=${zig_ar}" \
             RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld" \
-            cargo build --release --target "$RUST_TARGET" -p local-sandbox-guest-agent
+            cargo build --release --target "$RUST_TARGET" -p guest-sandbox-guest-agent
 
-          agent_bin="target/${RUST_TARGET}/release/local-sandbox-guest-agent"
+          agent_bin="target/${RUST_TARGET}/release/guest-sandbox-guest-agent"
           file_desc="$(file "$agent_bin")"
           echo "$file_desc"
           echo "$file_desc" | grep -q "$FILE_PATTERN"
@@ -302,10 +302,10 @@ jobs:
           sha256sum "$agent_bin" | cut -d' ' -f1 > "dist/guest-agent-${TARGET_ARCH}.sha256"
 
           notices_file="GUEST_AGENT_THIRD_PARTY_NOTICES-${TARGET_ARCH}.txt"
-          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices \
-            --packages local-sandbox-guest-agent \
+          cargo run --locked -p guest-sandbox-xtask -- generate-third-party-notices \
+            --packages guest-sandbox-guest-agent \
             --target "$RUST_TARGET" \
-            --title "LOCAL-SANDBOX GUEST AGENT (${TARGET_ARCH}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --title "GUEST-SANDBOX GUEST AGENT (${TARGET_ARCH}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
             --output "dist/${notices_file}"
           test -s "dist/${notices_file}"
           sha256sum "dist/${notices_file}" \
@@ -412,7 +412,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build-initrd.sh \
-            --agent "target/${RUST_TARGET}/release/local-sandbox-guest-agent" \
+            --agent "target/${RUST_TARGET}/release/guest-sandbox-guest-agent" \
             --mke2fs work/e2fsprogs/misc/mke2fs \
             --output "dist/initrd-${TARGET_ARCH}.cpio.gz" \
             --sha256-output "dist/initrd-${TARGET_ARCH}.cpio.gz.sha256"
@@ -450,9 +450,9 @@ jobs:
           set -euo pipefail
           source_hash=$(
             find \
-              crates/local-sandbox-guest-agent \
-              crates/local-sandbox-protocol \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-guest-agent \
+              crates/guest-sandbox-protocol \
+              crates/guest-sandbox-xtask \
               scripts/build-initrd.sh \
               .github/workflows/kernel-ghcr.yml \
               Cargo.toml \
@@ -466,9 +466,9 @@ jobs:
           )
           main_build_key="kata-${KATA_VERSION}-linux-${KATA_KERNEL_VERSION}-${source_hash:0:16}"
           main_source_revision=$(git log -1 --format=%H -- \
-            crates/local-sandbox-guest-agent \
-            crates/local-sandbox-protocol \
-            crates/local-sandbox-xtask \
+            crates/guest-sandbox-guest-agent \
+            crates/guest-sandbox-protocol \
+            crates/guest-sandbox-xtask \
             scripts/build-initrd.sh \
             .github/workflows/kernel-ghcr.yml \
             LICENSE)
@@ -501,13 +501,13 @@ jobs:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
           set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/kernel"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/kernel"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
           fi
           source_repo="${OCI_REPOSITORY}-source"
-          expected_source="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/kernel-source"
+          expected_source="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/kernel-source"
           if [ "$source_repo" != "$expected_source" ]; then
             echo "::error::Corresponding Source OCI repository must be $expected_source"
             exit 1
@@ -621,7 +621,7 @@ jobs:
           kata_source_sha=$(sha256sum "source-dist/${kata_source_archive}" | cut -d' ' -f1)
           sha256sums_sha=$(sha256sum source-dist/SHA256SUMS | cut -d' ' -f1)
 
-          files_json=$(cargo run --locked -q -p local-sandbox-xtask -- hash-dir-files source-dist --exclude MANIFEST.json)
+          files_json=$(cargo run --locked -q -p guest-sandbox-xtask -- hash-dir-files source-dist --exclude MANIFEST.json)
 
           jq -n \
             --arg repository "$SOURCE_OCI_REPOSITORY" \
@@ -749,7 +749,7 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           source_reference="${SOURCE_OCI_REPOSITORY}:${BUILD_KEY}"
           oras push "$source_reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.kernel-source.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.kernel-source.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
             --annotation "org.opencontainers.image.licenses=GPL-2.0-only AND MIT" \
@@ -770,7 +770,7 @@ jobs:
             GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt:text/plain \
             GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt:text/plain \
             SHA256SUMS:text/plain \
-            MANIFEST.json:application/vnd.vercel.local-sandbox.kernel-source.manifest.v1
+            MANIFEST.json:application/vnd.vercel.guest-sandbox.kernel-source.manifest.v1
 
           source_digest=$(oras manifest fetch --descriptor "$source_reference" | \
             jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
@@ -779,7 +779,7 @@ jobs:
 
           # Verify remote OCI manifest layer digests match local SHA256SUMS.
           oras manifest fetch "$source_digest_ref" > ../work/source-remote-manifest.json
-          cargo run --locked --manifest-path ../Cargo.toml -p local-sandbox-xtask -- \
+          cargo run --locked --manifest-path ../Cargo.toml -p guest-sandbox-xtask -- \
             verify-oci-manifest-checksums \
             ../work/source-remote-manifest.json \
             SHA256SUMS \
@@ -796,7 +796,7 @@ jobs:
           config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
 
           cat > dist/SOURCE.txt <<EOF
-          CORRESPONDING SOURCE FOR LOCAL-SANDBOX KERNEL AND INITRD ARTIFACT
+          CORRESPONDING SOURCE FOR GUEST-SANDBOX KERNEL AND INITRD ARTIFACT
           ==================================================================
 
           This OCI artifact distributes GNU General Public License version 2 (GPLv2)
@@ -833,7 +833,7 @@ jobs:
           EOF
 
           cat > dist/LICENSES.txt <<EOF
-          LICENSES AND THIRD-PARTY NOTICES FOR LOCAL-SANDBOX KERNEL ARTIFACT
+          LICENSES AND THIRD-PARTY NOTICES FOR GUEST-SANDBOX KERNEL ARTIFACT
           ==================================================================
 
           This OCI artifact (${OCI_REPOSITORY}:${BUILD_KEY}) bundles the following
@@ -852,7 +852,7 @@ jobs:
              - License & notice texts: COPYING, e2fsprogs-NOTICE, e2fsprogs-libuuid-COPYING
              - Corresponding Source: ${SOURCE_DIGEST_REFERENCE} (see SOURCE.txt)
 
-          3. local-sandbox-guest-agent (/init in initrd-{arm64,x86_64}.cpio.gz)
+          3. guest-sandbox-guest-agent (/init in initrd-{arm64,x86_64}.cpio.gz)
              - First-party license: MIT (Copyright (c) 2026 Vercel, Inc.; see LICENSE)
              - Third-party Rust crates: permissive licenses
                (see GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt and GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt)
@@ -1063,16 +1063,16 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.kernel.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.kernel.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
             --annotation "org.opencontainers.image.licenses=GPL-2.0-only AND MIT" \
-            --annotation "com.vercel.local-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
-            vmlinux-arm64.zst:application/vnd.vercel.local-sandbox.kernel.image.v1+zstd \
-            initrd-arm64.cpio.gz:application/vnd.vercel.local-sandbox.initrd.v1+gzip \
-            vmlinux-x86_64.zst:application/vnd.vercel.local-sandbox.kernel.image.v1+zstd \
-            initrd-x86_64.cpio.gz:application/vnd.vercel.local-sandbox.initrd.v1+gzip \
-            kernel-manifest.json:application/vnd.vercel.local-sandbox.kernel.manifest.v1 \
+            --annotation "com.vercel.guest-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
+            vmlinux-arm64.zst:application/vnd.vercel.guest-sandbox.kernel.image.v1+zstd \
+            initrd-arm64.cpio.gz:application/vnd.vercel.guest-sandbox.initrd.v1+gzip \
+            vmlinux-x86_64.zst:application/vnd.vercel.guest-sandbox.kernel.image.v1+zstd \
+            initrd-x86_64.cpio.gz:application/vnd.vercel.guest-sandbox.initrd.v1+gzip \
+            kernel-manifest.json:application/vnd.vercel.guest-sandbox.kernel.manifest.v1 \
             COPYING:text/plain \
             LICENSE:text/plain \
             LICENSES.txt:text/plain \
@@ -1111,11 +1111,11 @@ jobs:
           (
             cd work
             oras attach \
-              --artifact-type application/vnd.vercel.local-sandbox.kernel-source.binary-link.v1 \
+              --artifact-type application/vnd.vercel.guest-sandbox.kernel-source.binary-link.v1 \
               --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --annotation "vnd.vercel.local-sandbox.kernel-artifact=$DIGEST_REFERENCE" \
+              --annotation "vnd.vercel.guest-sandbox.kernel-artifact=$DIGEST_REFERENCE" \
               "$SOURCE_DIGEST_REFERENCE" \
-              kernel-binary-link.json:application/vnd.vercel.local-sandbox.kernel-source.binary-link.v1+json
+              kernel-binary-link.json:application/vnd.vercel.guest-sandbox.kernel-source.binary-link.v1+json
           )
       - name: Pull with workflow credentials and verify kernel, initrd, and compliance artifacts
         env:

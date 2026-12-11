@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/daemon
+        default: ghcr.io/vercel-labs/guest-sandbox/daemon
         type: string
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           commit=$(git rev-parse HEAD)
           tree=$(git rev-parse 'HEAD^{tree}')
-          version=$(cargo run --locked -q -p local-sandbox-xtask -- crate-version crates/local-sandbox-daemon/Cargo.toml)
+          version=$(cargo run --locked -q -p guest-sandbox-xtask -- crate-version crates/guest-sandbox-daemon/Cargo.toml)
           build_key="v${version}-${commit:0:12}"
           {
             echo "build_key=$build_key"
@@ -89,12 +89,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$EXPECTED_UNAME_M"
-          cargo build --release --locked -p local-sandbox-daemon -p local-sandbox-cli
+          cargo build --release --locked -p guest-sandbox-daemon -p guest-sandbox-cli
           mkdir -p dist
-          daemon_file="local-sandbox-daemon-${TARGET}"
-          cli_file="local-sandbox-${TARGET}"
-          cp target/release/local-sandbox-daemon "dist/${daemon_file}"
-          cp target/release/local-sandbox "dist/${cli_file}"
+          daemon_file="guest-sandbox-daemon-${TARGET}"
+          cli_file="guest-sandbox-${TARGET}"
+          cp target/release/guest-sandbox-daemon "dist/${daemon_file}"
+          cp target/release/guest-sandbox "dist/${cli_file}"
           chmod +x "dist/${daemon_file}" "dist/${cli_file}"
           "./dist/${daemon_file}" --help > /dev/null
           "./dist/${cli_file}" --help > /dev/null
@@ -118,10 +118,10 @@ jobs:
           set -euo pipefail
           cp LICENSE dist/LICENSE
           notices_file="THIRD_PARTY_NOTICES-${TARGET}.txt"
-          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices \
-            --packages local-sandbox-daemon,local-sandbox-cli \
+          cargo run --locked -p guest-sandbox-xtask -- generate-third-party-notices \
+            --packages guest-sandbox-daemon,guest-sandbox-cli \
             --target "$RUST_TARGET" \
-            --title "LOCAL-SANDBOX DAEMON AND CLI (${TARGET}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
+            --title "GUEST-SANDBOX DAEMON AND CLI (${TARGET}) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" \
             --output "dist/${notices_file}"
           test -s dist/LICENSE
           test -s "dist/${notices_file}"
@@ -140,7 +140,7 @@ jobs:
       - name: Upload binaries for publication job
         uses: actions/upload-artifact@v4
         with:
-          name: local-sandbox-daemon-${{ matrix.target }}
+          name: guest-sandbox-daemon-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -168,13 +168,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
 
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
-          cargo build --release --locked -p local-sandbox-daemon -p local-sandbox-cli
+          cargo build --release --locked -p guest-sandbox-daemon -p guest-sandbox-cli
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $daemonFile = "local-sandbox-daemon-windows-x86_64.exe"
-          $cliFile = "local-sandbox-windows-x86_64.exe"
-          Copy-Item -Path target\release\local-sandbox-daemon.exe -Destination "dist\$daemonFile" -Force
-          Copy-Item -Path target\release\local-sandbox.exe -Destination "dist\$cliFile" -Force
+          $daemonFile = "guest-sandbox-daemon-windows-x86_64.exe"
+          $cliFile = "guest-sandbox-windows-x86_64.exe"
+          Copy-Item -Path target\release\guest-sandbox-daemon.exe -Destination "dist\$daemonFile" -Force
+          Copy-Item -Path target\release\guest-sandbox.exe -Destination "dist\$cliFile" -Force
 
           & "dist\$daemonFile" --help | Out-Null
           & "dist\$cliFile" --help | Out-Null
@@ -205,7 +205,7 @@ jobs:
           }
 
           $system32 = Join-Path $env:SystemRoot 'System32'
-          foreach ($bin in @('dist\local-sandbox-daemon-windows-x86_64.exe', 'dist\local-sandbox-windows-x86_64.exe')) {
+          foreach ($bin in @('dist\guest-sandbox-daemon-windows-x86_64.exe', 'dist\guest-sandbox-windows-x86_64.exe')) {
             $resolved = (Resolve-Path $bin).Path
             $output = & $dumpbin.FullName /dependents $resolved
             $output | ForEach-Object { Write-Host $_ }
@@ -260,10 +260,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
 
           $noticesFile = "THIRD_PARTY_NOTICES-windows-x86_64.txt"
-          cargo run --locked -p local-sandbox-xtask -- generate-third-party-notices `
-            --packages local-sandbox-daemon,local-sandbox-cli `
+          cargo run --locked -p guest-sandbox-xtask -- generate-third-party-notices `
+            --packages guest-sandbox-daemon,guest-sandbox-cli `
             --target x86_64-pc-windows-msvc `
-            --title "LOCAL-SANDBOX DAEMON AND CLI (windows-x86_64) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" `
+            --title "GUEST-SANDBOX DAEMON AND CLI (windows-x86_64) - THIRD-PARTY SOFTWARE NOTICES AND LICENSES" `
             --output "dist\$noticesFile"
           if ((Get-Item "dist\$noticesFile").Length -eq 0) {
             throw "dist\$noticesFile is empty"
@@ -273,7 +273,7 @@ jobs:
       - name: Upload binaries for publication job
         uses: actions/upload-artifact@v4
         with:
-          name: local-sandbox-daemon-windows-x86_64
+          name: guest-sandbox-daemon-windows-x86_64
           path: dist/*
           if-no-files-found: error
 
@@ -307,14 +307,14 @@ jobs:
       - name: Download daemon artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: "local-sandbox-daemon-*"
+          pattern: "guest-sandbox-daemon-*"
           path: dist
           merge-multiple: true
       - name: Validate artifact authority
         env:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/daemon"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/daemon"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
@@ -328,20 +328,20 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          darwin_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-darwin-arm64.sha256)
-          darwin_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-darwin-arm64.sha256)
+          darwin_daemon_sha=$(cut -d' ' -f1 dist/guest-sandbox-daemon-darwin-arm64.sha256)
+          darwin_cli_sha=$(cut -d' ' -f1 dist/guest-sandbox-darwin-arm64.sha256)
           darwin_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-darwin-arm64.txt.sha256)
 
-          linux_x86_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-linux-x86_64.sha256)
-          linux_x86_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-linux-x86_64.sha256)
+          linux_x86_daemon_sha=$(cut -d' ' -f1 dist/guest-sandbox-daemon-linux-x86_64.sha256)
+          linux_x86_cli_sha=$(cut -d' ' -f1 dist/guest-sandbox-linux-x86_64.sha256)
           linux_x86_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-linux-x86_64.txt.sha256)
 
-          linux_arm_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-linux-arm64.sha256)
-          linux_arm_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-linux-arm64.sha256)
+          linux_arm_daemon_sha=$(cut -d' ' -f1 dist/guest-sandbox-daemon-linux-arm64.sha256)
+          linux_arm_cli_sha=$(cut -d' ' -f1 dist/guest-sandbox-linux-arm64.sha256)
           linux_arm_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-linux-arm64.txt.sha256)
 
-          win_x86_daemon_sha=$(cut -d' ' -f1 dist/local-sandbox-daemon-windows-x86_64.exe.sha256)
-          win_x86_cli_sha=$(cut -d' ' -f1 dist/local-sandbox-windows-x86_64.exe.sha256)
+          win_x86_daemon_sha=$(cut -d' ' -f1 dist/guest-sandbox-daemon-windows-x86_64.exe.sha256)
+          win_x86_cli_sha=$(cut -d' ' -f1 dist/guest-sandbox-windows-x86_64.exe.sha256)
           win_x86_notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES-windows-x86_64.txt.sha256)
 
           license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
@@ -375,11 +375,11 @@ jobs:
               binaries: {
                 "darwin-arm64": {
                   daemon: {
-                    file: "local-sandbox-daemon-darwin-arm64",
+                    file: "guest-sandbox-daemon-darwin-arm64",
                     sha256: $darwin_daemon_sha
                   },
                   cli: {
-                    file: "local-sandbox-darwin-arm64",
+                    file: "guest-sandbox-darwin-arm64",
                     sha256: $darwin_cli_sha
                   },
                   third_party_notices: {
@@ -389,11 +389,11 @@ jobs:
                 },
                 "linux-x86_64": {
                   daemon: {
-                    file: "local-sandbox-daemon-linux-x86_64",
+                    file: "guest-sandbox-daemon-linux-x86_64",
                     sha256: $linux_x86_daemon_sha
                   },
                   cli: {
-                    file: "local-sandbox-linux-x86_64",
+                    file: "guest-sandbox-linux-x86_64",
                     sha256: $linux_x86_cli_sha
                   },
                   third_party_notices: {
@@ -403,11 +403,11 @@ jobs:
                 },
                 "linux-arm64": {
                   daemon: {
-                    file: "local-sandbox-daemon-linux-arm64",
+                    file: "guest-sandbox-daemon-linux-arm64",
                     sha256: $linux_arm_daemon_sha
                   },
                   cli: {
-                    file: "local-sandbox-linux-arm64",
+                    file: "guest-sandbox-linux-arm64",
                     sha256: $linux_arm_cli_sha
                   },
                   third_party_notices: {
@@ -417,11 +417,11 @@ jobs:
                 },
                 "windows-x86_64": {
                   daemon: {
-                    file: "local-sandbox-daemon-windows-x86_64.exe",
+                    file: "guest-sandbox-daemon-windows-x86_64.exe",
                     sha256: $win_x86_daemon_sha
                   },
                   cli: {
-                    file: "local-sandbox-windows-x86_64.exe",
+                    file: "guest-sandbox-windows-x86_64.exe",
                     sha256: $win_x86_cli_sha
                   },
                   third_party_notices: {
@@ -451,20 +451,20 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           reference="$OCI_REPOSITORY:$BUILD_KEY"
           oras push "$reference" \
-            --artifact-type application/vnd.vercel.local-sandbox.daemon.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.daemon.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$COMMIT" \
             --annotation "org.opencontainers.image.version=$VERSION" \
             --annotation "org.opencontainers.image.licenses=MIT" \
-            local-sandbox-daemon-darwin-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
-            local-sandbox-darwin-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
-            local-sandbox-daemon-linux-x86_64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
-            local-sandbox-linux-x86_64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
-            local-sandbox-daemon-linux-arm64:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
-            local-sandbox-linux-arm64:application/vnd.vercel.local-sandbox.cli.binary.v1 \
-            local-sandbox-daemon-windows-x86_64.exe:application/vnd.vercel.local-sandbox.daemon.binary.v1 \
-            local-sandbox-windows-x86_64.exe:application/vnd.vercel.local-sandbox.cli.binary.v1 \
-            daemon-manifest.json:application/vnd.vercel.local-sandbox.daemon.manifest.v1 \
+            guest-sandbox-daemon-darwin-arm64:application/vnd.vercel.guest-sandbox.daemon.binary.v1 \
+            guest-sandbox-darwin-arm64:application/vnd.vercel.guest-sandbox.cli.binary.v1 \
+            guest-sandbox-daemon-linux-x86_64:application/vnd.vercel.guest-sandbox.daemon.binary.v1 \
+            guest-sandbox-linux-x86_64:application/vnd.vercel.guest-sandbox.cli.binary.v1 \
+            guest-sandbox-daemon-linux-arm64:application/vnd.vercel.guest-sandbox.daemon.binary.v1 \
+            guest-sandbox-linux-arm64:application/vnd.vercel.guest-sandbox.cli.binary.v1 \
+            guest-sandbox-daemon-windows-x86_64.exe:application/vnd.vercel.guest-sandbox.daemon.binary.v1 \
+            guest-sandbox-windows-x86_64.exe:application/vnd.vercel.guest-sandbox.cli.binary.v1 \
+            daemon-manifest.json:application/vnd.vercel.guest-sandbox.daemon.manifest.v1 \
             LICENSE:text/plain \
             THIRD_PARTY_NOTICES-darwin-arm64.txt:text/plain \
             THIRD_PARTY_NOTICES-linux-x86_64.txt:text/plain \

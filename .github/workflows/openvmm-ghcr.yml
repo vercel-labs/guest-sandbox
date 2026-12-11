@@ -6,7 +6,7 @@ on:
       oci_repository:
         description: OCI repository without tag or digest
         required: true
-        default: ghcr.io/vercel-labs/local-sandbox/openvmm
+        default: ghcr.io/vercel-labs/guest-sandbox/openvmm
         type: string
       publish:
         description: Publish artifact to GHCR (set false for a dry-run build)
@@ -50,7 +50,7 @@ jobs:
           source_hash=$(
             find \
               .github/workflows/openvmm-ghcr.yml \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-xtask \
               -type f -print0 \
               | LC_ALL=C sort -z \
               | xargs -0 sha256sum \
@@ -59,7 +59,7 @@ jobs:
           )
           source_revision=$(git log -1 --format=%H -- \
             .github/workflows/openvmm-ghcr.yml \
-            crates/local-sandbox-xtask)
+            crates/guest-sandbox-xtask)
           {
             echo "build_key=openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
             echo "source_revision=$source_revision"
@@ -254,7 +254,7 @@ jobs:
 
           # Override parent rust-toolchain.toml so `cargo metadata` runs under Rust 1.97.0.
           $env:RUSTUP_TOOLCHAIN = $env:OPENVMM_RUST_TOOLCHAIN
-          cargo run --locked --manifest-path Cargo.toml -p local-sandbox-xtask -- generate-third-party-notices `
+          cargo run --locked --manifest-path Cargo.toml -p guest-sandbox-xtask -- generate-third-party-notices `
             --manifest-path work\openvmm\Cargo.toml `
             --offline `
             --package openvmm `
@@ -333,7 +333,7 @@ jobs:
           source_hash=$(
             find \
               .github/workflows/openvmm-ghcr.yml \
-              crates/local-sandbox-xtask \
+              crates/guest-sandbox-xtask \
               -type f -print0 \
               | LC_ALL=C sort -z \
               | xargs -0 sha256sum \
@@ -343,7 +343,7 @@ jobs:
           main_build_key="openvmm-${OPENVMM_VERSION}-${source_hash:0:16}"
           main_source_revision=$(git log -1 --format=%H -- \
             .github/workflows/openvmm-ghcr.yml \
-            crates/local-sandbox-xtask)
+            crates/guest-sandbox-xtask)
           if [ "$BUILD_KEY" != "$main_build_key" ] || [ "$SOURCE_REVISION" != "$main_source_revision" ]; then
             echo "::error::planned openvmm build does not match current main; rerun the workflow from main"
             exit 1
@@ -365,7 +365,7 @@ jobs:
           OCI_REPOSITORY: ${{ inputs.oci_repository }}
         run: |
           set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/local-sandbox/openvmm"
+          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/openvmm"
           if [ "$OCI_REPOSITORY" != "$expected" ]; then
             echo "::error::OCI repository must be $expected"
             exit 1
@@ -401,13 +401,13 @@ jobs:
           oras push --registry-config "$HOME/.docker/config.json" "$reference" \
             --format json \
             --export-manifest ../pushed-manifest.json \
-            --artifact-type application/vnd.vercel.local-sandbox.openvmm.v1 \
+            --artifact-type application/vnd.vercel.guest-sandbox.openvmm.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
             --annotation "org.opencontainers.image.version=$OPENVMM_VERSION" \
             --annotation "org.opencontainers.image.licenses=MIT" \
-            --annotation "org.vercel.local-sandbox.build-key=$BUILD_KEY" \
-            "openvmm-windows-x86_64.exe.zst:application/vnd.vercel.local-sandbox.openvmm.binary.v1+zstd" \
+            --annotation "org.vercel.guest-sandbox.build-key=$BUILD_KEY" \
+            "openvmm-windows-x86_64.exe.zst:application/vnd.vercel.guest-sandbox.openvmm.binary.v1+zstd" \
             "LICENSE:text/plain; charset=utf-8" \
             "THIRD_PARTY_NOTICES.txt:text/plain; charset=utf-8" \
             > ../push-result.json

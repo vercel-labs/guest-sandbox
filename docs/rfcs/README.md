@@ -1,6 +1,6 @@
-# local-sandbox RFCs
+# guest-sandbox RFCs
 
-This directory holds living design documents for `local-sandbox`. RFCs capture
+This directory holds living design documents for `guest-sandbox`. RFCs capture
 durable architecture contracts: ownership boundaries, security invariants,
 interfaces, and failure semantics.
 
@@ -10,23 +10,23 @@ interfaces, and failure semantics.
   — Local CA generation, SNI leaf minting, explicit OS trust installation, and
   read-only trust detection for browser-facing daemon routes.
 - [RFC 0010: Authenticating Egress Proxy for Sandbox Network Policy](stage-0/0010-authenticating-egress-proxy-for-sandbox-network-policy.md)
-  — Host-owned in-process userspace network stack (`local-sandbox-net`) and
+  — Host-owned in-process userspace network stack (`guest-sandbox-net`) and
   staged (Stage A SNI/Host, Stage B TLS-intercepting) egress policy enforcement
   with host-side credential injection.
 - [RFC 0011: Direct Kernel Boot, Pure OCI Rootfs, and Native `Virtualization.framework`](stage-2/0011-direct-kernel-boot-and-native-virtualization.md)
   — Retiring `vfkit` and UEFI/GRUB2/`systemd` in favor of direct Linux kernel
   boot, PID 1 `guest-agent` via initramfs, rootless microVM OCI-to-ext4
   unpacking, a first-party Swift `Virtualization.framework` runner, and
-  `socketpair`-attached `local-sandbox-net`.
+  `socketpair`-attached `guest-sandbox-net`.
 - [RFC 0012: Credential Binding for Sandbox Egress](stage-0/0012-credential-binding-for-sandbox-egress.md)
   — Adopting the [Sandbox Credential Binding (SCB) v0.1](../specs/sandbox-credential-binding-v0.1.md)
   specification via placeholder/inject credential grants, host-side secret
   resolution, and capability-negotiated HTTPS substitution in
-  `local-sandbox-net`.
+  `guest-sandbox-net`.
 - [RFC 0013: Rootless Linux KVM Virtualization with Firecracker](stage-2/0013-linux-kvm-provider.md)
   — Adding rootless Linux KVM microVM support (`x86_64`, `arm64`, and WSL2)
   behind `ProcessSpawner` using Firecracker, PID 1 `eth0` (`IFF_TAP`) bridged
-  over `AF_VSOCK` into `local-sandbox-net`, `vsock`-streamed OCI unpacking,
+  over `AF_VSOCK` into `guest-sandbox-net`, `vsock`-streamed OCI unpacking,
   sparse/reflink Linux disk cloning, and multi-arch GHCR runtime artifacts.
 - [RFC 0014: Native Windows Virtualization with OpenVMM and WHP](stage-1/0014-windows-provider.md)
   — Adding native unprivileged Windows microVM support (`windows-x86_64` in

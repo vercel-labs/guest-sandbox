@@ -1,18 +1,18 @@
 [workspace]
 members = [
-  "crates/local-sandbox-win32",
-  "crates/local-sandbox-core",
-  "crates/local-sandbox-net",
-  "crates/local-sandbox-oci",
-  "crates/local-sandbox-scb",
-  "crates/local-sandbox-protocol",
-  "crates/local-sandbox-guest-agent",
-  "crates/local-sandbox-vz",
-  "crates/local-sandbox-linux",
-  "crates/local-sandbox-windows",
-  "crates/local-sandbox-daemon",
-  "crates/local-sandbox-cli",
-  "crates/local-sandbox-xtask",
+  "crates/guest-sandbox-win32",
+  "crates/guest-sandbox-core",
+  "crates/guest-sandbox-net",
+  "crates/guest-sandbox-oci",
+  "crates/guest-sandbox-scb",
+  "crates/guest-sandbox-protocol",
+  "crates/guest-sandbox-guest-agent",
+  "crates/guest-sandbox-vz",
+  "crates/guest-sandbox-linux",
+  "crates/guest-sandbox-windows",
+  "crates/guest-sandbox-daemon",
+  "crates/guest-sandbox-cli",
+  "crates/guest-sandbox-xtask",
 ]
 resolver = "2"
 
@@ -20,7 +20,7 @@ resolver = "2"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
-repository = "https://github.com/vercel-labs/local-sandbox"
+repository = "https://github.com/vercel-labs/guest-sandbox"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

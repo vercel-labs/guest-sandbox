@@ -21,8 +21,8 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Build and test local-sandbox-vz
-        run: ./tools/local-sandbox-vz/test.sh
+      - name: Build and test guest-sandbox-vz
+        run: ./tools/guest-sandbox-vz/test.sh
 
   rust-lint:
     name: Rust lint
@@ -52,19 +52,19 @@ jobs:
       fail-fast: false
       matrix:
         package:
-          - local-sandbox-win32
-          - local-sandbox-core
-          - local-sandbox-net
-          - local-sandbox-oci
-          - local-sandbox-scb
-          - local-sandbox-protocol
-          - local-sandbox-guest-agent
-          - local-sandbox-vz
-          - local-sandbox-linux
-          - local-sandbox-windows
-          - local-sandbox-daemon
-          - local-sandbox-cli
-          - local-sandbox-xtask
+          - guest-sandbox-win32
+          - guest-sandbox-core
+          - guest-sandbox-net
+          - guest-sandbox-oci
+          - guest-sandbox-scb
+          - guest-sandbox-protocol
+          - guest-sandbox-guest-agent
+          - guest-sandbox-vz
+          - guest-sandbox-linux
+          - guest-sandbox-windows
+          - guest-sandbox-daemon
+          - guest-sandbox-cli
+          - guest-sandbox-xtask
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,7 +98,7 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Probe /dev/kvm and run local-sandbox doctor
+      - name: Probe /dev/kvm and run guest-sandbox doctor
         id: kvm-probe
         run: |
           echo "=== Kernel & CPU ==="
@@ -118,38 +118,38 @@ jobs:
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
             echo "kvm_use_sg=true" >> "$GITHUB_OUTPUT"
             echo "KVM is readable and writable via kvm group on this runner."
-            echo "=== local-sandbox doctor ==="
-            sg kvm -c 'cargo run -p local-sandbox-cli -- doctor --json'
+            echo "=== guest-sandbox doctor ==="
+            sg kvm -c 'cargo run -p guest-sandbox-cli -- doctor --json'
           elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
             echo "kvm_use_sg=false" >> "$GITHUB_OUTPUT"
             echo "KVM is readable and writable on this runner."
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json
           elif [ -e /dev/kvm ]; then
             echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json || true
             echo "::notice::/dev/kvm exists on ubuntu-24.04 but current runner user lacks rw access."
           else
             echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json || true
             echo "::notice::/dev/kvm is not exposed on this ubuntu-24.04 runner tier (nested KVM unavailable); skipping live KVM integration test."
           fi
       - name: Pull pinned Linux runtime artifacts from GHCR
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo run -p local-sandbox-cli -- runtime pull
+        run: cargo run -p guest-sandbox-cli -- runtime pull
       - name: Run live Firecracker KVM E2E qualification suite
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         run: |
           if [ "${{ steps.kvm-probe.outputs.kvm_use_sg }}" = "true" ]; then
-            sg kvm -c 'cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
+            sg kvm -c 'cargo test -p guest-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p guest-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
           else
-            cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
-            cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture
+            cargo test -p guest-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
+            cargo test -p guest-sandbox-linux --test kvm_e2e -- --ignored --nocapture
           fi
       - name: Inspect /dev/kvm permissions on failure
         if: failure() && steps.kvm-probe.outputs.kvm_ready == 'true'
@@ -177,7 +177,7 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Probe /dev/kvm on ubuntu-24.04-arm and run local-sandbox doctor
+      - name: Probe /dev/kvm on ubuntu-24.04-arm and run guest-sandbox doctor
         id: kvm-probe
         run: |
           echo "=== Kernel & CPU ==="
@@ -197,38 +197,38 @@ jobs:
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
             echo "kvm_use_sg=true" >> "$GITHUB_OUTPUT"
             echo "ARM64 KVM is readable and writable via kvm group on this runner."
-            echo "=== local-sandbox doctor ==="
-            sg kvm -c 'cargo run -p local-sandbox-cli -- doctor --json'
+            echo "=== guest-sandbox doctor ==="
+            sg kvm -c 'cargo run -p guest-sandbox-cli -- doctor --json'
           elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
             echo "kvm_ready=true" >> "$GITHUB_OUTPUT"
             echo "kvm_use_sg=false" >> "$GITHUB_OUTPUT"
             echo "ARM64 KVM is readable and writable on this runner."
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json
           elif [ -e /dev/kvm ]; then
             echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json || true
             echo "::notice::/dev/kvm exists on ubuntu-24.04-arm but current runner user lacks rw access."
           else
             echo "kvm_ready=false" >> "$GITHUB_OUTPUT"
-            echo "=== local-sandbox doctor ==="
-            cargo run -p local-sandbox-cli -- doctor --json || true
+            echo "=== guest-sandbox doctor ==="
+            cargo run -p guest-sandbox-cli -- doctor --json || true
             echo "::notice::/dev/kvm is not exposed on ubuntu-24.04-arm (nested KVM unavailable); skipping live ARM64 KVM integration test."
           fi
       - name: Pull pinned Linux ARM64 runtime artifacts from GHCR
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo run -p local-sandbox-cli -- runtime pull
+        run: cargo run -p guest-sandbox-cli -- runtime pull
       - name: Run live Firecracker ARM64 KVM E2E qualification suite
         if: steps.kvm-probe.outputs.kvm_ready == 'true'
         run: |
           if [ "${{ steps.kvm-probe.outputs.kvm_use_sg }}" = "true" ]; then
-            sg kvm -c 'cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
+            sg kvm -c 'cargo test -p guest-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture && cargo test -p guest-sandbox-linux --test kvm_e2e -- --ignored --nocapture'
           else
-            cargo test -p local-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
-            cargo test -p local-sandbox-linux --test kvm_e2e -- --ignored --nocapture
+            cargo test -p guest-sandbox-linux linux_kvm_host_readiness_and_provider_open_probe -- --ignored --nocapture
+            cargo test -p guest-sandbox-linux --test kvm_e2e -- --ignored --nocapture
           fi
       - name: Inspect /dev/kvm permissions on failure
         if: failure() && steps.kvm-probe.outputs.kvm_ready == 'true'
@@ -257,29 +257,29 @@ jobs:
         shell: bash
         run: |
           cargo clippy --all-targets \
-            -p local-sandbox-win32 \
-            -p local-sandbox-protocol \
-            -p local-sandbox-scb \
-            -p local-sandbox-core \
-            -p local-sandbox-net \
-            -p local-sandbox-oci \
-            -p local-sandbox-windows \
-            -p local-sandbox-daemon \
-            -p local-sandbox-cli \
+            -p guest-sandbox-win32 \
+            -p guest-sandbox-protocol \
+            -p guest-sandbox-scb \
+            -p guest-sandbox-core \
+            -p guest-sandbox-net \
+            -p guest-sandbox-oci \
+            -p guest-sandbox-windows \
+            -p guest-sandbox-daemon \
+            -p guest-sandbox-cli \
             -- -D warnings
       - name: Test
         shell: bash
         run: |
           cargo test --all-targets --no-fail-fast \
-            -p local-sandbox-win32 \
-            -p local-sandbox-protocol \
-            -p local-sandbox-scb \
-            -p local-sandbox-core \
-            -p local-sandbox-net \
-            -p local-sandbox-oci \
-            -p local-sandbox-windows \
-            -p local-sandbox-daemon \
-            -p local-sandbox-cli
+            -p guest-sandbox-win32 \
+            -p guest-sandbox-protocol \
+            -p guest-sandbox-scb \
+            -p guest-sandbox-core \
+            -p guest-sandbox-net \
+            -p guest-sandbox-oci \
+            -p guest-sandbox-windows \
+            -p guest-sandbox-daemon \
+            -p guest-sandbox-cli
 
   rust:
     name: Rust

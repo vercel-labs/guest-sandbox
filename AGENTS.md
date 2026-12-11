@@ -1,36 +1,36 @@
 # Engineering Guide
 
 This guide covers workspace structure, verification commands, and security
-invariants for contributors and coding agents working in `local-sandbox`.
+invariants for contributors and coding agents working in `guest-sandbox`.
 
 ## Workspace Layout
 
-- `crates/local-sandbox-core`: Provider-neutral contracts, network policy model,
-  backend-agnostic VM runtime (`local-sandbox-core::runtime`), and in-memory
+- `crates/guest-sandbox-core`: Provider-neutral contracts, network policy model,
+  backend-agnostic VM runtime (`guest-sandbox-core::runtime`), and in-memory
   test provider.
-- `crates/local-sandbox-scb`: Pure-Rust (`#![forbid(unsafe_code)]`) Sandbox
+- `crates/guest-sandbox-scb`: Pure-Rust (`#![forbid(unsafe_code)]`) Sandbox
   Credential Binding (SCB v0.1) grant validator, Stage B HTTP/TLS credential
   proxy, and conformance harness.
-- `crates/local-sandbox-net`: Pure-Rust (`#![forbid(unsafe_code)]`) `smoltcp`
+- `crates/guest-sandbox-net`: Pure-Rust (`#![forbid(unsafe_code)]`) `smoltcp`
   network stack implementing `NetworkManager` / `NetworkSession` over socketpair
-  fds and embedding `local-sandbox-scb` in-process.
-- `crates/local-sandbox-oci`: Native Rust OCI Distribution v2 client and pinned
+  fds and embedding `guest-sandbox-scb` in-process.
+- `crates/guest-sandbox-oci`: Native Rust OCI Distribution v2 client and pinned
   runtime artifact installer (`runtime-lock.json`).
-- `crates/local-sandbox-protocol`: Shared host/guest RPC types for vsock
+- `crates/guest-sandbox-protocol`: Shared host/guest RPC types for vsock
   communication.
-- `crates/local-sandbox-guest-agent`: Static Linux PID 1 guest agent and
+- `crates/guest-sandbox-guest-agent`: Static Linux PID 1 guest agent and
   initramfs OCI-to-ext4 unpacker binary.
-- `crates/local-sandbox-vz`: Apple Silicon macOS `Virtualization.framework`
-  hypervisor adapter (supervising `tools/local-sandbox-vz` and the air-gapped
+- `crates/guest-sandbox-vz`: Apple Silicon macOS `Virtualization.framework`
+  hypervisor adapter (supervising `tools/guest-sandbox-vz` and the air-gapped
   OCI-to-ext4 unpacker).
-- `crates/local-sandbox-daemon`: Unified HTTP daemon serving `/health`,
+- `crates/guest-sandbox-daemon`: Unified HTTP daemon serving `/health`,
   `/capabilities`, `/v3/sandboxes`, and `/v2/sandboxes`.
-- `crates/local-sandbox-cli`: CLI for host VZ capabilities, OCI-to-ext4 image
+- `crates/guest-sandbox-cli`: CLI for host VZ capabilities, OCI-to-ext4 image
   unpacking, ext4 verification, runtime disk bundles, and daemon grants.
-- `tools/local-sandbox-vz`: First-party Swift `Virtualization.framework` runner
+- `tools/guest-sandbox-vz`: First-party Swift `Virtualization.framework` runner
   with direct kernel boot, vsock bridging, socketpair networking, Rosetta, and
   save/restore.
-- `packages/local-sandbox-client`: TypeScript client targeting `/health`,
+- `packages/guest-sandbox-client`: TypeScript client targeting `/health`,
   `/capabilities`, and `/v2/sandboxes`.
 - `docs/rfcs/`: Architecture RFCs.
 - `docs/specs/`: Protocol/proxy specifications and declarative conformance
@@ -63,9 +63,9 @@ To normalize formatting across workspace-owned files, run `pnpm format`.
 Treat these invariants as hard boundaries; do not weaken them for convenience:
 
 1. **No credentials inside guest VMs.** Sensitive upstream tokens must be
-   injected on the host wire by the Stage B egress proxy (`local-sandbox-net` /
-   `local-sandbox-scb`) via `networkPolicy` header transforms or SCB grants with
-   bounded leases (`X-Local-Sandbox-Lease-Expires-At`). Guests receive only
+   injected on the host wire by the Stage B egress proxy (`guest-sandbox-net` /
+   `guest-sandbox-scb`) via `networkPolicy` header transforms or SCB grants with
+   bounded leases (`X-Guest-Sandbox-Lease-Expires-At`). Guests receive only
    sentinel placeholders.
 2. **Fail-closed network policy.** Default to `deny-all` when enforcing
    egress policy. Unclassified protocols, missing/malformed Host or SNI headers,

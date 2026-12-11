@@ -6,14 +6,14 @@ Updated: 2026-12-08
 
 ## Summary
 
-`local-sandbox` should stop booting sandboxes as full UEFI Linux servers and
+`guest-sandbox` should stop booting sandboxes as full UEFI Linux servers and
 stop delegating macOS virtualization to `vfkit`.
 
 Under this proposal, every sandbox boots directly into a pinned Linux kernel
-(`VZLinuxBootLoader`) with a tiny initramfs carrying `local-sandbox-guest-agent`
+(`VZLinuxBootLoader`) with a tiny initramfs carrying `guest-sandbox-guest-agent`
 as PID 1, mounts a pure OCI ext4 root filesystem, and runs inside a small
-first-party Swift runner (`tools/local-sandbox-vz`) built directly on Apple's
-`Virtualization.framework`. Networking runs through `local-sandbox-net` (RFC 0010), attached over an
+first-party Swift runner (`tools/guest-sandbox-vz`) built directly on Apple's
+`Virtualization.framework`. Networking runs through `guest-sandbox-net` (RFC 0010), attached over an
 inherited `socketpair(AF_UNIX, SOCK_DGRAM)` with a static guest IP, retiring
 both `NativeNat` and guest DHCP. Arbitrary OCI images (`Sandbox.create({ image })`)
 materialize into cached ext4 disks inside an air-gapped microVM, removing
@@ -29,21 +29,21 @@ and `Sandbox.fork()`.
 
 ## Motivation
 
-When `local-sandbox` first stood up macOS virtualization on `vfkit`, it took the
+When `guest-sandbox` first stood up macOS virtualization on `vfkit`, it took the
 most familiar route for booting Linux in a VM: assemble a 30 GiB sparse raw disk
 with a GPT partition table, a 512 MiB FAT32 EFI System Partition, GRUB2, a
 distro kernel and initramfs, full `systemd` (`systemd-networkd` and
-`systemd-resolved`), DHCP, and `local-sandbox-guest-agent` baked into the root
+`systemd-resolved`), DHCP, and `guest-sandbox-guest-agent` baked into the root
 filesystem—all constructed inside a privileged `amazonlinux:2023` Docker
 container.
 
 That choice looked contained at first, yet it ended up generating most of the
-accidental complexity in the repository. `crates/local-sandbox-vfkit` itself is
+accidental complexity in the repository. `crates/guest-sandbox-vfkit` itself is
 only ~1,500 lines wrapping five virtio devices, whereas the disk builder in
-`crates/local-sandbox-cli/src/vfkit_image.rs` grew past 2,500 lines. Every VM
+`crates/guest-sandbox-cli/src/vfkit_image.rs` grew past 2,500 lines. Every VM
 has to pair its cloned disk with a mutable `efi-vars` store and guard against
 mismatched reinitialization. Cold boot spends seconds stepping through UEFI,
-GRUB2, `systemd`, and DHCP before `local-sandbox-guest-agent` ever accepts a
+GRUB2, `systemd`, and DHCP before `guest-sandbox-guest-agent` ever accepts a
 vsock connection. Upgrading the guest agent forces a full base-image rebuild.
 None of that UEFI and GRUB2 machinery carries over to Linux Firecracker, which
 boots a Linux kernel directly. And supporting arbitrary OCI images
@@ -71,21 +71,21 @@ set—`VZLinuxBootLoader`, vsock, `VZFileHandleNetworkDeviceAttachment`, Rosetta
 multi-process cloning from a single saved state.
 
 The real design question is therefore not how to trim seconds off `vfkit` or
-simplify the UEFI image builder. It is what `local-sandbox` looks like when we
+simplify the UEFI image builder. It is what `guest-sandbox` looks like when we
 treat a sandbox as a disposable execution environment wrapped around a pure OCI
 filesystem, rather than a general-purpose booted Linux server.
 
 ## Guide-level explanation
 
 Think of a sandbox as two cleanly separated artifacts with different lifecycles:
-a versioned **VM runtime** owned by `local-sandbox` (`kernel`, `initrd`, and
-`local-sandbox-vz`), and a **pure OCI root filesystem** representing the
+a versioned **VM runtime** owned by `guest-sandbox` (`kernel`, `initrd`, and
+`guest-sandbox-vz`), and a **pure OCI root filesystem** representing the
 environment the user requested.
 
 ```mermaid
 flowchart LR
-    Daemon["local-sandbox-daemon (Rust)<br/>embeds local-sandbox-net (smoltcp) + local-sandbox-scb"]
-    VZ["local-sandbox-vz (Swift, 1 per VM)"]
+    Daemon["guest-sandbox-daemon (Rust)<br/>embeds guest-sandbox-net (smoltcp) + guest-sandbox-scb"]
+    VZ["guest-sandbox-vz (Swift, 1 per VM)"]
     VM["Linux 6.18 microVM<br/>initrd (guest-agent PID 1) + pure OCI ext4"]
 
     Daemon <-->|"JSON-lines control + vsock"| VZ
@@ -98,22 +98,22 @@ flowchart LR
 When a caller creates a sandbox, the daemon resolves the requested runtime or
 OCI image to a cached plain ext4 file and clones it via APFS `clonefile()` in a
 fraction of a millisecond. It allocates a `socketpair(AF_UNIX, SOCK_DGRAM)`,
-attaches one end to an in-process `local-sandbox-net` `smoltcp` session, and
-starts one `local-sandbox-vz` runner holding the other. `local-sandbox-vz` boots
+attaches one end to an in-process `guest-sandbox-net` `smoltcp` session, and
+starts one `guest-sandbox-vz` runner holding the other. `guest-sandbox-vz` boots
 the pinned Linux kernel directly via `VZLinuxBootLoader` with our small
 initramfs and the cloned ext4 disk on `/dev/vda`.
 
 Inside the guest, the kernel immediately executes `/init` from the initramfs,
-which is the static `local-sandbox-guest-agent` binary. Rather than touching the
+which is the static `guest-sandbox-guest-agent` binary. Rather than touching the
 user's ext4 image, `/init` mounts `/dev/vda` and an ephemeral `tmpfs` at `/run`,
-copies itself into `/run/local-sandbox/guest-agent`, calls `switch_root` into
+copies itself into `/run/guest-sandbox/guest-agent`, calls `switch_root` into
 the ext4 rootfs, and `exec`s itself as PID 1. It performs minimal Linux boot
 setup—virtual filesystems, cgroup v2 delegation, loopback and static
 `192.168.64.2/24` on `eth0`, optional Rosetta `binfmt_misc`—and listens on vsock
 port `1024`. From `vm.start()` to the first vsock response takes ~250–350 ms.
 
 Because the guest agent runs out of ephemeral `/run` `tmpfs` and the disk carries
-no bootloader or kernel, upgrading `local-sandbox-guest-agent` or the kernel
+no bootloader or kernel, upgrading `guest-sandbox-guest-agent` or the kernel
 never invalidates cached rootfs images. The exact same `kernel + initrd + ext4`
 interface carries directly to a future Linux Firecracker provider.
 
@@ -127,9 +127,9 @@ local tarball, macOS has a well-known trap: unpacking Linux tar layers onto host
 APFS corrupts case-sensitive filenames and strips `root:0` ownership and
 `setuid` bits (breaking commands like `sudo`). Rather than requiring Docker
 Desktop, Homebrew `e2fsprogs`, or a hand-rolled userspace ext4 writer on the
-host, `local-sandbox` uses its own microVM in a dedicated initramfs unpacker
-mode (`local_sandbox.mode=unpack`). The daemon downloads the OCI manifest and
-layer blobs over HTTPS, boots an **air-gapped** (zero-NIC) `local-sandbox-vz`
+host, `guest-sandbox` uses its own microVM in a dedicated initramfs unpacker
+mode (`guest_sandbox.mode=unpack`). The daemon downloads the OCI manifest and
+layer blobs over HTTPS, boots an **air-gapped** (zero-NIC) `guest-sandbox-vz`
 instance with the layers mounted read-only and an empty sparse file on
 `/dev/vda`. Staying inside the initramfs, `/init` runs a bundled static `mke2fs`
 to format `/dev/vda`, mounts it via the Linux kernel `ext4` driver, and extracts
@@ -155,10 +155,10 @@ architecture. Apple requires any restored VM to reuse the exact
 `VZGenericMachineIdentifier` and `VZMACAddress` that were active when the state
 was saved. On a shared `vmnet` bridge (`NativeNat`), restoring two clones with
 the same MAC collides at L2. Because every sandbox instead talks over a private
-point-to-point `socketpair` into its own isolated `local-sandbox-net` session,
+point-to-point `socketpair` into its own isolated `guest-sandbox-net` session,
 concurrent clones sharing a guest MAC and static `192.168.64.2/24` IP never
 collide and never need DHCP renegotiation. Building the save/restore verbs into
-`tools/local-sandbox-vz` now lets us land the `vfkit` cutover cleanly and wire
+`tools/guest-sandbox-vz` now lets us land the `vfkit` cutover cleanly and wire
 `persistent: "processes"` and `Sandbox.fork()` right afterward without changing
 the runner protocol.
 
@@ -172,7 +172,7 @@ Device Tree (FDT), and AL2023's kernel omits `CONFIG_PCI_HOST_GENERIC` (as well
 as `virtiofs.ko`, `virtio_console.ko`, and `CONFIG_RTC_DRV_PL031`), preventing
 it from discovering any virtio devices.
 
-Compiling and maintaining a custom Linux kernel in `local-sandbox` brings
+Compiling and maintaining a custom Linux kernel in `guest-sandbox` brings
 ongoing LTS CVE tracking and kernel.org GPG verification overhead, whereas
 having every developer fetch Kata Containers' official
 `kata-static-*-arm64.tar.zst` release downloads ~570 MiB of unrelated hypervisor
@@ -184,7 +184,7 @@ builds in `CONFIG_PCI_HOST_GENERIC=y`,
 `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_EXT4_FS=y`, and `CONFIG_NF_TABLES=y` with no
 external `.ko` modules), extract only the uncompressed arm64 `vmlinux`
 (`Image`), verify boot in CI, and publish the ~12 MiB zstd-compressed kernel and
-SHA-256 manifest to `ghcr.io/vercel-labs/local-sandbox/kernel` via `oras`.
+SHA-256 manifest to `ghcr.io/vercel-labs/guest-sandbox/kernel` via `oras`.
 
 Guest PID 1 does not rely on `CONFIG_IP_PNP` or `CONFIG_RTC_DRV_PL031` (it
 configures `eth0` via netlink and syncs time via a host RPC), keeping the kernel
@@ -192,18 +192,18 @@ a pure swappable `Image + sha256` artifact if we ever replace Kata's build.
 
 ### Initramfs bootstrap and PID 1 contract
 
-`local-sandbox-guest-agent` is compiled as a static Linux binary
+`guest-sandbox-guest-agent` is compiled as a static Linux binary
 (`aarch64-unknown-linux-musl`) and packaged into a small `initrd.cpio.gz`
 published alongside the kernel (along with a static `mke2fs` binary used only in
 unpacker mode). When invoked as `/init` inside the initramfs, it branches on the
-kernel command line. In unpacker mode (`local_sandbox.mode=unpack`), it stays in
+kernel command line. In unpacker mode (`guest_sandbox.mode=unpack`), it stays in
 the initramfs without attempting to mount or `switch_root` into the unformatted
 `/dev/vda`, formats `/dev/vda` with `mke2fs`, mounts it via the kernel `ext4`
 driver at `/mnt/target`, applies OCI tar layers (including `.wh.*` whiteouts,
 hardlinks, xattrs, `uid`/`gid`, and `setuid`), syncs, unmounts, and powers off.
 In normal sandbox mode, it mounts `/dev/vda` (ext4) and a `tmpfs` at `/run`,
-copies itself to `/run/local-sandbox/guest-agent`, calls `switch_root` into the
-ext4 rootfs, and `exec`s `/run/local-sandbox/guest-agent` as PID 1 so no
+copies itself to `/run/guest-sandbox/guest-agent`, calls `switch_root` into the
+ext4 rootfs, and `exec`s `/run/guest-sandbox/guest-agent` as PID 1 so no
 initramfs pages stay pinned in RAM.
 
 Because `systemd` is gone, PID 1 owns three narrow responsibilities before it
@@ -249,15 +249,15 @@ that account exists in `/etc/passwd` and to `root` (`0:0`) with `/vercel/sandbox
 (created on demand) otherwise; `NoNewPrivileges` remains `false` so `sudo` works
 whenever installed, without requiring `sudo` on minimal images. Similarly, `InstallTrust` invokes distro updaters (`update-ca-trust` or
 `update-ca-certificates`) when present, writes the per-sandbox root CA to
-`/run/local-sandbox/ca.pem` for additive hooks (`NODE_EXTRA_CA_CERTS`), and—only
+`/run/guest-sandbox/ca.pem` for additive hooks (`NODE_EXTRA_CA_CERTS`), and—only
 when an existing system or image-configured root bundle is found—constructs a
-combined `/run/local-sandbox/ca-bundle.pem` (existing roots plus the per-sandbox
+combined `/run/guest-sandbox/ca-bundle.pem` (existing roots plus the per-sandbox
 CA) before exporting replacement variables (`SSL_CERT_FILE`,
 `REQUESTS_CA_BUNDLE`) into spawned command environments. Guarding replacement
 variables on a real base root bundle ensures minimal OCI images with
 runtime-bundled roots (such as Python `certifi`) never lose upstream root CAs
 for non-intercepted hosts. OpenSSL configuration
-(`/etc/local-sandbox/node-openssl.cnf`) is written only when an OpenSSL runtime
+(`/etc/guest-sandbox/node-openssl.cnf`) is written only when an OpenSSL runtime
 is present or configured.
 
 Third, it owns process reaping, clean shutdown, and post-restore clock sync. A
@@ -273,10 +273,10 @@ guards reaping around child spawn and scans `/proc` for zombie processes
 calling `clock_settime(CLOCK_REALTIME)` so restored VMs immediately reflect host
 UTC.
 
-### First-party macOS runner (`tools/local-sandbox-vz`)
+### First-party macOS runner (`tools/guest-sandbox-vz`)
 
-`tools/local-sandbox-vz` is a standalone Swift executable supervised by
-`crates/local-sandbox-vz` (one process per VM) over a versioned JSON-lines
+`tools/guest-sandbox-vz` is a standalone Swift executable supervised by
+`crates/guest-sandbox-vz` (one process per VM) over a versioned JSON-lines
 control pipe on stdin/stdout:
 
 ```json
@@ -298,15 +298,15 @@ network device is attached. When `rosetta` is true and
 `VZLinuxRosettaDirectoryShare.availability == .installed`, it attaches Rosetta
 with `.abstractSocket("rosetta")` caching, skipping it cleanly when Rosetta is
 not installed. Any entries in `shares` attach read-only or read-write
-`VZSingleDirectoryShare` mounts. For host-to-guest RPCs, `local-sandbox-vz`
+`VZSingleDirectoryShare` mounts. For host-to-guest RPCs, `guest-sandbox-vz`
 listens on a sandbox-private Unix stream socket (`0600`) and bridges each
 accepted stream directly to `VZVirtioSocketDevice.connect(toPort: 1024)`,
 retiring `vfkit`'s `/tmp/lsb-*.sock` path plumbing while keeping
-`local-sandbox-core`'s existing per-RPC and per-route `UnixStream` client
+`guest-sandbox-core`'s existing per-RPC and per-route `UnixStream` client
 unchanged.
 
 Because `Virtualization.framework` requires the
-`com.apple.security.virtualization` entitlement, `tools/local-sandbox-vz` uses
+`com.apple.security.virtualization` entitlement, `tools/guest-sandbox-vz` uses
 a two-tier delivery model. Local development
 and tests compile with `/usr/bin/swiftc` and ad-hoc sign via
 `codesign --force --sign - --entitlements entitlements.plist`, which executes on
@@ -318,19 +318,19 @@ Tools installed.
 ### Network transport and `NativeNat` retirement
 
 Consistent with RFC 0010, every networked sandbox routes through an isolated
-per-sandbox `local-sandbox-net` session attached via an inherited
+per-sandbox `guest-sandbox-net` session attached via an inherited
 `socketpair(AF_UNIX, SOCK_DGRAM)` file descriptor. `VZFileHandleNetworkDeviceAttachment`
 exchanges raw Ethernet datagrams directly over the socketpair, replacing `/tmp`
 Unix datagram socket paths.
 
 `NativeNat` (`VZNATNetworkDeviceAttachment` / `vmnet`) is retired. Every
-networked sandbox runs behind `crates/local-sandbox-net` (pure-Rust in-process
-`smoltcp` + embedded `local-sandbox-scb`) with static `192.168.64.2/24`, keeping
+networked sandbox runs behind `crates/guest-sandbox-net` (pure-Rust in-process
+`smoltcp` + embedded `guest-sandbox-scb`) with static `192.168.64.2/24`, keeping
 DHCP out of guest PID 1 and guaranteeing that every sandbox honors RFC 0010's
 egress boundary and supports duplicate-MAC cloning. _(The initial Phase 1
-cutover attached the socketpair to a separate Go `local-sandbox-net` helper
+cutover attached the socketpair to a separate Go `guest-sandbox-net` helper
 process; that external binary has since been retired in favor of the in-process
-pure-Rust `crates/local-sandbox-net` crate.)_
+pure-Rust `crates/guest-sandbox-net` crate.)_
 
 ### Save/restore contract and empirical baseline
 
@@ -394,7 +394,7 @@ RTC advances to host UTC, the daemon issues `SetClock` over vsock immediately
 after `resume()`.
 
 Live-process restore and fork also require **Stage B egress CA continuity**.
-By default each `local-sandbox-net` session mints a fresh, memory-only
+By default each `guest-sandbox-net` session mints a fresh, memory-only
 interception CA at startup. If a resumed or forked VM attached to a new session
 with a new CA, long-lived guest processes that already loaded
 `NODE_EXTRA_CA_CERTS` or TLS roots into memory before pause would reject
@@ -402,11 +402,11 @@ intercepted HTTPS even if the certificate file on disk were replaced. For
 sandboxes that support save/restore or fork, the daemon therefore generates or
 persists the per-sandbox egress CA keypair in a host-only `0600` file
 (`egress_ca_path`) alongside the snapshot and loads it into the new
-`local-sandbox-net` session on restore or fork. The CA private key never enters
+`guest-sandbox-net` session on restore or fork. The CA private key never enters
 guest memory or disk, preserving RFC 0010's trust boundary while ensuring
 long-lived guest processes can establish new intercepted HTTPS connections after
 restore or fork. (In-flight TCP and TLS sockets that existed before pause still
-reset and must reconnect, because a replacement `local-sandbox-net` session does
+reset and must reconnect, because a replacement `guest-sandbox-net` session does
 not preserve prior `smoltcp` TCP flows or TLS connection state.)
 
 Older macOS versions (14 and 15) apply stricter `validateSaveRestoreSupport()`
@@ -419,30 +419,30 @@ or replacing saved state.
 
 ### Clean cutover and cache layout
 
-Rather than carrying dual `vfkit` and `local-sandbox-vz` backends,
-`crates/local-sandbox-vfkit` is replaced by `crates/local-sandbox-vz` while
-keeping `crates/local-sandbox-core`'s `ProcessSpawner`, `NetworkManager`, and
+Rather than carrying dual `vfkit` and `guest-sandbox-vz` backends,
+`crates/guest-sandbox-vfkit` is replaced by `crates/guest-sandbox-vz` while
+keeping `crates/guest-sandbox-core`'s `ProcessSpawner`, `NetworkManager`, and
 `ManagedSandboxProvider` traits backend-agnostic for future Linux Firecracker.
-`crates/local-sandbox-cli/src/vfkit_image.rs`, `efi-vars` state handling, and
+`crates/guest-sandbox-cli/src/vfkit_image.rs`, `efi-vars` state handling, and
 `NativeNat` are removed.
 
-Cached artifacts move to a clean layout under `~/.cache/local-sandbox/` so old
+Cached artifacts move to a clean layout under `~/.cache/guest-sandbox/` so old
 UEFI images can never be misread as plain ext4 disks:
 
 ```text
-~/.cache/local-sandbox/
-├── runtime/     # digest-pinned kernel, initrd.cpio.gz, local-sandbox-vz
+~/.cache/guest-sandbox/
+├── runtime/     # digest-pinned kernel, initrd.cpio.gz, guest-sandbox-vz
 ├── images/      # digest-keyed pure OCI ext4 base images (<digest>.ext4 + manifest)
 └── sandboxes/   # per-sandbox APFS-cloned disks, metadata, and optional .vzstate snapshots
 ```
 
-If a caller passes legacy `LOCAL_SANDBOX_VFKIT_*` environment variables or a
+If a caller passes legacy `GUEST_SANDBOX_VFKIT_*` environment variables or a
 legacy UEFI `base.img` bundle, startup fails loudly with an actionable migration
 message instead of attempting to boot an incompatible image.
 
 ## Drawbacks
 
-Introducing `tools/local-sandbox-vz` adds a second language—a small Swift
+Introducing `tools/guest-sandbox-vz` adds a second language—a small Swift
 executable—alongside Rust. Local development requires only Apple's
 Command Line Tools (`/usr/bin/swiftc` and ad-hoc `codesign`), but publishing
 prebuilt zero-CLT binaries on GHCR requires wiring Apple Developer ID signing
@@ -454,8 +454,8 @@ that Kata does not enable, we will have to switch `.github/workflows/kernel-ghcr
 to compile from verified kernel.org sources.
 
 Cutting over cleanly is a breaking change for existing UEFI `base.img` caches
-and `LOCAL_SANDBOX_VFKIT_*` overrides. Downstream consumers that pin
-`local-sandbox` releases will update once when bumping
+and `GUEST_SANDBOX_VFKIT_*` overrides. Downstream consumers that pin
+`guest-sandbox` releases will update once when bumping
 their pin, dropping their `brew install vfkit` prerequisite check in the same
 step.
 
@@ -471,7 +471,7 @@ boot, but live-process pause/resume and forking will remain gated by runtime
 defer adding Swift. In practice, that keeps the Homebrew `vfkit` prerequisite
 and `/tmp` socket plumbing alive, requires throwaway glue to adapt `vfkit` to
 direct boot and `socketpair` networking, and still blocks
-`saveMachineStateTo`/`restoreMachineStateFrom`. Since `tools/local-sandbox-vz`
+`saveMachineStateTo`/`restoreMachineStateFrom`. Since `tools/guest-sandbox-vz`
 is ~350 lines of Swift already proven in our spike, going straight to it is less
 total work than maintaining an intermediate `vfkit` phase.
 
@@ -489,7 +489,7 @@ Multi-tenant cloud microVMs often run a cell daemon as VM PID 1 and launch the
 user filesystem inside a `crun` child container. Because each local VM is
 already a dedicated single-tenant sandbox, adding `crun` and OCI bundle
 generation inside the guest adds complexity without unlocking a new local
-capability. Running `local-sandbox-guest-agent` from the initramfs via
+capability. Running `guest-sandbox-guest-agent` from the initramfs via
 `switch_root` keeps customer OCI images equally untouched with far fewer moving
 parts.
 
@@ -528,16 +528,16 @@ already follow this core separation: direct Linux kernel boot with a minimal
 custom PID 1 and no UEFI, GRUB2, or `systemd`. On macOS, Apple's open-source
 `apple/container` and `apple/containerization` projects independently validate `VZLinuxBootLoader`, Kata Containers' prebuilt Linux
 6.18.56 arm64 `vmlinux`, a minimal custom PID 1, and CoW ext4 images unpacked
-from OCI layers. Within `local-sandbox` itself, RFC 0010 established both the
-per-sandbox `local-sandbox-net` trust boundary and the digest-pinned GHCR OCI
-delivery model that this RFC extends to `kernel`, `initrd`, `local-sandbox-vz`,
+from OCI layers. Within `guest-sandbox` itself, RFC 0010 established both the
+per-sandbox `guest-sandbox-net` trust boundary and the digest-pinned GHCR OCI
+delivery model that this RFC extends to `kernel`, `initrd`, `guest-sandbox-vz`,
 and default runtime ext4 images.
 
 ## Unresolved questions
 
 Of the two open operational details from the initial proposal, the guest `sudo` question is now resolved and Apple Developer ID signing is wired awaiting secret provisioning:
 
-1. **Developer ID signing and notarization secrets:** `.github/workflows/vz-runner-ghcr.yml` is wired for Developer ID signing and Apple notarization using the `Apple code signing (main-only)` GitHub Actions environment (`APPLE_CERT_DATA`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY`). Until those secrets are provisioned, `runtime-lock.json` pins ad-hoc signed `local-sandbox-vz` builds from GHCR (and local `swiftc` builds remain available for development).
+1. **Developer ID signing and notarization secrets:** `.github/workflows/vz-runner-ghcr.yml` is wired for Developer ID signing and Apple notarization using the `Apple code signing (main-only)` GitHub Actions environment (`APPLE_CERT_DATA`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY`). Until those secrets are provisioned, `runtime-lock.json` pins ad-hoc signed `guest-sandbox-vz` builds from GHCR (and local `swiftc` builds remain available for development).
 2. **Debian/Ubuntu `sudo` and `pam_systemd.so` (resolved):** Smoke-testing `ubuntu:24.04` with `sudo` (`1.9.15p5-3ubuntu5.24.04.4`) and `libpam-systemd` (`255.4-1ubuntu8.19`, `session optional pam_systemd.so` active in `/etc/pam.d/common-session`) confirmed zero stall when `systemd-logind` and D-Bus are absent (`su - ubuntu -c "sudo -n id"` completed in 17 ms; `sudo --preserve-env=PATH,LD_LIBRARY_PATH -u root id` completed in 2 ms).
 
 _(Target host architecture is Apple Silicon `arm64`, with guest `amd64` / `x86_64` OCI images supported via `Virtualization.framework` Rosetta (`VZLinuxRosettaDirectoryShare`); Intel Mac host support can be added later via the same Kata kernel and runner packaging if needed.)_
@@ -546,16 +546,16 @@ _(Target host architecture is Apple Silicon `arm64`, with guest `amd64` / `x86_6
 
 This design lands in two phases without revisiting earlier contracts.
 
-Phase 1 (the full direct-boot and pure-OCI cutover) is implemented on `main` across PRs #122–#130 and its TypeScript client follow-up: pinned Kata arm64 `vmlinux` and `initrd.cpio.gz` with PID 1 `local-sandbox-guest-agent` (PR #122), `tools/local-sandbox-vz` (with `capabilities`, `start`, `pause_and_save`, `restore_and_resume`, and `stop` wired from day one) and inherited `SOCK_DGRAM` fd attachment (PRs #123–#124), `crates/local-sandbox-vz` retiring `vfkit` (PR #125), `runtime-lock.json` GHCR auto-pull (PRs #126–#129), Docker-free `Sandbox.create({ image })` with `WORKDIR`, 30–128 GiB sparse unpack, Rosetta `amd64`, `local-sandbox image` CLI (PR #130), and `@vercel-labs/local-sandbox-client` `image`/`architecture` options.
+Phase 1 (the full direct-boot and pure-OCI cutover) is implemented on `main` across PRs #122–#130 and its TypeScript client follow-up: pinned Kata arm64 `vmlinux` and `initrd.cpio.gz` with PID 1 `guest-sandbox-guest-agent` (PR #122), `tools/guest-sandbox-vz` (with `capabilities`, `start`, `pause_and_save`, `restore_and_resume`, and `stop` wired from day one) and inherited `SOCK_DGRAM` fd attachment (PRs #123–#124), `crates/guest-sandbox-vz` retiring `vfkit` (PR #125), `runtime-lock.json` GHCR auto-pull (PRs #126–#129), Docker-free `Sandbox.create({ image })` with `WORKDIR`, 30–128 GiB sparse unpack, Rosetta `amd64`, `guest-sandbox image` CLI (PR #130), and `@vercel-labs/guest-sandbox-client` `image`/`architecture` options.
 
 Phase 2 (`persistent: "processes"` live VM save/restore with post-restore
 `SetClock`, persisted egress CA continuity, and runtime
 `validateSaveRestoreSupport()` gating) is implemented on `main` (PR #135), and
-the in-process pure-Rust `smoltcp` network stack (`crates/local-sandbox-net`, PR
+the in-process pure-Rust `smoltcp` network stack (`crates/guest-sandbox-net`, PR
 #132) has replaced the external Go helper. Remaining follow-up work includes
 `Sandbox.fork()` over concurrent multi-process `.vzstate` + APFS `clonefile()`
 cloning and host directory `mounts` over `VZSingleDirectoryShare`. Over the
 longer term, the shared `kernel + initrd + ext4` boot contract and
-`local-sandbox-core`'s backend-agnostic traits let a Linux Firecracker provider
-slot in beside `crates/local-sandbox-vz` without changing the daemon, guest
+`guest-sandbox-core`'s backend-agnostic traits let a Linux Firecracker provider
+slot in beside `crates/guest-sandbox-vz` without changing the daemon, guest
 agent, or OCI image pipeline.
