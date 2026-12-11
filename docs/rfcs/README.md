@@ -40,6 +40,11 @@ interfaces, and failure semantics.
   lifecycle verbs (`run`, `create`, `exec`, `connect`, `ls`, `stop`, `cp`,
   `snapshot`), `--copy` / `--mount` workspace modes, built-in `--grant` SCB
   provider profiles, and interactive PTY support over `/interactive`.
+- [RFC 0016: Cross-Platform `Sandbox.fork()` (Disk and Live-Process Branching)](stage-0/0016-sandbox-fork.md)
+  — Implementing `Sandbox.fork()` (`POST /v2/sandboxes/{sandbox_name}/fork`)
+  with disk-level CoW branching across macOS, Linux, and Windows (`mode: "disk"`)
+  and live-process RAM branching on macOS and Linux (`mode: "processes"`), with
+  fail-closed SCB grant clearing and egress CA continuity.
 
 ## Stages
 
