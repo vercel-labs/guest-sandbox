@@ -7,11 +7,11 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Platform matrix
 
-| Platform                  | Architecture      | Hypervisor                                              | Networking                                       | Process persistence (`persistent: "processes"`)          |
-| ------------------------- | ----------------- | ------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------- |
-| **macOS** (Apple Silicon) | `arm64`           | Apple `Virtualization.framework` via `guest-sandbox-vz` | In-process `smoltcp` over inherited `socketpair` | Supported (live VM memory save/restore)                  |
-| **Linux** (and WSL2)      | `x86_64`, `arm64` | Rootless Firecracker KVM                                | In-process `smoltcp` over `AF_VSOCK`             | Supported (Firecracker `Diff` snapshot + sparse overlay) |
-| **Windows 11**            | `x86_64`          | OpenVMM on Windows Hypervisor Platform (WHP)            | In-process `smoltcp` over hybrid `AF_UNIX` vsock | Disk persistence (live memory checkpoint planned)        |
+| Platform                  | Architecture      | Hypervisor                                              | Networking                                       | Process persistence (`persistent: "processes"`)                                                   |
+| ------------------------- | ----------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| **macOS** (Apple Silicon) | `arm64`           | Apple `Virtualization.framework` via `guest-sandbox-vz` | In-process `smoltcp` over inherited `socketpair` | Supported (live VM memory save/restore)                                                           |
+| **Linux** (and WSL2)      | `x86_64`, `arm64` | Rootless Firecracker KVM                                | In-process `smoltcp` over `AF_VSOCK`             | Supported (Firecracker `Diff` snapshot + sparse overlay)                                          |
+| **Windows 11**            | `x86_64`          | OpenVMM on Windows Hypervisor Platform (WHP)            | In-process `smoltcp` over hybrid `AF_UNIX` vsock | Disk persistence (`persistent: true`, matching `@vercel/sandbox`); live memory checkpoint planned |
 
 ## macOS (Apple Silicon)
 
@@ -32,7 +32,9 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 - **Requirements**: Windows 11 `x86_64` with **Windows Hypervisor Platform** enabled (`dism /online /enable-feature /featurename:HypervisorPlatform /all`).
 - **OpenVMM**: `guest-sandbox runtime pull` downloads and verifies the pinned static-CRT `openvmm.exe` artifact from GHCR automatically.
 - **Self-contained binaries**: Both `guest-sandbox.exe` and `guest-sandbox-daemon.exe` are statically linked against the CRT—no Visual C++ Redistributable required.
+- **Storage & Dev Drive**: Uses instant copy-on-write block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) on ReFS volumes and falls back to sparse extent copying on NTFS. For peak disk I/O throughput without adding antivirus exclusions, point `GUEST_SANDBOX_ROOT_DIR` at a **Windows 11 Dev Drive** (ReFS with asynchronous Defender performance mode).
 - **Short socket root**: Because `AF_UNIX` paths on Windows have a 108-byte `sun_path` limit, `guest-sandbox` automatically places per-sandbox vsock sockets under a short `%LOCALAPPDATA%` (or `%TEMP%`) path with owner-only Win32 DACLs.
+- **Persistence parity**: Phase 1 ships full disk persistence (`persistent: true`), matching production `@vercel/sandbox` parity. `persistent: "processes"` (live RAM snapshots) is a `guest-sandbox` extension currently supported on macOS and Linux.
 
 ## Diagnostics
 
