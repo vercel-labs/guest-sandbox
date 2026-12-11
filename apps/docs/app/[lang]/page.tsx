@@ -28,8 +28,7 @@ const landingLinks = [
 ];
 
 const quickPreview = `npm install --global guest-sandbox
-guest-sandbox doctor
-guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev`;
+guest-sandbox run --copy . --grant ai-gateway --allowed-domain registry.npmjs.org -- npx -y your-coding-agent`;
 
 export default async function Home() {
   if (project.mode === "docs") redirect("/docs");
@@ -63,7 +62,8 @@ export default async function Home() {
             </pre>
             <p>
               Real Linux kernel, pure-OCI ext4 rootfs, userspace networking, and
-              host-side credential binding—no Docker Desktop or root required.
+              host-side credential binding, with no Docker Desktop or root
+              required.
             </p>
           </div>
           <Link className="terminal-link" href="/docs">

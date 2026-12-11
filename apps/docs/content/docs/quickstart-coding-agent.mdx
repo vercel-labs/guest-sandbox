@@ -3,151 +3,119 @@ title: Run a Coding Agent
 description: Run any coding agent inside an isolated Linux microVM while keeping your real API keys on the host.
 ---
 
-This guide boots a local `node24` microVM with `guest-sandbox-daemon`, attaches a scoped credential-binding grant for your model provider so the real API key never enters the VM, and runs a coding agent against a workspace inside the guest.
+This guide runs a coding agent against a local repository inside an isolated `node24` Linux microVM. The host daemon starts automatically, your working directory is copied into the VM (so the agent can't mutate host files directly), and your API key stays on the host behind the Sandbox Credential Binding egress proxy.
 
-## 1. Start the local daemon
-
-In one terminal, start `guest-sandbox-daemon`:
+## 1. Install and check host readiness
 
 ```bash
-guest-sandbox-daemon --instance-dir ~/.guest-sandbox/agent-demo
+npm install --global guest-sandbox
+guest-sandbox doctor
 ```
 
-The daemon prints a `guest-sandbox-daemon-ready` JSON line to stdout (`event`, `endpoint`, `config`, `pid`, and `imageDigest`) and writes `endpoint` plus the per-instance bearer `token` to `~/.guest-sandbox/agent-demo/runtime.json` with owner-only permissions (the token is never printed to stdout). If you haven't run `guest-sandbox runtime pull` yet, the daemon pulls and verifies the pinned kernel, runner, and `node24` disk image automatically.
+On first run, `guest-sandbox` automatically starts a per-user background daemon and pulls the pinned Linux kernel, hypervisor runner, and `node24` rootfs.
 
-## 2. Create a sandbox and bind credentials at the egress proxy
-
-Instead of passing `AI_GATEWAY_API_KEY` directly into the VM, give the guest an opaque placeholder (`scb_ph_v1_...`) and register an [SCB v0.1](https://sandbox-credential-binding.labs.vercel.dev) authoring grant on the host daemon. When the agent calls the provider over HTTPS, `guest-sandbox-daemon` checks the target host, header slot, and TTL, then substitutes the real secret on the wire.
-
-```ts
-import fs from "node:fs";
-import path from "node:path";
-import os from "node:os";
-import { Sandbox } from "@vercel/sandbox";
-
-const runtime = JSON.parse(
-  fs.readFileSync(
-    path.join(os.homedir(), ".guest-sandbox/agent-demo/runtime.json"),
-    "utf8",
-  ),
-);
-
-const placeholder = "scb_ph_v1_demo_ai_gateway_placeholder";
-
-// Route @vercel/sandbox requests to the local daemon (using a custom fetch
-// until @vercel/sandbox exposes `baseUrl` natively).
-const localFetch: typeof fetch = (input, init) => {
-  const url = new URL(
-    typeof input === "string"
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input.url,
-  );
-  const target = new URL(url.pathname + url.search, runtime.endpoint);
-  return fetch(target, init);
-};
-
-const sandbox = await Sandbox.create({
-  token: runtime.token,
-  teamId: "team_local",
-  projectId: "prj_local",
-  fetch: localFetch,
-  image: "vercel/sandbox/node:24",
-  networkPolicy: {
-    allow: ["ai-gateway.vercel.sh", "registry.npmjs.org", "github.com"],
-  },
-});
-
-// Register a host-side SCB v0.1 authoring grant so the real key never enters guest memory.
-await fetch(
-  `${runtime.endpoint}/v1/local/sandboxes/${encodeURIComponent(sandbox.name)}/grants`,
-  {
-    method: "PUT",
-    headers: {
-      authorization: `Bearer ${runtime.token}`,
-      "content-type": "application/json",
+<TerminalPreview
+  title="guest-sandbox doctor"
+  badge="macos/arm64 · vz"
+  lines={[
+    { kind: "cmd", text: "$ guest-sandbox doctor" },
+    { kind: "dim", text: "  host:           macos/arm64 (provider: vz)" },
+    {
+      kind: "ok",
+      text: "  virtualization: [ok] Apple Silicon macOS detected; Virtualization.framework ready",
     },
-    body: JSON.stringify([
-      {
-        spec_version: "0.1",
-        grant_id: "ai-gateway",
-        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-        mode: "placeholder",
-        profile: {
-          spec_version: "0.1",
-          id: "profile-ai-gateway",
-          credentials: [
-            {
-              id: "token",
-              env: ["AI_GATEWAY_API_KEY"],
-              files: [],
-              placements: [{ kind: "authorization", scheme: "bearer" }],
-            },
-          ],
-          endpoints: [
-            {
-              host: "ai-gateway.vercel.sh",
-              port: 443,
-              rules: [
-                {
-                  action: "allow",
-                  methods: ["GET", "POST"],
-                  paths: ["/**"],
-                },
-              ],
-            },
-          ],
-        },
-        bindings: {
-          token: {
-            placeholder,
-            secret: { kind: "inline", value: process.env.AI_GATEWAY_API_KEY },
-          },
-        },
-      },
-    ]),
-  },
-);
-```
+    {
+      kind: "ok",
+      text: "  storage:        [ok] macOS uses copy-on-write `cp -c` clones on APFS",
+    },
+    {
+      kind: "ok",
+      text: "  runtime cache:  [ok] 4/4 verified (kernel, initrd, vz-runner, node24)",
+    },
+    { kind: "ok", text: "  status:         ready" },
+  ]}
+/>
 
-You can also inspect, rotate, or revoke grants from the CLI while the sandbox is running:
+## 2. Run a coding agent with host-side credential binding
+
+From your repository directory, pass `--copy .` to upload the workspace into `/vercel/sandbox` and `--grant` to bind your model provider's API key at the egress proxy:
 
 ```bash
-guest-sandbox grants list "$SANDBOX_ID" \
-  --runtime-config ~/.guest-sandbox/agent-demo/runtime.json
+export AI_GATEWAY_API_KEY="vck_..."
+
+guest-sandbox run \
+  --copy . \
+  --grant ai-gateway \
+  --allowed-domain registry.npmjs.org \
+  -- npx -y your-coding-agent "summarize this repository and list any bugs"
 ```
 
-## 3. Upload a workspace and run your coding agent
+<TrustBoundaryDiagram />
 
-Upload the files you want the agent to work on, then run any CLI coding agent inside the VM with only the placeholder in its environment:
+What happens under the hood:
 
-```ts
-await sandbox.writeFiles([
-  {
-    path: "/vercel/sandbox/README.md",
-    content: Buffer.from("# Demo project\n"),
-  },
-]);
+1. **Isolated microVM**: `guest-sandbox` boots a fresh Linux microVM on your host hypervisor (Apple Virtualization on macOS, Firecracker KVM on Linux, OpenVMM on Windows) and copies `.` into `/vercel/sandbox` (refusing symlinks so an untrusted directory tree can't read outside the path you selected).
+2. **Placeholder only inside the VM**: `--grant ai-gateway` reads `AI_GATEWAY_API_KEY` on the host, mints a fresh opaque placeholder (`scb_ph_v1_...`), injects that placeholder into the guest's `AI_GATEWAY_API_KEY`, and allows `ai-gateway.vercel.sh` in the VM's network policy.
+3. **Scoped substitution at egress**: When the agent calls `https://ai-gateway.vercel.sh`, the host egress proxy verifies TLS SNI against HTTP `Host`, checks the placeholder and grant TTL, and swaps in your real key only on the wire.
+4. **Clean teardown**: Unnamed `guest-sandbox run` sandboxes are ephemeral and removed when the command exits.
 
-const run = await sandbox.runCommand({
-  cmd: "npx",
-  args: ["-y", "your-coding-agent", "summarize this repository"],
-  env: {
-    AI_GATEWAY_API_KEY: placeholder,
-  },
-});
+If a prompt injection or malicious `postinstall` script dumps `/proc/self/environ` or sends `$AI_GATEWAY_API_KEY` to another host, all it ever gets is the useless placeholder.
 
-console.log(await run.stdout());
-await sandbox.stop();
+## 3. Built-in credential presets (and 1Password)
+
+<ReferenceList
+  monoTitle
+  items={[
+    {
+      title: "ai-gateway",
+      meta: "ai-gateway.vercel.sh · Authorization: Bearer",
+      description:
+        "Reads AI_GATEWAY_API_KEY on the host and injects a placeholder into guest AI_GATEWAY_API_KEY.",
+    },
+    {
+      title: "anthropic",
+      meta: "api.anthropic.com · x-api-key",
+      description:
+        "Reads ANTHROPIC_API_KEY on the host and injects a placeholder into guest ANTHROPIC_API_KEY.",
+    },
+    {
+      title: "openai",
+      meta: "api.openai.com · Authorization: Bearer",
+      description:
+        "Reads OPENAI_API_KEY on the host and injects a placeholder into guest OPENAI_API_KEY.",
+    },
+    {
+      title: "github",
+      meta: "api.github.com · Authorization: Bearer",
+      description:
+        "Reads GH_TOKEN on the host and injects a placeholder into guest GH_TOKEN.",
+    },
+  ]}
+/>
+
+You can override the secret source with `env://` or a 1Password reference (`op://`), or pass a custom SCB v0.1 grants file with `--grants-file`:
+
+```bash
+guest-sandbox run \
+  --copy . \
+  --grant anthropic=op://Private/Anthropic/api_key \
+  --allowed-domain registry.npmjs.org \
+  -- npx -y your-coding-agent "fix the failing tests"
 ```
 
-Inside the microVM:
+## 4. Keep a sandbox around and copy files back
 
-- The agent has a full Linux filesystem, Node 24, `git`, and its own isolated network stack.
-- Prompt injections or malicious `postinstall` scripts cannot read your host filesystem, SSH keys, or keychain.
-- Dumping `/proc/self/environ` or sending `$AI_GATEWAY_API_KEY` to another host yields only the useless placeholder—never the real secret.
+Pass `--name` to keep the sandbox alive across runs, inspect or copy files back out with `guest-sandbox cp`, and tear it down when you're done:
 
-## Live token rotation
+```bash
+guest-sandbox run --name refactor --copy . --grant ai-gateway \
+  --allowed-domain registry.npmjs.org \
+  -- npx -y your-coding-agent "refactor src/parser.ts"
 
-If your host uses short-lived tokens (such as OAuth access tokens), `PUT /v1/local/sandboxes/{id}/grants` updates the grant in place. Existing HTTP/1.1 keep-alive and HTTP/2 connections inside the VM pick up the new credential on the very next request without restarting the agent.
+# Inspect or copy a changed file back to the host
+guest-sandbox exec refactor -- git diff
+guest-sandbox cp refactor:src/parser.ts ./src/parser.ts
+
+# Clean up
+guest-sandbox rm refactor
+```

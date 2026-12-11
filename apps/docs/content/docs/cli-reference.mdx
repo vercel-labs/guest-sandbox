@@ -9,6 +9,46 @@ Installing `guest-sandbox` provides two native binaries: `guest-sandbox` (host d
 
 Global flag: `--offline` (env: `GUEST_SANDBOX_OFFLINE`) disables automatic GHCR downloads and requires pre-cached or explicit local files.
 
+### `guest-sandbox run`
+
+Create a sandbox (auto-starting the per-user default daemon if needed), optionally copy a local directory or file into `/vercel/sandbox` (skipping `.git`, `node_modules`, `target`, `.next`, `.turbo`, `.venv`, and `__pycache__`, and refusing symlinks), install built-in or custom SCB v0.1 credential grants, and execute a command. Unnamed sandboxes are removed on exit unless `--keep` is passed; named sandboxes (`--name`) persist unless `--rm` is passed.
+
+```bash
+guest-sandbox run --copy . --grant ai-gateway --allowed-domain registry.npmjs.org \
+  -- npx -y your-coding-agent "summarize this repo"
+guest-sandbox run --name dev --copy . --grant anthropic=op://Private/Anthropic/api_key \
+  -- bash -lc "npm test"
+```
+
+Common flags: `--copy <PATH>`, `--grant <PRESET[=URI]>`, `--grants-file <PATH>`, `--allowed-domain <HOST>`, `--network-policy <allow-all|deny-all|allow-list>`, `-e <KEY=VALUE>`, `-p <PORT>`, `--cwd <PATH>`, `--image <REF>`, `--name <NAME>`, `--rm`, `--keep`, `--timeout-secs <N>`.
+
+### `guest-sandbox create`, `ls`, `exec`, `cp`, `snapshot`, `stop`, `rm`
+
+Manage sandboxes on the auto-managed default daemon (or pass `--runtime-config` / `--endpoint` + `--token` to target a private daemon).
+
+```bash
+guest-sandbox create --name dev -p 3000 --persistent
+guest-sandbox ls
+guest-sandbox exec dev -- node -v
+guest-sandbox cp ./README.md dev:README.md
+guest-sandbox cp dev:README.md ./README.out.md
+guest-sandbox snapshot dev
+guest-sandbox snapshots ls
+guest-sandbox stop dev
+guest-sandbox rm dev
+```
+
+### `guest-sandbox daemon` and `guest-sandbox env`
+
+Control the per-user default daemon or export its loopback endpoint and bearer token into your shell.
+
+```bash
+guest-sandbox daemon start
+guest-sandbox daemon status
+eval "$(guest-sandbox env)"
+guest-sandbox daemon stop
+```
+
 ### `guest-sandbox doctor`
 
 Check host virtualization readiness, storage clone support, and cached runtime artifacts.
@@ -69,13 +109,51 @@ Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, 
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
-| Flag                    | Environment variable       | Description                                                         |
-| ----------------------- | -------------------------- | ------------------------------------------------------------------- |
-| `--instance-dir <PATH>` | —                          | Private instance directory owned by this daemon (required).         |
-| `--image <PATH>`        | `GUEST_SANDBOX_BASE_IMAGE` | Path to a pure-OCI ext4 base disk image (auto-pulled if omitted).   |
-| `--offline`             | `GUEST_SANDBOX_OFFLINE`    | Disable automatic GHCR pulls; require cached or explicit artifacts. |
-| `--kernel <PATH>`       | `GUEST_SANDBOX_KERNEL`     | Explicit path to guest Linux kernel (`vmlinux-<arch>`).             |
-| `--initrd <PATH>`       | `GUEST_SANDBOX_INITRD`     | Explicit path to guest initramfs (`initrd-<arch>.cpio.gz`).         |
-| `--vz-runner <PATH>`    | `GUEST_SANDBOX_VZ_RUNNER`  | Explicit path to `guest-sandbox-vz` Swift runner (macOS).           |
-| `--vmm-binary <PATH>`   | `GUEST_SANDBOX_VMM_BINARY` | Explicit path to Firecracker (Linux) or OpenVMM (Windows).          |
-| `--in-memory`           | —                          | Run an in-memory provider for SDK testing without booting VMs.      |
+<ReferenceList
+  monoTitle
+  items={[
+    {
+      title: "--instance-dir <PATH>",
+      meta: "required",
+      description: "Private instance directory owned by this daemon.",
+    },
+    {
+      title: "--image <PATH>",
+      meta: "GUEST_SANDBOX_BASE_IMAGE",
+      description:
+        "Path to a pure-OCI ext4 base disk image (auto-pulled if omitted).",
+    },
+    {
+      title: "--offline",
+      meta: "GUEST_SANDBOX_OFFLINE",
+      description:
+        "Disable automatic GHCR pulls; require cached or explicit artifacts.",
+    },
+    {
+      title: "--kernel <PATH>",
+      meta: "GUEST_SANDBOX_KERNEL",
+      description: "Explicit path to guest Linux kernel (vmlinux-<arch>).",
+    },
+    {
+      title: "--initrd <PATH>",
+      meta: "GUEST_SANDBOX_INITRD",
+      description: "Explicit path to guest initramfs (initrd-<arch>.cpio.gz).",
+    },
+    {
+      title: "--vz-runner <PATH>",
+      meta: "GUEST_SANDBOX_VZ_RUNNER",
+      description:
+        "Explicit path to the guest-sandbox-vz Swift runner (macOS).",
+    },
+    {
+      title: "--vmm-binary <PATH>",
+      meta: "GUEST_SANDBOX_VMM_BINARY",
+      description: "Explicit path to Firecracker (Linux) or OpenVMM (Windows).",
+    },
+    {
+      title: "--in-memory",
+      description:
+        "Run an in-memory provider for SDK and CLI testing without booting VMs.",
+    },
+  ]}
+/>

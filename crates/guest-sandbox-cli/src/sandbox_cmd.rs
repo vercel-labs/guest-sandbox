@@ -12,12 +12,94 @@ use bytes::Bytes;
 use clap::{Args, Subcommand, ValueEnum};
 use flate2::{write::GzEncoder, Compression};
 use http::Method;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     io::{self, Write as _},
     path::{Path, PathBuf},
 };
+
+/// Typed response from `POST /v3/sandboxes` and `GET /v2/sandboxes/{name}`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SdkCreateSandboxResponse {
+    pub(crate) sandbox: SdkSandboxSummary,
+}
+
+/// Typed sandbox summary returned by `sandbox_sdk.rs` (`sdk_sandbox_value`).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SdkSandboxSummary {
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) persistent: bool,
+    #[serde(default)]
+    pub(crate) persistence_mode: Option<String>,
+    pub(crate) current_session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkListSandboxesResponse {
+    sandboxes: Vec<SdkSandboxSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkSessionSummary {
+    id: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkListSessionsResponse {
+    sessions: Vec<SdkSessionSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkRouteSummary {
+    port: u16,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkSessionDetailResponse {
+    session: SdkSessionSummary,
+    #[serde(default)]
+    routes: Vec<SdkRouteSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkSnapshotSummary {
+    id: String,
+    status: String,
+    #[serde(default, rename = "sourceSessionId")]
+    source_session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkCreateSnapshotResponse {
+    snapshot: SdkSnapshotSummary,
+}
+
+#[derive(Debug, Deserialize)]
+struct SdkListSnapshotsResponse {
+    snapshots: Vec<SdkSnapshotSummary>,
+}
+
+/// Shared options for building a `POST /v3/sandboxes` JSON payload.
+pub(crate) struct CreateOptions {
+    pub(crate) name: Option<String>,
+    pub(crate) image: String,
+    pub(crate) vcpus: Option<u16>,
+    pub(crate) memory_mib: Option<u64>,
+    pub(crate) timeout_secs: Option<u64>,
+    pub(crate) ports: Vec<u16>,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) snapshot: Option<String>,
+    pub(crate) persistent: bool,
+    pub(crate) persistent_processes: bool,
+    pub(crate) network_policy: Option<Value>,
+}
 
 /// `guest-sandbox daemon` subcommands.
 #[derive(Args, Debug)]
@@ -308,49 +390,37 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
-        let id = extract_sandbox_id(&resp);
-        println!("{id}");
+        let parsed: SdkCreateSandboxResponse =
+            serde_json::from_value(resp).context("parse create sandbox response")?;
+        println!("{}", parsed.sandbox.name);
     }
     Ok(())
 }
 
 async fn fetch_routes_by_sandbox(conn: &DaemonConnection) -> BTreeMap<String, String> {
     let mut routes_by_sandbox = BTreeMap::new();
-    let Ok(sessions_resp) = request_json(conn, Method::GET, "/v2/sandboxes/sessions", None).await
-    else {
+    let Ok(raw) = request_json(conn, Method::GET, "/v2/sandboxes/sessions", None).await else {
         return routes_by_sandbox;
     };
-    let Some(sessions) = sessions_resp.get("sessions").and_then(Value::as_array) else {
+    let Ok(sessions_resp) = serde_json::from_value::<SdkListSessionsResponse>(raw) else {
         return routes_by_sandbox;
     };
-    for sess in sessions {
-        let Some(sess_id) = sess.get("id").and_then(Value::as_str) else {
+    for sess in sessions_resp.sessions {
+        let detail_path = format!("/v2/sandboxes/sessions/{}", sess.id);
+        let Ok(raw_detail) = request_json(conn, Method::GET, &detail_path, None).await else {
             continue;
         };
-        let detail_path = format!("/v2/sandboxes/sessions/{sess_id}");
-        let Ok(detail) = request_json(conn, Method::GET, &detail_path, None).await else {
+        let Ok(detail) = serde_json::from_value::<SdkSessionDetailResponse>(raw_detail) else {
             continue;
         };
         let route_str = detail
-            .get("routes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| {
-                        let port = r.get("port")?.as_u64()?;
-                        let url = r.get("url")?.as_str()?;
-                        Some(format!("{port}->{url}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        if route_str.is_empty() {
-            continue;
-        }
-        routes_by_sandbox.insert(sess_id.to_owned(), route_str.clone());
-        if let Some(name) = sess.get("name").and_then(Value::as_str) {
-            routes_by_sandbox.insert(name.to_owned(), route_str);
+            .routes
+            .iter()
+            .map(|r| format!("{}->{}", r.port, r.url))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !route_str.is_empty() {
+            routes_by_sandbox.insert(detail.session.id, route_str);
         }
     }
     routes_by_sandbox
@@ -374,57 +444,29 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
     }
-    let routes_by_sandbox = fetch_routes_by_sandbox(&conn).await;
-    let sandboxes = resp
-        .get("sandboxes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if sandboxes.is_empty() {
+    let parsed: SdkListSandboxesResponse =
+        serde_json::from_value(resp).context("parse list sandboxes response")?;
+    if parsed.sandboxes.is_empty() {
         println!("no sandboxes");
         return Ok(());
     }
+    let routes_by_sandbox = fetch_routes_by_sandbox(&conn).await;
     println!(
         "{:<38} {:<10} {:<16} ROUTES",
         "ID / NAME", "STATUS", "PERSISTENCE"
     );
-    for sbx in sandboxes {
-        let id = sbx
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| sbx.get("id").and_then(Value::as_str))
-            .unwrap_or("-");
-        let status = sbx.get("status").and_then(Value::as_str).unwrap_or("-");
+    for sbx in parsed.sandboxes {
         let persist = sbx
-            .get("persistenceMode")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                sbx.get("persistent").and_then(Value::as_bool).map(|b| {
-                    if b {
-                        "disk"
-                    } else {
-                        "ephemeral"
-                    }
-                })
-            })
-            .unwrap_or("ephemeral");
-        let routes = sbx
-            .get("currentSessionId")
-            .and_then(Value::as_str)
-            .and_then(|k| routes_by_sandbox.get(k))
-            .or_else(|| {
-                sbx.get("sessionId")
-                    .and_then(Value::as_str)
-                    .and_then(|k| routes_by_sandbox.get(k))
-            })
-            .or_else(|| routes_by_sandbox.get(id))
-            .or_else(|| {
-                sbx.get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|k| routes_by_sandbox.get(k))
-            })
+            .persistence_mode
+            .as_deref()
+            .unwrap_or(if sbx.persistent { "disk" } else { "ephemeral" });
+        let routes = routes_by_sandbox
+            .get(&sbx.current_session_id)
             .map_or("", String::as_str);
-        println!("{id:<38} {status:<10} {persist:<16} {routes}");
+        println!(
+            "{:<38} {:<10} {:<16} {routes}",
+            sbx.name, sbx.status, persist
+        );
     }
     Ok(())
 }
@@ -534,13 +576,9 @@ pub(crate) async fn run_snapshot_create(
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
-        let snap_id = resp
-            .get("snapshot")
-            .and_then(|s| s.get("id"))
-            .and_then(Value::as_str)
-            .or_else(|| resp.get("id").and_then(Value::as_str))
-            .unwrap_or("unknown");
-        println!("{snap_id}");
+        let parsed: SdkCreateSnapshotResponse =
+            serde_json::from_value(resp).context("parse create snapshot response")?;
+        println!("{}", parsed.snapshot.id);
     }
     Ok(())
 }
@@ -568,24 +606,16 @@ pub(crate) async fn run_snapshots(args: SnapshotsArgs, offline: bool) -> anyhow:
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 return Ok(());
             }
-            let snaps = resp
-                .get("snapshots")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if snaps.is_empty() {
+            let parsed: SdkListSnapshotsResponse =
+                serde_json::from_value(resp).context("parse list snapshots response")?;
+            if parsed.snapshots.is_empty() {
                 println!("no snapshots");
                 return Ok(());
             }
             println!("{:<38} {:<10} SOURCE", "SNAPSHOT ID", "STATUS");
-            for snap in snaps {
-                let id = snap.get("id").and_then(Value::as_str).unwrap_or("-");
-                let status = snap.get("status").and_then(Value::as_str).unwrap_or("-");
-                let source = snap
-                    .get("sourceSandboxId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                println!("{id:<38} {status:<10} {source}");
+            for snap in parsed.snapshots {
+                let source = snap.source_session_id.as_deref().unwrap_or("-");
+                println!("{:<38} {:<10} {source}", snap.id, snap.status);
             }
             Ok(())
         }
@@ -608,93 +638,80 @@ pub(crate) async fn resolve_session_id(
     validate_path_segment(sandbox_ref, "sandbox")?;
     let path = format!("/v2/sandboxes/{sandbox_ref}");
     if let Ok(resp) = request_json(conn, Method::GET, &path, None).await {
-        if let Some(session_id) = resp
-            .get("sandbox")
-            .and_then(|s| s.get("currentSessionId").or_else(|| s.get("sessionId")))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                resp.get("currentSessionId")
-                    .or_else(|| resp.get("sessionId"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| {
-                resp.get("sandbox")
-                    .and_then(|s| s.get("id"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| resp.get("id").and_then(Value::as_str))
-        {
-            return Ok(session_id.to_owned());
+        if let Ok(parsed) = serde_json::from_value::<SdkCreateSandboxResponse>(resp) {
+            return Ok(parsed.sandbox.current_session_id);
         }
     }
     Ok(sandbox_ref.to_owned())
 }
 
-fn extract_sandbox_id(resp: &Value) -> String {
-    resp.get("sandbox")
-        .and_then(|s| s.get("name").or_else(|| s.get("id")))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            resp.get("name")
-                .or_else(|| resp.get("id"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("unknown")
-        .to_owned()
-}
-
 fn build_create_payload(args: &CreateArgs) -> anyhow::Result<Value> {
     let env = parse_env_pairs(&args.env)?;
+    let network_policy = build_network_policy_json(args.network_policy, &args.allowed_domains)?;
+    Ok(build_create_payload_from_parts(&CreateOptions {
+        name: args.name.clone(),
+        image: args.image.clone(),
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
+        timeout_secs: args.timeout_secs,
+        ports: args.ports.clone(),
+        env,
+        snapshot: args.snapshot.clone(),
+        persistent: args.persistent,
+        persistent_processes: args.persistent_processes,
+        network_policy,
+    }))
+}
+
+pub(crate) fn build_create_payload_from_parts(opts: &CreateOptions) -> Value {
     let mut obj = serde_json::Map::new();
-    if let Some(name) = &args.name {
+    if let Some(name) = &opts.name {
         obj.insert("name".to_owned(), Value::String(name.clone()));
     }
-    if let Some(snapshot_id) = &args.snapshot {
+    if let Some(snapshot_id) = &opts.snapshot {
         obj.insert(
             "source".to_owned(),
             json!({ "type": "snapshot", "snapshotId": snapshot_id }),
         );
-    } else if args.image == "node24" {
+    } else if opts.image == "node24" {
         obj.insert("runtime".to_owned(), Value::String("node24".to_owned()));
     } else {
-        obj.insert("image".to_owned(), Value::String(args.image.clone()));
+        obj.insert("image".to_owned(), Value::String(opts.image.clone()));
     }
-    if !args.ports.is_empty() {
-        obj.insert("ports".to_owned(), json!(args.ports));
+    if !opts.ports.is_empty() {
+        obj.insert("ports".to_owned(), json!(opts.ports));
     }
-    if !env.is_empty() {
-        obj.insert("env".to_owned(), json!(env));
+    if !opts.env.is_empty() {
+        obj.insert("env".to_owned(), json!(opts.env));
     }
-    if let Some(timeout_secs) = args.timeout_secs {
+    if let Some(timeout_secs) = opts.timeout_secs {
         obj.insert(
             "timeout".to_owned(),
             Value::Number(timeout_secs.saturating_mul(1000).into()),
         );
     }
-    if args.vcpus.is_some() || args.memory_mib.is_some() {
+    if opts.vcpus.is_some() || opts.memory_mib.is_some() {
         let mut resources = serde_json::Map::new();
-        if let Some(vcpus) = args.vcpus {
+        if let Some(vcpus) = opts.vcpus {
             resources.insert("vcpus".to_owned(), Value::Number(vcpus.into()));
         }
-        if let Some(mem) = args.memory_mib {
+        if let Some(mem) = opts.memory_mib {
             resources.insert("memoryMib".to_owned(), Value::Number(mem.into()));
         }
         obj.insert("resources".to_owned(), Value::Object(resources));
     }
-    if args.persistent_processes {
+    if opts.persistent_processes {
         obj.insert(
             "persistent".to_owned(),
             Value::String("processes".to_owned()),
         );
-    } else if args.persistent {
+    } else if opts.persistent {
         obj.insert("persistent".to_owned(), Value::Bool(true));
     }
-
-    if let Some(policy) = build_network_policy_json(args.network_policy, &args.allowed_domains)? {
-        obj.insert("networkPolicy".to_owned(), policy);
+    if let Some(policy) = &opts.network_policy {
+        obj.insert("networkPolicy".to_owned(), policy.clone());
     }
-
-    Ok(Value::Object(obj))
+    Value::Object(obj)
 }
 
 pub(crate) fn build_network_policy_json(
@@ -744,7 +761,7 @@ pub(crate) fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
     Some((left, right))
 }
 
-fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
+pub(crate) fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
     let text = String::from_utf8_lossy(raw);
     let mut exit_code: Option<i32> = None;
     let mut stream_error: Option<String> = None;
@@ -803,18 +820,67 @@ fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
     Ok(exit_code.unwrap_or(0))
 }
 
-async fn upload_path(
+/// Directory names skipped by default during `guest-sandbox run --copy <dir>` so
+/// real JS/TS/Rust/Python repositories stay well under daemon archive limits and avoid
+/// vendored symlink trees like `node_modules/.bin`.
+const WORKSPACE_COPY_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+];
+
+pub(crate) async fn upload_path(
     conn: &DaemonConnection,
     session_id: &str,
     local_path: &Path,
     remote_path: &str,
+) -> anyhow::Result<()> {
+    upload_path_with_options(conn, session_id, local_path, remote_path, false).await
+}
+
+pub(crate) async fn upload_workspace_copy(
+    conn: &DaemonConnection,
+    session_id: &str,
+    local_path: &Path,
+    target_dir: &str,
+) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(local_path)
+        .with_context(|| format!("stat --copy path {}", local_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to upload symlink {}: pass a regular file or directory",
+            local_path.display()
+        );
+    }
+    let remote_path = if meta.is_file() {
+        let name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid --copy filename")?;
+        format!("{}/{name}", target_dir.trim_end_matches('/'))
+    } else {
+        target_dir.to_owned()
+    };
+    upload_path_with_options(conn, session_id, local_path, &remote_path, true).await
+}
+
+async fn upload_path_with_options(
+    conn: &DaemonConnection,
+    session_id: &str,
+    local_path: &Path,
+    remote_path: &str,
+    skip_generated_dirs: bool,
 ) -> anyhow::Result<()> {
     let cwd = if remote_path.starts_with('/') {
         "/".to_owned()
     } else {
         resolve_session_cwd(conn, session_id).await
     };
-    let tar_gz = build_upload_tar_gz(local_path, remote_path)?;
+    let tar_gz = build_upload_tar_gz(local_path, remote_path, skip_generated_dirs)?;
     let path = format!("/v2/sandboxes/sessions/{session_id}/fs/write");
     let _ = request_raw(
         conn,
@@ -828,29 +894,25 @@ async fn upload_path(
     Ok(())
 }
 
-async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &str) -> String {
+pub(crate) async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &str) -> String {
     let path = format!("/v2/sandboxes/sessions/{session_id}");
     if let Ok(resp) = request_json(conn, Method::GET, &path, None).await {
-        if let Some(cwd) = resp
-            .get("session")
-            .and_then(|s| s.get("cwd"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                resp.get("sandbox")
-                    .and_then(|s| s.get("cwd"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| resp.get("cwd").and_then(Value::as_str))
-        {
-            if cwd.starts_with('/') {
-                return cwd.to_owned();
+        if let Ok(detail) = serde_json::from_value::<SdkSessionDetailResponse>(resp) {
+            if let Some(cwd) = detail.session.cwd {
+                if cwd.starts_with('/') {
+                    return cwd;
+                }
             }
         }
     }
     "/vercel/sandbox".to_owned()
 }
 
-fn build_upload_tar_gz(local_path: &Path, remote_path: &str) -> anyhow::Result<Vec<u8>> {
+fn build_upload_tar_gz(
+    local_path: &Path,
+    remote_path: &str,
+    skip_generated_dirs: bool,
+) -> anyhow::Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local path {}", local_path.display()))?;
     if meta.file_type().is_symlink() {
@@ -872,7 +934,12 @@ fn build_upload_tar_gz(local_path: &Path, remote_path: &str) -> anyhow::Result<V
             tar.append_path_with_name(local_path, rel_remote)
                 .with_context(|| format!("archive file {}", local_path.display()))?;
         } else if meta.is_dir() {
-            append_dir_no_symlinks(&mut tar, local_path, Path::new(rel_remote))?;
+            append_dir_no_symlinks(
+                &mut tar,
+                local_path,
+                Path::new(rel_remote),
+                skip_generated_dirs,
+            )?;
         } else {
             bail!("unsupported local file type: {}", local_path.display());
         }
@@ -887,14 +954,24 @@ fn append_dir_no_symlinks<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     dst_prefix: &Path,
+    skip_generated_dirs: bool,
 ) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(src_dir)
         .with_context(|| format!("read directory {}", src_dir.display()))?
     {
         let entry = entry.with_context(|| format!("read entry in {}", src_dir.display()))?;
+        let file_name = entry.file_name();
         let file_type = entry
             .file_type()
             .with_context(|| format!("inspect entry {}", entry.path().display()))?;
+        if skip_generated_dirs
+            && file_type.is_dir()
+            && file_name
+                .to_str()
+                .is_some_and(|n| WORKSPACE_COPY_SKIP_DIRS.contains(&n))
+        {
+            continue;
+        }
         if file_type.is_symlink() {
             bail!(
                 "refusing to upload symlink {} inside {}",
@@ -903,11 +980,11 @@ fn append_dir_no_symlinks<W: io::Write>(
             );
         }
         let child_src = entry.path();
-        let child_dst = dst_prefix.join(entry.file_name());
+        let child_dst = dst_prefix.join(&file_name);
         if file_type.is_dir() {
             tar.append_dir(&child_dst, &child_src)
                 .with_context(|| format!("archive dir {}", child_src.display()))?;
-            append_dir_no_symlinks(tar, &child_src, &child_dst)?;
+            append_dir_no_symlinks(tar, &child_src, &child_dst, skip_generated_dirs)?;
         } else if file_type.is_file() {
             tar.append_path_with_name(&child_src, &child_dst)
                 .with_context(|| format!("archive file {}", child_src.display()))?;

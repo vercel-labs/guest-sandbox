@@ -20,7 +20,7 @@ A microVM keeps untrusted code off the host OS, but sandbox isolation breaks dow
 2. **Selective TLS interception**: Outbound traffic to unbound hosts passes through untouched (subject to `networkPolicy` allow/deny rules). Only hosts with an active grant or transform rule are intercepted using a per-instance local CA that the guest trusts at boot.
 3. **Authority reconciliation before grant lookup**: Before evaluating any grant, the proxy reconciles TLS ClientHello SNI against the HTTP `Host` / `:authority` header and fails closed (`421` / `403`) on mismatch, blocking domain-fronting attacks on shared CDNs.
 4. **Canonical path & slot enforcement**: Paths are normalized per RFC 3986 (rejecting ambiguous `%2f` and backslashes with `400`), duplicate auth headers fail closed, and real secrets are substituted only into the declared slot (`authorization_bearer`, `authorization_basic_password`, custom header, etc.) when the placeholder matches in constant time and the grant has not expired.
-5. **Per-request evaluation & live rotation**: Expiry, revocation, and grant updates are checked on every HTTP/1.1 keep-alive request and HTTP/2 stream—so rotating a short-lived OAuth token on the host takes effect immediately without restarting the guest process or handing a refresh token to the VM.
+5. **Per-request evaluation & live rotation**: Expiry, revocation, and grant updates are checked on every HTTP/1.1 keep-alive request and HTTP/2 stream, so rotating a short-lived OAuth token on the host takes effect immediately without restarting the guest process or handing a refresh token to the VM.
 
 ## Managing grants on a running daemon
 

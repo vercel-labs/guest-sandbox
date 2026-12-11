@@ -3,18 +3,36 @@ title: Platforms
 description: Host requirements, hypervisors, and capabilities across macOS, Linux, and Windows.
 ---
 
-`guest-sandbox` boots the same pinned Linux kernel, static PID 1 guest agent, and pure-OCI ext4 root filesystems across all three desktop OSes—using each platform's native virtualization API without requiring Docker Desktop or root privileges.
+`guest-sandbox` boots the same pinned Linux kernel, static PID 1 guest agent, and pure-OCI ext4 root filesystems across macOS, Linux, and Windows, using each OS's native virtualization API with no Docker Desktop or root privileges.
 
-## Platform matrix
+## Platform overview
 
-| Platform                  | Architecture      | Hypervisor                                              | Networking                                       | Process persistence (`persistent: "processes"`)                                                   |
-| ------------------------- | ----------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| **macOS** (Apple Silicon) | `arm64`           | Apple `Virtualization.framework` via `guest-sandbox-vz` | In-process `smoltcp` over inherited `socketpair` | Supported (live VM memory save/restore)                                                           |
-| **Linux** (and WSL2)      | `x86_64`, `arm64` | Rootless Firecracker KVM                                | In-process `smoltcp` over `AF_VSOCK`             | Supported (Firecracker `Diff` snapshot + sparse overlay)                                          |
-| **Windows 11**            | `x86_64`          | OpenVMM on Windows Hypervisor Platform (WHP)            | In-process `smoltcp` over hybrid `AF_UNIX` vsock | Disk persistence (`persistent: true`, matching `@vercel/sandbox`); live memory checkpoint planned |
+<ReferenceList
+  items={[
+    {
+      title: "macOS (Apple Silicon)",
+      meta: "arm64 · Apple Virtualization.framework",
+      description:
+        "APFS copy-on-write disks, in-process smoltcp networking over socketpair, and full disk + live process snapshots.",
+    },
+    {
+      title: "Linux (and Windows WSL2)",
+      meta: "x86_64, arm64 · Rootless Firecracker KVM",
+      description:
+        "Zero-sudo KVM microVMs, smoltcp networking over AF_VSOCK, and full disk + live process snapshots.",
+    },
+    {
+      title: "Windows 11",
+      meta: "x86_64 · OpenVMM on WHP",
+      description:
+        "Static-CRT binaries, ReFS Dev Drive / NTFS sparse disks, hybrid AF_UNIX vsock, and disk persistence (live memory planned).",
+    },
+  ]}
+/>
 
 ## macOS (Apple Silicon)
 
+- **Hypervisor**: Apple [`Virtualization.framework`](https://developer.apple.com/documentation/virtualization) via `guest-sandbox-vz`.
 - **Requirements**: Apple Silicon Mac (`arm64`) with `kern.hv_support = 1`.
 - **Optional Rosetta 2**: Only needed if you explicitly request `amd64` container images; `arm64` images run natively without Rosetta.
 - **Storage**: Uses APFS `clonefile` for near-instant copy-on-write sandbox disks and snapshots.
@@ -22,6 +40,7 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Linux (and Windows WSL2)
 
+- **Hypervisor**: [Firecracker](https://firecracker-microvm.github.io/) over Linux KVM.
 - **Requirements**: `/dev/kvm` readable and writable by your user (typically membership in the `kvm` group: `sudo usermod -aG kvm "$USER"`).
 - **Rootless**: No `sudo`, no host `TAP` devices, no `ip`/`iptables` calls, and no unprivileged user namespaces. Guest `eth0` is bridged over `AF_VSOCK` straight into the host daemon's in-process `smoltcp` network stack.
 - **WSL2**: Works inside WSL2 when nested virtualization is enabled and `/dev/kvm` is exposed. Keep instance directories on the Linux ext4 filesystem (not `/mnt/c`) for copy-on-write performance and proper Unix socket permissions.
@@ -29,10 +48,14 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 ## Windows (x86_64)
 
-- **Requirements**: Windows 11 `x86_64` with **Windows Hypervisor Platform** enabled (`dism /online /enable-feature /featurename:HypervisorPlatform /all`).
+- **Hypervisor**: Microsoft [OpenVMM](https://openvmm.dev/) on [Windows Hypervisor Platform (WHP)](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform).
+- **Requirements**: Windows 11 `x86_64` with **Windows Hypervisor Platform** enabled:
+  ```powershell
+  dism /online /enable-feature /featurename:HypervisorPlatform /all
+  ```
 - **OpenVMM**: `guest-sandbox runtime pull` downloads and verifies the pinned static-CRT `openvmm.exe` artifact from GHCR automatically.
-- **Self-contained binaries**: Both `guest-sandbox.exe` and `guest-sandbox-daemon.exe` are statically linked against the CRT—no Visual C++ Redistributable required.
-- **Storage & Dev Drive**: Uses instant copy-on-write block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) on ReFS volumes and falls back to sparse extent copying on NTFS. For peak disk I/O throughput without adding antivirus exclusions, point `GUEST_SANDBOX_ROOT_DIR` at a **Windows 11 Dev Drive** (ReFS with asynchronous Defender performance mode).
+- **Self-contained binaries**: Both `guest-sandbox.exe` and `guest-sandbox-daemon.exe` are statically linked against the CRT, so no Visual C++ Redistributable is required.
+- **Storage & Dev Drive**: Uses instant copy-on-write block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) on ReFS volumes and falls back to sparse extent copying on NTFS. For peak disk I/O throughput without adding antivirus exclusions, point `GUEST_SANDBOX_ROOT_DIR` at a [Windows 11 Dev Drive](https://learn.microsoft.com/en-us/windows/dev-drive/) (ReFS with asynchronous Defender performance mode).
 - **Short socket root**: Because `AF_UNIX` paths on Windows have a 108-byte `sun_path` limit, `guest-sandbox` automatically places per-sandbox vsock sockets under a short `%LOCALAPPDATA%` (or `%TEMP%`) path with owner-only Win32 DACLs.
 - **Persistence parity**: Phase 1 ships full disk persistence (`persistent: true`), matching production `@vercel/sandbox` parity. `persistent: "processes"` (live RAM snapshots) is a `guest-sandbox` extension currently supported on macOS and Linux.
 

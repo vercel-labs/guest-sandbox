@@ -4,6 +4,7 @@ mod daemon_client;
 mod doctor;
 mod grants;
 mod image_bundle;
+mod run_cmd;
 mod runtime_image;
 mod sandbox_cmd;
 
@@ -102,6 +103,8 @@ enum Command {
     Daemon(sandbox_cmd::DaemonArgs),
     /// Print shell `export` lines for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.
     Env(sandbox_cmd::EnvArgs),
+    /// Create a sandbox, optionally copy a workspace and bind SCB credentials, and run a command.
+    Run(run_cmd::RunArgs),
     /// Create a new sandbox on the local daemon.
     Create(sandbox_cmd::CreateArgs),
     /// List sandboxes on the local daemon.
@@ -294,6 +297,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Grants(grants_args) => grants::run(grants_args).await?,
         Command::Daemon(daemon_args) => sandbox_cmd::run_daemon(daemon_args, offline).await?,
         Command::Env(env_args) => sandbox_cmd::run_env(env_args, offline).await?,
+        Command::Run(run_args) => {
+            let code = run_cmd::run_command(run_args, offline).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Command::Create(create_args) => sandbox_cmd::run_create(create_args, offline).await?,
         Command::List(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
         Command::Exec(exec_args) => {

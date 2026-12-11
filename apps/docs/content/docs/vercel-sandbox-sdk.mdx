@@ -3,7 +3,7 @@ title: Using with @vercel/sandbox
 description: Point the official Vercel Sandbox SDK at a local guest-sandbox daemon for local development and testing.
 ---
 
-`guest-sandbox-daemon` implements the Vercel Sandbox `/v3/sandboxes` and `/v2/sandboxes` HTTP contracts—including sessions, commands, streamed NDJSON logs, filesystem `readFile` / `writeFiles` / `mkdir`, exposed port routes, snapshots, and `networkPolicy`.
+You can drive real Linux microVMs directly from `@vercel/sandbox` without changing how your app creates sandboxes, runs commands, reads or writes files, or configures network policy. The local daemon speaks the same HTTP API as Vercel Sandbox, so the same code works offline on your laptop and in production.
 
 ## Pointing `@vercel/sandbox` at a local daemon
 
@@ -58,16 +58,59 @@ await sandbox.stop();
 
 ## Supported API surface
 
-| Capability                                                             | Endpoint                                                     | Notes                                                                       |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| Lifecycle (`create`, `get`, `list`, `stop`, `delete`, `extendTimeout`) | `/v3/sandboxes`, `/v2/sandboxes`                             | Supports `persistent: "processes"` on macOS and Linux                       |
-| Commands & streamed logs (`runCommand`, `wait`, `kill`, `logs`)        | `/v2/sandboxes/sessions/{id}/cmd`                            | NDJSON streaming over vsock                                                 |
-| Filesystem (`writeFiles`, `readFile`, `mkdir`)                         | `/v2/sandboxes/sessions/{id}/fs/{read,write,mkdir}`          | Tar-streamed write, raw byte read                                           |
-| Port forwarding (`sandbox.routes`)                                     | `ports` in create / update requests                          | Loopback host listener per exposed guest port, returned in `sandbox.routes` |
-| Snapshots                                                              | `/v2/sandboxes/snapshots`                                    | Copy-on-write ext4 cloning (`clonefile` / `FICLONE` / sparse)               |
-| Network policy                                                         | `/v2/sandboxes/sessions/{id}/network-policy` (and on create) | Enforced inside the host `smoltcp` userspace stack                          |
-| Credential-binding grants                                              | `/v1/local/sandboxes/{id}/grants`                            | SCB v0.1 host-side substitution & live rotation                             |
-| Sandbox-to-sandbox services                                            | `/v2/sandboxes/sessions/{id}/services`                       | Host-brokered HTTP services between sandboxes                               |
+<ReferenceList
+  monoTitle
+  items={[
+    {
+      title: "/v3/sandboxes · /v2/sandboxes",
+      meta: "Lifecycle",
+      description:
+        'create, get, list, stop, delete, and extendTimeout, including live process persistence (persistent: "processes") on macOS and Linux.',
+    },
+    {
+      title: "/v2/sandboxes/sessions/{id}/cmd",
+      meta: "Commands & logs",
+      description:
+        "runCommand, wait, kill, and logs with NDJSON stdout/stderr streaming over vsock and per-command cgroup.kill deadlines.",
+    },
+    {
+      title: "/v2/sandboxes/sessions/{id}/fs/{read,write,mkdir}",
+      meta: "Filesystem",
+      description:
+        "writeFiles, readFile, and mkdir with gzipped tar uploads (relative or absolute paths) and raw byte downloads.",
+    },
+    {
+      title: "ports (create / update) → sandbox.routes",
+      meta: "Port forwarding",
+      description:
+        "Binds a loopback host listener for each exposed guest port and returns the URLs in sandbox.routes.",
+    },
+    {
+      title: "/v2/sandboxes/snapshots",
+      meta: "Snapshots",
+      description:
+        "Copy-on-write ext4 disk cloning (APFS clonefile, Linux FICLONE, Windows ReFS/sparse).",
+    },
+    {
+      title: "/v2/sandboxes/sessions/{id}/network-policy",
+      meta: "Network policy",
+      description:
+        "Allow-list, deny-all, and allow-all egress rules enforced inside the host smoltcp userspace stack.",
+    },
+    {
+      title: "/v1/local/sandboxes/{id}/grants",
+      meta: "Credential-binding grants",
+      description:
+        "SCB v0.1 host-side placeholder substitution, authority reconciliation, and live token rotation.",
+    },
+    {
+      title: "/v2/sandboxes/sessions/{id}/services",
+      meta: "Sandbox-to-sandbox services",
+      description:
+        "Host-brokered HTTP services shared explicitly between local sandboxes.",
+    },
+  ]}
+/>
 
 ## In-memory mode for fast unit tests
 
