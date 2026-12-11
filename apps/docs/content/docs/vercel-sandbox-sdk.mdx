@@ -58,16 +58,58 @@ await sandbox.stop();
 
 ## Supported API surface
 
-| Capability                                                             | Endpoint                                                     | Notes                                                                       |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| Lifecycle (`create`, `get`, `list`, `stop`, `delete`, `extendTimeout`) | `/v3/sandboxes`, `/v2/sandboxes`                             | Supports `persistent: "processes"` on macOS and Linux                       |
-| Commands & streamed logs (`runCommand`, `wait`, `kill`, `logs`)        | `/v2/sandboxes/sessions/{id}/cmd`                            | NDJSON streaming over vsock                                                 |
-| Filesystem (`writeFiles`, `readFile`, `mkdir`)                         | `/v2/sandboxes/sessions/{id}/fs/{read,write,mkdir}`          | Tar-streamed write, raw byte read                                           |
-| Port forwarding (`sandbox.routes`)                                     | `ports` in create / update requests                          | Loopback host listener per exposed guest port, returned in `sandbox.routes` |
-| Snapshots                                                              | `/v2/sandboxes/snapshots`                                    | Copy-on-write ext4 cloning (`clonefile` / `FICLONE` / sparse)               |
-| Network policy                                                         | `/v2/sandboxes/sessions/{id}/network-policy` (and on create) | Enforced inside the host `smoltcp` userspace stack                          |
-| Credential-binding grants                                              | `/v1/local/sandboxes/{id}/grants`                            | SCB v0.1 host-side substitution & live rotation                             |
-| Sandbox-to-sandbox services                                            | `/v2/sandboxes/sessions/{id}/services`                       | Host-brokered HTTP services between sandboxes                               |
+<ReferenceList
+  items={[
+    {
+      title: "Lifecycle (create, get, list, stop, delete, extendTimeout)",
+      meta: "/v3/sandboxes · /v2/sandboxes",
+      description:
+        'Full sandbox lifecycle, including live process persistence (persistent: "processes") on macOS and Linux.',
+    },
+    {
+      title: "Commands & streamed logs (runCommand, wait, kill, logs)",
+      meta: "/v2/sandboxes/sessions/{id}/cmd",
+      description:
+        "Run commands inside the guest with NDJSON stdout/stderr streaming over vsock and per-command cgroup.kill deadlines.",
+    },
+    {
+      title: "Filesystem (writeFiles, readFile, mkdir)",
+      meta: "/v2/sandboxes/sessions/{id}/fs/{read,write,mkdir}",
+      description:
+        "Gzipped tar uploads with relative or absolute paths and raw byte downloads.",
+    },
+    {
+      title: "Port forwarding (sandbox.routes)",
+      meta: "ports in create / update",
+      description:
+        "Binds a loopback host listener for each exposed guest port and returns the URLs in sandbox.routes.",
+    },
+    {
+      title: "Snapshots",
+      meta: "/v2/sandboxes/snapshots",
+      description:
+        "Copy-on-write ext4 disk cloning (APFS clonefile, Linux FICLONE, Windows ReFS/sparse).",
+    },
+    {
+      title: "Network policy",
+      meta: "/v2/sandboxes/sessions/{id}/network-policy",
+      description:
+        "Allow-list, deny-all, and allow-all egress rules enforced inside the host smoltcp userspace stack.",
+    },
+    {
+      title: "Credential-binding grants",
+      meta: "/v1/local/sandboxes/{id}/grants",
+      description:
+        "SCB v0.1 host-side placeholder substitution, authority reconciliation, and live token rotation.",
+    },
+    {
+      title: "Sandbox-to-sandbox services",
+      meta: "/v2/sandboxes/sessions/{id}/services",
+      description:
+        "Host-brokered HTTP services shared explicitly between local sandboxes.",
+    },
+  ]}
+/>
 
 ## In-memory mode for fast unit tests
 

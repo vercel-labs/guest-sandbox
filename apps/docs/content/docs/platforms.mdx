@@ -5,13 +5,30 @@ description: Host requirements, hypervisors, and capabilities across macOS, Linu
 
 `guest-sandbox` boots the same pinned Linux kernel, static PID 1 guest agent, and pure-OCI ext4 root filesystems across all three desktop OSes—using each platform's native virtualization API without requiring Docker Desktop or root privileges.
 
-## Platform matrix
+## Platform overview
 
-| Platform                  | Arch          | Hypervisor               | Persistence                          |
-| ------------------------- | ------------- | ------------------------ | ------------------------------------ |
-| **macOS** (Apple Silicon) | arm64         | Apple Virtualization     | Disk + live process snapshots        |
-| **Linux** (and WSL2)      | x86_64, arm64 | Rootless Firecracker KVM | Disk + live process snapshots        |
-| **Windows 11**            | x86_64        | OpenVMM on WHP           | Disk snapshots (live memory planned) |
+<ReferenceList
+  items={[
+    {
+      title: "macOS (Apple Silicon)",
+      meta: "arm64 · Apple Virtualization.framework",
+      description:
+        "APFS copy-on-write disks, in-process smoltcp networking over socketpair, and full disk + live process snapshots.",
+    },
+    {
+      title: "Linux (and Windows WSL2)",
+      meta: "x86_64, arm64 · Rootless Firecracker KVM",
+      description:
+        "Zero-sudo KVM microVMs, smoltcp networking over AF_VSOCK, and full disk + live process snapshots.",
+    },
+    {
+      title: "Windows 11",
+      meta: "x86_64 · OpenVMM on WHP",
+      description:
+        "Static-CRT binaries, ReFS Dev Drive / NTFS sparse disks, hybrid AF_UNIX vsock, and disk persistence (live memory planned).",
+    },
+  ]}
+/>
 
 ## macOS (Apple Silicon)
 

@@ -63,12 +63,34 @@ If a prompt injection or malicious `postinstall` script dumps `/proc/self/enviro
 
 ## 3. Built-in credential presets (and 1Password)
 
-| Preset       | Default host source        | Guest env var        | Allowed host & header                            |
-| ------------ | -------------------------- | -------------------- | ------------------------------------------------ |
-| `ai-gateway` | `env://AI_GATEWAY_API_KEY` | `AI_GATEWAY_API_KEY` | `ai-gateway.vercel.sh` (`Authorization: Bearer`) |
-| `anthropic`  | `env://ANTHROPIC_API_KEY`  | `ANTHROPIC_API_KEY`  | `api.anthropic.com` (`x-api-key`)                |
-| `openai`     | `env://OPENAI_API_KEY`     | `OPENAI_API_KEY`     | `api.openai.com` (`Authorization: Bearer`)       |
-| `github`     | `env://GH_TOKEN`           | `GH_TOKEN`           | `api.github.com` (`Authorization: Bearer`)       |
+<ReferenceList
+  items={[
+    {
+      title: "ai-gateway",
+      meta: "ai-gateway.vercel.sh · Authorization: Bearer",
+      description:
+        "Reads AI_GATEWAY_API_KEY on the host and injects a placeholder into guest AI_GATEWAY_API_KEY.",
+    },
+    {
+      title: "anthropic",
+      meta: "api.anthropic.com · x-api-key",
+      description:
+        "Reads ANTHROPIC_API_KEY on the host and injects a placeholder into guest ANTHROPIC_API_KEY.",
+    },
+    {
+      title: "openai",
+      meta: "api.openai.com · Authorization: Bearer",
+      description:
+        "Reads OPENAI_API_KEY on the host and injects a placeholder into guest OPENAI_API_KEY.",
+    },
+    {
+      title: "github",
+      meta: "api.github.com · Authorization: Bearer",
+      description:
+        "Reads GH_TOKEN on the host and injects a placeholder into guest GH_TOKEN.",
+    },
+  ]}
+/>
 
 You can override the secret source with `env://` or a 1Password reference (`op://`), or pass a custom SCB v0.1 grants file with `--grants-file`:
 

@@ -109,13 +109,50 @@ Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, 
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
-| Flag                    | Environment variable       | Description                                                         |
-| ----------------------- | -------------------------- | ------------------------------------------------------------------- |
-| `--instance-dir <PATH>` | —                          | Private instance directory owned by this daemon (required).         |
-| `--image <PATH>`        | `GUEST_SANDBOX_BASE_IMAGE` | Path to a pure-OCI ext4 base disk image (auto-pulled if omitted).   |
-| `--offline`             | `GUEST_SANDBOX_OFFLINE`    | Disable automatic GHCR pulls; require cached or explicit artifacts. |
-| `--kernel <PATH>`       | `GUEST_SANDBOX_KERNEL`     | Explicit path to guest Linux kernel (`vmlinux-<arch>`).             |
-| `--initrd <PATH>`       | `GUEST_SANDBOX_INITRD`     | Explicit path to guest initramfs (`initrd-<arch>.cpio.gz`).         |
-| `--vz-runner <PATH>`    | `GUEST_SANDBOX_VZ_RUNNER`  | Explicit path to `guest-sandbox-vz` Swift runner (macOS).           |
-| `--vmm-binary <PATH>`   | `GUEST_SANDBOX_VMM_BINARY` | Explicit path to Firecracker (Linux) or OpenVMM (Windows).          |
-| `--in-memory`           | —                          | Run an in-memory provider for SDK testing without booting VMs.      |
+<ReferenceList
+  items={[
+    {
+      title: "--instance-dir <PATH>",
+      meta: "required",
+      description: "Private instance directory owned by this daemon.",
+    },
+    {
+      title: "--image <PATH>",
+      meta: "GUEST_SANDBOX_BASE_IMAGE",
+      description:
+        "Path to a pure-OCI ext4 base disk image (auto-pulled if omitted).",
+    },
+    {
+      title: "--offline",
+      meta: "GUEST_SANDBOX_OFFLINE",
+      description:
+        "Disable automatic GHCR pulls; require cached or explicit artifacts.",
+    },
+    {
+      title: "--kernel <PATH>",
+      meta: "GUEST_SANDBOX_KERNEL",
+      description: "Explicit path to guest Linux kernel (vmlinux-<arch>).",
+    },
+    {
+      title: "--initrd <PATH>",
+      meta: "GUEST_SANDBOX_INITRD",
+      description: "Explicit path to guest initramfs (initrd-<arch>.cpio.gz).",
+    },
+    {
+      title: "--vz-runner <PATH>",
+      meta: "GUEST_SANDBOX_VZ_RUNNER",
+      description:
+        "Explicit path to the guest-sandbox-vz Swift runner (macOS).",
+    },
+    {
+      title: "--vmm-binary <PATH>",
+      meta: "GUEST_SANDBOX_VMM_BINARY",
+      description: "Explicit path to Firecracker (Linux) or OpenVMM (Windows).",
+    },
+    {
+      title: "--in-memory",
+      description:
+        "Run an in-memory provider for SDK and CLI testing without booting VMs.",
+    },
+  ]}
+/>

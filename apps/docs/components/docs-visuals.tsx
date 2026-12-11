@@ -144,3 +144,31 @@ export function TerminalPreview({
     </figure>
   );
 }
+
+export function ReferenceList({
+  items,
+}: {
+  items: { title: string; meta?: string; description: string }[];
+}) {
+  return (
+    <dl className="not-prose my-6 divide-y divide-[var(--color-gray-400)] rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-100)]">
+      {items.map((item) => (
+        <div key={item.title} className="px-4 py-3.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <dt className="text-sm font-medium text-[var(--color-gray-1000)]">
+              {item.title}
+            </dt>
+            {item.meta && (
+              <span className="font-mono text-xs text-[var(--color-gray-900)]">
+                {item.meta}
+              </span>
+            )}
+          </div>
+          <dd className="mt-1 text-sm leading-relaxed text-[var(--color-gray-900)]">
+            {item.description}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
