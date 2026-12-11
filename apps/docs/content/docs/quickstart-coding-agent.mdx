@@ -13,7 +13,7 @@ In one terminal, start `guest-sandbox-daemon`:
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/agent-demo
 ```
 
-The daemon prints a `guest-sandbox-daemon-ready` JSON line containing `endpoint` (a loopback URL) and `token` (a fresh bearer token for this instance), and writes the same connection info to `~/.guest-sandbox/agent-demo/runtime.json`. If you haven't run `guest-sandbox runtime pull` yet, the daemon pulls and verifies the pinned kernel, runner, and `node24` disk image automatically.
+The daemon prints a `guest-sandbox-daemon-ready` JSON line to stdout (`event`, `endpoint`, `config`, `pid`, and `imageDigest`) and writes `endpoint` plus the per-instance bearer `token` to `~/.guest-sandbox/agent-demo/runtime.json` with owner-only permissions (the token is never printed to stdout). If you haven't run `guest-sandbox runtime pull` yet, the daemon pulls and verifies the pinned kernel, runner, and `node24` disk image automatically.
 
 ## 2. Create a sandbox and bind credentials at the egress proxy
 

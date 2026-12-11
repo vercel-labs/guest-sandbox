@@ -35,7 +35,7 @@ guest-sandbox doctor
 guest-sandbox runtime pull
 ```
 
-Artifacts are verified by SHA-256 against the compiled-in `runtime-lock.json` and cached under `~/.cache/guest-sandbox/` (or `%LOCALAPPDATA%\guest-sandbox\cache` on Windows).
+Artifacts are verified by SHA-256 against the compiled-in `runtime-lock.json` and cached under `~/.cache/guest-sandbox/` (or `%LOCALAPPDATA%\guest-sandbox` on Windows).
 
 ## Start the daemon
 
@@ -43,7 +43,7 @@ Artifacts are verified by SHA-256 against the compiled-in `runtime-lock.json` an
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
-When ready, the daemon prints a single JSON readiness event to stdout with its loopback `endpoint` and per-instance bearer `token` (and persists `runtime.json` inside `--instance-dir` with owner-only permissions).
+When ready, the daemon prints a single `guest-sandbox-daemon-ready` JSON event to stdout (`event`, `endpoint`, `config`, `pid`, and `imageDigest`) and writes the loopback `endpoint` and per-instance bearer `token` to `runtime.json` inside `--instance-dir` with owner-only permissions. The bearer token is never printed to stdout.
 
 ## Next steps
 
