@@ -147,19 +147,33 @@ export function TerminalPreview({
 
 export function ReferenceList({
   items,
+  monoTitle = false,
 }: {
   items: { title: string; meta?: string; description: string }[];
+  monoTitle?: boolean;
 }) {
   return (
     <dl className="not-prose my-6 divide-y divide-[var(--color-gray-400)] rounded-lg border border-[var(--color-gray-400)] bg-[var(--color-background-100)]">
       {items.map((item) => (
         <div key={item.title} className="px-4 py-3.5">
           <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-            <dt className="text-sm font-medium text-[var(--color-gray-1000)]">
+            <dt
+              className={
+                monoTitle
+                  ? "font-mono text-[13px] font-medium text-[var(--color-gray-1000)]"
+                  : "text-sm font-medium text-[var(--color-gray-1000)]"
+              }
+            >
               {item.title}
             </dt>
             {item.meta && (
-              <span className="font-mono text-xs text-[var(--color-gray-900)]">
+              <span
+                className={
+                  monoTitle
+                    ? "text-xs text-[var(--color-gray-900)]"
+                    : "font-mono text-xs text-[var(--color-gray-900)]"
+                }
+              >
                 {item.meta}
               </span>
             )}

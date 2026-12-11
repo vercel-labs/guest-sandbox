@@ -62,7 +62,8 @@ export default async function Home() {
             </pre>
             <p>
               Real Linux kernel, pure-OCI ext4 rootfs, userspace networking, and
-              host-side credential binding—no Docker Desktop or root required.
+              host-side credential binding, with no Docker Desktop or root
+              required.
             </p>
           </div>
           <Link className="terminal-link" href="/docs">
