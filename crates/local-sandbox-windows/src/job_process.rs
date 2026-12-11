@@ -64,12 +64,14 @@ pub fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
 mod imp {
     use super::build_windows_command_line;
     use std::ffi::c_void;
-    use std::io;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::mem::{size_of, MaybeUninit};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::thread;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         SetHandleInformation, ERROR_INSUFFICIENT_BUFFER, GENERIC_WRITE, HANDLE,
@@ -77,8 +79,8 @@ mod imp {
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -206,7 +208,7 @@ mod imp {
         #[allow(unsafe_code)]
         let job = unsafe { OwnedHandle::from_raw_handle(raw) };
 
-        let mut info = MaybeUninit::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>::zeroed();
+        let info = MaybeUninit::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>::zeroed();
         // SAFETY: Zeroing `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` produces a valid POD struct.
         #[allow(unsafe_code)]
         let mut info = unsafe { info.assume_init() };
@@ -290,32 +292,75 @@ mod imp {
         Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
-    fn create_inheritable_log_file(path: &Path) -> io::Result<OwnedHandle> {
-        let wide = wide_path_null(path)?;
+    fn create_stderr_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` is valid.
+        let mut read_raw: HANDLE = null_mut();
+        let mut write_raw: HANDLE = null_mut();
+        // SAFETY: `read_raw`, `write_raw`, and `sa` are valid aligned pointers.
         #[allow(unsafe_code)]
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE,
-                SHARE_ALL,
-                &raw const sa,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE {
+        let ok = unsafe { CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, 0) };
+        if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `CreateFileW` succeeded and returned a valid owned handle.
+        // SAFETY: `CreatePipe` succeeded and returned two valid owned handles.
         #[allow(unsafe_code)]
-        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+        let read_end = unsafe { OwnedHandle::from_raw_handle(read_raw) };
+        // SAFETY: `CreatePipe` succeeded and returned two valid owned handles.
+        #[allow(unsafe_code)]
+        let write_end = unsafe { OwnedHandle::from_raw_handle(write_raw) };
+
+        // Keep the parent's read end non-inheritable so EOF fires as soon as the child exits.
+        // SAFETY: `read_end` is a valid pipe handle.
+        #[allow(unsafe_code)]
+        let set_ok =
+            unsafe { SetHandleInformation(read_end.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
+        if set_ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((read_end, write_end))
+    }
+
+    fn spawn_bounded_pipe_drain(
+        read_end: OwnedHandle,
+        log_path: &Path,
+        max_bytes: u64,
+    ) -> io::Result<()> {
+        let clean_log = local_sandbox_win32::strip_verbatim_prefix(log_path.to_path_buf());
+        local_sandbox_win32::reject_symlink_or_mount_point(&clean_log)?;
+        let mut out_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&clean_log)?;
+        let mut reader = File::from(read_end);
+        thread::Builder::new()
+            .name("openvmm-stderr-drain".to_string())
+            .spawn(move || {
+                let mut written = 0_u64;
+                let mut buf = [0_u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let remaining = max_bytes.saturating_sub(written);
+                            if remaining > 0 {
+                                let to_write = usize::try_from(remaining).unwrap_or(n).min(n);
+                                if out_file.write_all(&buf[..to_write]).is_ok() {
+                                    written = written
+                                        .saturating_add(u64::try_from(to_write).unwrap_or(0));
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(())
     }
 
     /// Child process atomically bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
@@ -334,19 +379,19 @@ mod imp {
             exe: &Path,
             args: &[String],
             cwd: &Path,
-            stderr_log: Option<&Path>,
+            stderr_log: Option<(&Path, u64)>,
         ) -> io::Result<Self> {
-            let clean_exe = local_sandbox_win32::strip_verbatim_prefix(exe);
-            let clean_cwd = local_sandbox_win32::strip_verbatim_prefix(cwd);
+            let clean_exe = local_sandbox_win32::strip_verbatim_prefix(exe.to_path_buf());
+            let clean_cwd = local_sandbox_win32::strip_verbatim_prefix(cwd.to_path_buf());
             let job = create_kill_on_close_job()?;
             let (stdin_read, stdin_write) = create_stdin_pipe()?;
             let stdout_nul = open_inheritable_nul_write()?;
-            let stderr_handle = match stderr_log {
-                Some(path) => {
-                    let clean_log = local_sandbox_win32::strip_verbatim_prefix(path);
-                    create_inheritable_log_file(&clean_log)?
+            let (stderr_handle, stderr_drain_read) = match stderr_log {
+                Some((path, max_bytes)) => {
+                    let (read_end, write_end) = create_stderr_pipe()?;
+                    (write_end, Some((read_end, path, max_bytes)))
                 }
-                None => open_inheritable_nul_write()?,
+                None => (open_inheritable_nul_write()?, None),
             };
 
             let mut job_list: [HANDLE; 1] = [job.as_raw_handle()];
@@ -368,7 +413,7 @@ mod imp {
                 size_of::<[HANDLE; 3]>(),
             )?;
 
-            let mut startup_ex = MaybeUninit::<STARTUPINFOEXW>::zeroed();
+            let startup_ex = MaybeUninit::<STARTUPINFOEXW>::zeroed();
             // SAFETY: Zeroing `STARTUPINFOEXW` yields a valid POD struct.
             #[allow(unsafe_code)]
             let mut startup_ex = unsafe { startup_ex.assume_init() };
@@ -422,6 +467,10 @@ mod imp {
             drop(stdout_nul);
             drop(stderr_handle);
             drop(attr_list);
+
+            if let Some((read_end, log_path, max_bytes)) = stderr_drain_read {
+                spawn_bounded_pipe_drain(read_end, log_path, max_bytes)?;
+            }
 
             Ok(Self {
                 pid: proc_info.dwProcessId,
@@ -564,7 +613,7 @@ mod tests {
             &cmd_exe,
             &["/C".to_string(), "ping -n 30 127.0.0.1 >NUL".to_string()],
             tmp.path(),
-            Some(&stderr_log),
+            Some((&stderr_log, 4096)),
         )
         .expect("spawn sleeper");
         let pid = sleeper.pid();
@@ -579,5 +628,29 @@ mod tests {
             local_sandbox_win32::process_definitely_dead(pid),
             "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE must kill pid {pid} on drop"
         );
+
+        // 3. Bounded stderr drain caps output on disk even when the child floods stderr.
+        let flood_log = tmp.path().join("flood.stderr.log");
+        let cap: u64 = 128;
+        let flooder = JobManagedProcess::spawn(
+            &cmd_exe,
+            &[
+                "/C".to_string(),
+                "for /L %i in (1,1,200) do @echo 0123456789abcdef0123456789abcdef 1>&2".to_string(),
+            ],
+            tmp.path(),
+            Some((&flood_log, cap)),
+        )
+        .expect("spawn stderr flooder");
+        assert!(flooder
+            .wait_timeout(Duration::from_secs(10))
+            .expect("wait flooder")
+            .is_some());
+        // Wait briefly for the drain thread to observe pipe EOF.
+        std::thread::sleep(Duration::from_millis(100));
+        let len = std::fs::metadata(&flood_log)
+            .expect("flood log metadata")
+            .len();
+        assert_eq!(len, cap, "bounded stderr drain must cap log at {cap} bytes");
     }
 }

@@ -26,11 +26,12 @@ use crate::job_process::JobManagedProcess;
 
 /// Default hybrid vsock port served by `local-sandbox-guest-agent` inside the VM.
 pub const DEFAULT_AGENT_VSOCK_PORT: u32 = 1024;
-/// Maximum serial console log bytes retained when surfacing diagnostics.
+/// Maximum diagnostic log bytes read back into error messages (64 KiB).
 pub const MAX_CONSOLE_LOG_BYTES: usize = 64 * 1024;
+/// Maximum bytes persisted on disk per VM for combined `OpenVMM` + COM1 serial output (4 MiB).
+pub const MAX_PERSISTED_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) const CONSOLE_LOG_FILENAME: &str = "console.log";
-pub(crate) const OPENVMM_LOG_FILENAME: &str = "openvmm.log";
 
 #[cfg(windows)]
 const VSOCK_SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,7 +65,7 @@ pub fn build_unpack_cmdline(unpack_vsock_port: u32) -> String {
 pub(crate) fn clean_host_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        local_sandbox_win32::strip_verbatim_prefix(path)
+        local_sandbox_win32::strip_verbatim_prefix(path.to_path_buf())
     }
     #[cfg(not(windows))]
     {
@@ -107,6 +108,10 @@ pub fn derive_vsock_base_path(listener_path: &Path, port: u32) -> SandboxResult<
 
 /// Build the Phase 0-verified `OpenVMM` `v0.6.0` CLI argument vector for direct
 /// Linux boot on L1 WHP (zero `--hv`/`VMBus`, zero UEFI, zero host NIC).
+///
+/// Routes COM1 serial output through `--com1 stderr` so the parent process drains
+/// both `OpenVMM` diagnostics and guest serial output through a single bounded
+/// pipe (preventing guest serial floods from exhausting host disk space).
 #[allow(clippy::too_many_arguments)]
 pub fn build_openvmm_args(
     vcpus: u16,
@@ -114,13 +119,11 @@ pub fn build_openvmm_args(
     kernel_path: &Path,
     initrd_path: &Path,
     cmdline: &str,
-    console_log_path: &Path,
     disk_img_path: &Path,
     vsock_base_path: &Path,
 ) -> SandboxResult<Vec<String>> {
     let kernel = clean_host_path(kernel_path);
     let initrd = clean_host_path(initrd_path);
-    let console_log = clean_host_path(console_log_path);
     let disk_img = clean_host_path(disk_img_path);
     let vsock_base = clean_host_path(vsock_base_path);
 
@@ -134,18 +137,6 @@ pub fn build_openvmm_args(
         return Err(SandboxError::invalid_request(format!(
             "sandbox disk path '{}' must not contain commas (reserved by OpenVMM --virtio-blk syntax)",
             disk_img.display()
-        )));
-    }
-    let console_str = console_log.to_str().ok_or_else(|| {
-        SandboxError::invalid_request(format!(
-            "console log path '{}' is not valid UTF-8",
-            console_log.display()
-        ))
-    })?;
-    if console_str.contains(',') {
-        return Err(SandboxError::invalid_request(format!(
-            "console log path '{}' must not contain commas (reserved by OpenVMM --com1 syntax)",
-            console_log.display()
         )));
     }
 
@@ -162,7 +153,7 @@ pub fn build_openvmm_args(
         "-c".to_string(),
         cmdline.to_string(),
         "--com1".to_string(),
-        format!("file={console_str}"),
+        "stderr".to_string(),
         "--pcie-root-complex".to_string(),
         "rc0,segment=0,start_bus=0,end_bus=255,low_mmio=4M,high_mmio=1G".to_string(),
         "--pcie-ecam-below-4gb".to_string(),
@@ -275,33 +266,21 @@ pub struct OpenvmmProcess {
     pid: u32,
     vsock_base_path: PathBuf,
     console_log_path: PathBuf,
-    openvmm_log_path: PathBuf,
     #[cfg(windows)]
     child: Mutex<Option<JobManagedProcess>>,
 }
 
 impl OpenvmmProcess {
-    /// Path to the VM's COM1 serial console log.
+    /// Path to the VM's bounded `OpenVMM` + COM1 serial console log.
     #[must_use]
     pub fn console_log_path(&self) -> &Path {
         &self.console_log_path
     }
 
-    /// Path to the `OpenVMM` process stderr diagnostic log.
-    #[must_use]
-    pub fn openvmm_log_path(&self) -> &Path {
-        &self.openvmm_log_path
-    }
-
     #[cfg(windows)]
     fn format_exit_diagnostics(&self, prefix: &str) -> String {
-        let vmm_log = read_bounded_log(&self.openvmm_log_path, MAX_CONSOLE_LOG_BYTES);
         let console_log = read_bounded_log(&self.console_log_path, MAX_CONSOLE_LOG_BYTES);
-        format!(
-            "{prefix}\n{}\n{}",
-            format_log_tail("openvmm.log", &vmm_log),
-            format_log_tail("console.log", &console_log)
-        )
+        format!("{prefix}\n{}", format_log_tail("console.log", &console_log))
     }
 }
 
@@ -494,14 +473,12 @@ impl ProcessSpawner for OpenvmmSpawner {
             prepare_boot_disk(spec.disk_boot_mode, &spec.source_image_path, &disk_img)?;
 
             let console_log_path = sandbox_dir.join(CONSOLE_LOG_FILENAME);
-            let openvmm_log_path = sandbox_dir.join(OPENVMM_LOG_FILENAME);
             let args = build_openvmm_args(
                 resources.vcpus,
                 resources.memory_mib,
                 &self.kernel_path,
                 &self.initrd_path,
                 &cmdline,
-                &console_log_path,
                 &disk_img,
                 &vsock_base_path,
             )?;
@@ -510,7 +487,7 @@ impl ProcessSpawner for OpenvmmSpawner {
                 &self.vmm_binary,
                 &args,
                 &sandbox_dir,
-                Some(&openvmm_log_path),
+                Some((&console_log_path, MAX_PERSISTED_LOG_BYTES)),
             )
             .map_err(|err| {
                 SandboxError::provider(format!(
@@ -529,23 +506,19 @@ impl ProcessSpawner for OpenvmmSpawner {
                 if let Some(code) = child.try_wait().map_err(|err| {
                     SandboxError::provider(format!("poll openvmm startup status: {err}"))
                 })? {
-                    let vmm_log = read_bounded_log(&openvmm_log_path, MAX_CONSOLE_LOG_BYTES);
                     let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
                     return Err(SandboxError::provider(format!(
-                        "openvmm exited prematurely during boot (exit code {code})\n{}\n{}",
-                        format_log_tail("openvmm.log", &vmm_log),
+                        "openvmm exited prematurely during boot (exit code {code})\n{}",
                         format_log_tail("console.log", &console_log),
                     )));
                 }
                 if Instant::now() >= deadline {
                     child.terminate_and_wait(Duration::from_secs(3));
                     let _ = local_sandbox_win32::remove_stale_unix_socket(&vsock_base_path);
-                    let vmm_log = read_bounded_log(&openvmm_log_path, MAX_CONSOLE_LOG_BYTES);
                     let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
                     return Err(SandboxError::provider(format!(
-                        "timed out waiting for openvmm vsock socket '{}'\n{}\n{}",
+                        "timed out waiting for openvmm vsock socket '{}'\n{}",
                         vsock_base_path.display(),
-                        format_log_tail("openvmm.log", &vmm_log),
                         format_log_tail("console.log", &console_log),
                     )));
                 }
@@ -559,7 +532,6 @@ impl ProcessSpawner for OpenvmmSpawner {
                 pid,
                 vsock_base_path,
                 console_log_path,
-                openvmm_log_path,
                 child: Mutex::new(Some(child)),
             })))
         }
@@ -632,13 +604,14 @@ mod tests {
             Path::new("/cache/vmlinux-x86_64"),
             Path::new("/cache/initrd-x86_64.cpio.gz"),
             "console=ttyS0 panic=1",
-            Path::new("/sbx/console.log"),
             Path::new("/sbx/disk.img"),
             Path::new("/lsb/abc123/v"),
         )
         .unwrap();
 
         assert!(args.contains(&"--single-process".to_string()));
+        assert!(args.contains(&"--com1".to_string()));
+        assert!(args.contains(&"stderr".to_string()));
         assert!(args.contains(&"--pcie-ecam-below-4gb".to_string()));
         assert!(args.contains(&"rc0:rp0".to_string()));
         assert!(args.contains(&"file:/sbx/disk.img,pcie_port=rp0".to_string()));
@@ -648,14 +621,13 @@ mod tests {
     }
 
     #[test]
-    fn build_openvmm_args_rejects_commas_in_disk_or_console_paths() {
+    fn build_openvmm_args_rejects_commas_in_disk_path() {
         let err = build_openvmm_args(
             2,
             1024,
             Path::new("/cache/vmlinux"),
             Path::new("/cache/initrd"),
             "console=ttyS0",
-            Path::new("/sbx/console.log"),
             Path::new("/sbx/bad,disk.img"),
             Path::new("/lsb/a/v"),
         )

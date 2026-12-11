@@ -37,7 +37,7 @@ pub use local_sandbox_oci::{
 pub use openvmm::{
     build_normal_cmdline, build_openvmm_args, build_unpack_cmdline, derive_vsock_base_path,
     probe_openvmm_version, OpenvmmProcess, OpenvmmSpawner, DEFAULT_AGENT_VSOCK_PORT,
-    MAX_CONSOLE_LOG_BYTES,
+    MAX_CONSOLE_LOG_BYTES, MAX_PERSISTED_LOG_BYTES,
 };
 pub use unpack::{
     compute_unpack_disk_size_mib, unpack_oci_layers, LayerCompression, OciImageConfig,

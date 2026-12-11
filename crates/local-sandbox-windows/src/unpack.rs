@@ -14,7 +14,7 @@ use crate::{
     config::{default_short_socket_root_dir, host_native_architecture, validate_ext4_disk_image},
     openvmm::{
         build_openvmm_args, build_unpack_cmdline, clean_host_path, format_log_tail,
-        read_bounded_log, CONSOLE_LOG_FILENAME, MAX_CONSOLE_LOG_BYTES, OPENVMM_LOG_FILENAME,
+        read_bounded_log, CONSOLE_LOG_FILENAME, MAX_CONSOLE_LOG_BYTES, MAX_PERSISTED_LOG_BYTES,
     },
 };
 use local_sandbox_core::{SandboxArchitecture, SandboxError, SandboxResult};
@@ -723,8 +723,8 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             format_log_tail,
             validate_ext4_disk_image,
             CONSOLE_LOG_FILENAME,
-            OPENVMM_LOG_FILENAME,
             MAX_CONSOLE_LOG_BYTES,
+            MAX_PERSISTED_LOG_BYTES,
         );
         Err(SandboxError::unsupported(
             "whp-openvmm OCI microVM unpacking requires Windows",
@@ -733,6 +733,7 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
 
     #[cfg(windows)]
     {
+        let started_at = Instant::now();
         if !request.vmm_binary.is_file() {
             return Err(SandboxError::provider(format!(
                 "openvmm binary not found at {}",
@@ -826,7 +827,6 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             UnpackVsockServer::start(&sock_dir, DEFAULT_UNPACK_VSOCK_PORT, &plan, resolved_layers)?;
         let vsock_base = sock_dir.join("v");
         let console_log_path = sock_dir.join(CONSOLE_LOG_FILENAME);
-        let openvmm_log_path = sock_dir.join(OPENVMM_LOG_FILENAME);
         let cmdline = build_unpack_cmdline(DEFAULT_UNPACK_VSOCK_PORT);
         let args = build_openvmm_args(
             request.vcpus,
@@ -834,7 +834,6 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             &request.kernel_path,
             &request.initrd_path,
             &cmdline,
-            &console_log_path,
             &staging_disk,
             &vsock_base,
         )?;
@@ -843,7 +842,7 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             &request.vmm_binary,
             &args,
             &sock_dir,
-            Some(&openvmm_log_path),
+            Some((&console_log_path, MAX_PERSISTED_LOG_BYTES)),
         )
         .map_err(|err| {
             SandboxError::provider(format!(
@@ -861,8 +860,8 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             })? {
                 break;
             }
-            let vmm_log = read_bounded_log(&openvmm_log_path, MAX_CONSOLE_LOG_BYTES);
-            if vmm_log.contains("guest halted") {
+            let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
+            if console_log.contains("guest halted") {
                 child.stop_gracefully(Duration::from_secs(3));
                 break;
             }
@@ -883,13 +882,11 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
 
         let summary = vsock_server.stop_and_collect();
         let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
-        let vmm_log = read_bounded_log(&openvmm_log_path, MAX_CONSOLE_LOG_BYTES);
 
         if timed_out {
             return Err(SandboxError::provider(format!(
-                "openvmm OCI unpacker timed out after {:?}\n{}\n{}",
+                "openvmm OCI unpacker timed out after {:?}\n{}",
                 request.timeout,
-                format_log_tail("openvmm.log", &vmm_log),
                 format_log_tail("console.log", &console_log),
             )));
         }
@@ -904,8 +901,7 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
                     format!("\nvsock RPC errors: {}", summary.protocol_errors.join("; "))
                 };
                 SandboxError::provider(format!(
-                    "openvmm OCI unpacker exited without reporting a result{proto}\n{}\n{}",
-                    format_log_tail("openvmm.log", &vmm_log),
+                    "openvmm OCI unpacker exited without reporting a result{proto}\n{}",
                     format_log_tail("console.log", &console_log),
                 ))
             })?;
@@ -932,17 +928,19 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
         )?;
         staging_guard.disarm();
 
-        let physical_bytes = local_sandbox_win32::allocated_size_for_path(&request.output_disk)
-            .or_else(|_| fs::metadata(&request.output_disk).map(|m| m.len()))
-            .unwrap_or(0);
+        let disk_size_bytes = fs::metadata(&request.output_disk)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| request.disk_size_mib.saturating_mul(1024 * 1024));
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         Ok(UnpackOciReport {
             output_disk: request.output_disk,
-            disk_size_mib: request.disk_size_mib,
-            physical_bytes,
+            disk_size_bytes,
             layers_applied: guest_result.layers_applied,
             entries_extracted: guest_result.entries_extracted,
             xattrs_seen: guest_result.xattrs_seen,
+            elapsed_ms,
+            oci_config: request.oci_config,
         })
     }
 }
