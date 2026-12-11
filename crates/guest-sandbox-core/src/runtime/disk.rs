@@ -698,8 +698,8 @@ pub fn copy_base_image(source: &Path, destination: &Path) -> SandboxResult<()> {
 }
 
 /// Clone `source` to `destination`, preferring copy-on-write reflinks (`cp -c` on macOS,
-/// `FICLONE` on Linux) and falling back to sparse extent copying on Linux filesystems
-/// without reflink support.
+/// `FICLONE` on Linux, `ReFS` `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows Dev Drives) and
+/// falling back to sparse extent copying on filesystems without reflink support.
 pub fn clone_image(source: &Path, destination: &Path) -> SandboxResult<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| {

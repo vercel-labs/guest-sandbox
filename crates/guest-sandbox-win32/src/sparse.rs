@@ -13,18 +13,29 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileCompressionInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    FILE_COMPRESSION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    GetVolumeInformationByHandleW, FILE_COMPRESSION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
+    DUPLICATE_EXTENTS_DATA, FILE_ALLOCATED_RANGE_BUFFER, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+    FSCTL_GET_INTEGRITY_INFORMATION, FSCTL_GET_INTEGRITY_INFORMATION_BUFFER,
+    FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_INTEGRITY_INFORMATION,
+    FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_SPARSE,
 };
+use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::acl::{open_regular_file_nofollow, wide_null};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 const RANGE_BATCH_LEN: usize = 256;
+/// Maximum byte count per `FSCTL_DUPLICATE_EXTENTS_TO_FILE` call.
+///
+/// `ReFS` requires every `ByteCount` to be strictly less than 4 GiB and a multiple
+/// of the volume cluster size (`4 KiB` or `64 KiB`); 2 GiB is a clean power-of-two
+/// multiple of both while staying safely below the 4 GiB ceiling.
+const REFS_CLONE_MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 fn is_unsupported_ioctl_error(err: &io::Error) -> bool {
     matches!(
@@ -149,12 +160,189 @@ pub fn allocated_size_for_path(path: &Path) -> io::Result<u64> {
     allocated_file_size(&file)
 }
 
-/// Clone `src` to `dst` preserving NTFS/ReFS sparseness by setting
-/// `FSCTL_SET_SPARSE` on `dst`, sizing it to the logical length, and copying
-/// only allocated extents returned by `FSCTL_QUERY_ALLOCATED_RANGES`.
+/// Compute the cluster-aligned extent chunks (`(offset, byte_count)`) required by
+/// `ReFS` `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
 ///
-/// Falls back cleanly to standard copying on filesystems (such as FAT32/exFAT)
-/// that do not support sparse IOCTLs.
+/// Each chunk is a non-zero multiple of `cluster_size` strictly less than 4 GiB,
+/// rounding the final tail up to the next cluster boundary as required by `ReFS`.
+pub(crate) fn refs_clone_extents(logical_len: u64, cluster_size: u64) -> Option<Vec<(u64, u64)>> {
+    if logical_len == 0 {
+        return Some(Vec::new());
+    }
+    if cluster_size == 0
+        || !cluster_size.is_power_of_two()
+        || cluster_size > REFS_CLONE_MAX_CHUNK_BYTES
+    {
+        return None;
+    }
+    let aligned_total = logical_len.checked_add(cluster_size - 1)? / cluster_size * cluster_size;
+    let max_chunk = (REFS_CLONE_MAX_CHUNK_BYTES / cluster_size) * cluster_size;
+    if max_chunk == 0 {
+        return None;
+    }
+
+    let mut chunks = Vec::new();
+    let mut offset = 0_u64;
+    while offset < aligned_total {
+        let len = (aligned_total - offset).min(max_chunk);
+        chunks.push((offset, len));
+        offset = offset.checked_add(len)?;
+    }
+    Some(chunks)
+}
+
+fn volume_supports_block_refcounting(file: &File) -> Option<(u32, bool)> {
+    let mut serial: u32 = 0;
+    let mut flags: u32 = 0;
+    // SAFETY: `file.as_raw_handle()` is a valid open file handle; `serial` and `flags`
+    // are valid writable out-pointers.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            &raw mut serial,
+            null_mut(),
+            &raw mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((serial, (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0))
+}
+
+fn get_integrity_info(file: &File) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> {
+    let mut info = MaybeUninit::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>::zeroed();
+    let out_size = u32::try_from(size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>())
+        .map_err(io::Error::other)?;
+    let mut returned: u32 = 0;
+    // SAFETY: `file.as_raw_handle()` is valid and `info` is an aligned writable buffer of `out_size` bytes.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_INTEGRITY_INFORMATION,
+            null(),
+            0,
+            info.as_mut_ptr().cast::<c_void>(),
+            out_size,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `DeviceIoControl` succeeded and populated `FSCTL_GET_INTEGRITY_INFORMATION_BUFFER`.
+    #[allow(unsafe_code)]
+    Ok(unsafe { info.assume_init() })
+}
+
+fn set_integrity_info(file: &File, checksum_algorithm: u16, flags: u32) -> io::Result<()> {
+    let input = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
+        ChecksumAlgorithm: checksum_algorithm,
+        Reserved: 0,
+        Flags: flags,
+    };
+    let in_size = u32::try_from(size_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>())
+        .map_err(io::Error::other)?;
+    let mut returned: u32 = 0;
+    // SAFETY: `file.as_raw_handle()` is valid and `input` is a valid buffer of `in_size` bytes.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_INTEGRITY_INFORMATION,
+            (&raw const input).cast::<c_void>(),
+            in_size,
+            null_mut(),
+            0,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Attempt instant copy-on-write `ReFS` block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+///
+/// Returns `Ok(true)` if the entire file was cloned via `ReFS` block refcounting,
+/// `Ok(false)` when the source/destination do not share a block-refcounting `ReFS`
+/// volume or the filesystem declines the IOCTL (caller should fall back to
+/// sparse extent copying).
+fn try_clone_refs_extents(src: &File, dst: &File, logical_len: u64) -> io::Result<bool> {
+    let Some((src_serial, src_cow)) = volume_supports_block_refcounting(src) else {
+        return Ok(false);
+    };
+    let Some((dst_serial, dst_cow)) = volume_supports_block_refcounting(dst) else {
+        return Ok(false);
+    };
+    if !src_cow || !dst_cow || src_serial != dst_serial {
+        return Ok(false);
+    }
+
+    let Ok(src_integrity) = get_integrity_info(src) else {
+        return Ok(false);
+    };
+    let cluster_size = u64::from(src_integrity.ClusterSizeInBytes);
+    let Some(chunks) = refs_clone_extents(logical_len, cluster_size) else {
+        return Ok(false);
+    };
+
+    // ReFS requires source and destination integrity stream settings to match.
+    if set_integrity_info(dst, src_integrity.ChecksumAlgorithm, src_integrity.Flags).is_err() {
+        return Ok(false);
+    }
+
+    let in_size = u32::try_from(size_of::<DUPLICATE_EXTENTS_DATA>()).map_err(io::Error::other)?;
+    for (offset, byte_count) in chunks {
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return Ok(false);
+        };
+        let Ok(count_i64) = i64::try_from(byte_count) else {
+            return Ok(false);
+        };
+        let req = DUPLICATE_EXTENTS_DATA {
+            FileHandle: src.as_raw_handle(),
+            SourceFileOffset: offset_i64,
+            TargetFileOffset: offset_i64,
+            ByteCount: count_i64,
+        };
+        let mut returned: u32 = 0;
+        // SAFETY: `dst` and `src` are valid open handles on the same ReFS volume; `req`
+        // is a valid `DUPLICATE_EXTENTS_DATA` input buffer of `in_size` bytes.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            DeviceIoControl(
+                dst.as_raw_handle(),
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                (&raw const req).cast::<c_void>(),
+                in_size,
+                null_mut(),
+                0,
+                &raw mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Clone `src` to `dst`, preferring instant `ReFS` copy-on-write block cloning
+/// (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, e.g. on a Windows 11 Dev Drive) and
+/// falling back to NTFS/`ReFS` sparse extent copying (`FSCTL_SET_SPARSE` +
+/// `FSCTL_QUERY_ALLOCATED_RANGES`), then standard copying on FAT32/exFAT.
 pub fn clone_sparse_file(src: &Path, dst: &Path) -> io::Result<()> {
     let mut src_file = open_regular_file_nofollow(src)?;
     let logical_len = src_file.metadata()?.len();
@@ -177,6 +365,15 @@ pub fn clone_sparse_file(src: &Path, dst: &Path) -> io::Result<()> {
     if logical_len == 0 {
         return Ok(());
     }
+
+    if try_clone_refs_extents(&src_file, &dst_file, logical_len)? {
+        return Ok(());
+    }
+
+    // If a partial ReFS block-clone attempt failed mid-way, reset destination to a
+    // clean sparse file of `logical_len` before copying allocated ranges.
+    dst_file.set_len(0)?;
+    dst_file.set_len(logical_len)?;
 
     let logical_len_i64 = i64::try_from(logical_len)
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "source file exceeds i64::MAX"))?;
@@ -298,6 +495,37 @@ fn copy_skipping_zeros(src: &mut File, dst: &mut File, buffer: &mut [u8]) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_clone_extents_aligns_tail_and_chunks_under_4gib() {
+        assert_eq!(refs_clone_extents(0, 4096), Some(Vec::new()));
+        assert_eq!(refs_clone_extents(100, 0), None);
+        assert_eq!(refs_clone_extents(100, 3000), None);
+
+        // 4 KiB cluster: tail rounds up to cluster boundary.
+        assert_eq!(refs_clone_extents(4097, 4096), Some(vec![(0, 8192)]));
+
+        // 64 KiB cluster (common ReFS Dev Drive): 30 GiB splits into 15 x 2 GiB chunks.
+        let thirty_gib = 30_u64 * 1024 * 1024 * 1024;
+        let chunks = refs_clone_extents(thirty_gib, 65_536).expect("30 GiB chunks");
+        assert_eq!(chunks.len(), 15);
+        for (i, &(offset, len)) in chunks.iter().enumerate() {
+            assert_eq!(offset, (i as u64) * REFS_CLONE_MAX_CHUNK_BYTES);
+            assert_eq!(len, REFS_CLONE_MAX_CHUNK_BYTES);
+            assert!(len < 4 * 1024 * 1024 * 1024);
+            assert_eq!(len % 65_536, 0);
+        }
+
+        // Unaligned large file (> 2 GiB): 2 GiB + rounded tail.
+        let two_gib_plus_one = REFS_CLONE_MAX_CHUNK_BYTES + 1;
+        assert_eq!(
+            refs_clone_extents(two_gib_plus_one, 65_536),
+            Some(vec![
+                (0, REFS_CLONE_MAX_CHUNK_BYTES),
+                (REFS_CLONE_MAX_CHUNK_BYTES, 65_536),
+            ])
+        );
+    }
 
     #[test]
     fn clone_sparse_file_preserves_holes_and_data() {
