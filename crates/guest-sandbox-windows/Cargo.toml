@@ -44,4 +44,15 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+base64.workspace = true
+flate2.workspace = true
+hickory-proto.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "time",
+] }
+tokio-rustls.workspace = true

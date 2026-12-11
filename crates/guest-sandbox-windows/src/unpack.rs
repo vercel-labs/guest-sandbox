@@ -541,27 +541,19 @@ fn handle_unpack_vsock_client(
         }
         VsockUnpackRpcRequest::ReadLayer { index } => {
             let Some(path) = layer_paths.get(index) else {
-                let err_resp = json!({
-                    "ok": false,
-                    "error": format!("layer index {index} out of bounds (len={})", layer_paths.len()),
-                });
-                let _ = write_json_line(&mut writer, &err_resp);
-                return Err(format!("guest requested out-of-bounds layer index {index}"));
+                return Err(format!(
+                    "read_layer index {index} out of range (layers={})",
+                    layer_paths.len()
+                ));
             };
-            let mut file = File::open(path)
-                .map_err(|err| format!("open OCI layer {index} ({}): {err}", path.display()))?;
-            let size = file
-                .metadata()
-                .map_err(|err| format!("stat OCI layer {index} ({}): {err}", path.display()))?
-                .len();
             if let Ok(mut counts) = state.layer_read_counts.lock() {
                 if let Some(slot) = counts.get_mut(index) {
-                    *slot += 1;
+                    *slot = slot.saturating_add(1);
                 }
             }
-            write_json_line(&mut writer, &json!({ "ok": true, "size": size }))?;
+            let mut file = File::open(path)
+                .map_err(|err| format!("open OCI layer {index} ({}): {err}", path.display()))?;
             let mut buf = vec![0_u8; LAYER_STREAM_CHUNK_BYTES];
-            let mut sent = 0_u64;
             loop {
                 let n = file
                     .read(&mut buf)
@@ -569,19 +561,24 @@ fn handle_unpack_vsock_client(
                 if n == 0 {
                     break;
                 }
-                writer
-                    .write_all(&buf[..n])
-                    .map_err(|err| format!("stream OCI layer {index} over vsock: {err}"))?;
-                sent = sent.saturating_add(u64::try_from(n).unwrap_or(0));
+                match writer.write_all(&buf[..n]) {
+                    Ok(()) => {}
+                    // Guest aborting a corrupt layer mid-stream closes its socket before
+                    // sending `report_result` on a fresh connection. Treat peer close cleanly.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        return Err(format!("stream OCI layer {index} over vsock: {err}"));
+                    }
+                }
             }
-            if sent != size {
-                return Err(format!(
-                    "OCI layer {index} truncated while streaming ({sent} != {size})"
-                ));
-            }
-            writer
-                .flush()
-                .map_err(|err| format!("flush OCI layer {index}: {err}"))?;
+            let _ = writer.flush();
             let _ = writer.shutdown(Shutdown::Write);
             Ok(())
         }
@@ -1033,7 +1030,7 @@ mod tests {
             assert_eq!(parsed, plan);
         }
 
-        // 2. Two-pass read_layer on layer 0 and layer 1
+        // 2. Two-pass read_layer on layer 0 and layer 1 (raw byte stream to EOF, no JSON header)
         for (idx, expected) in [
             (0_usize, b"layer-zero-bytes".as_slice()),
             (0_usize, b"layer-zero-bytes".as_slice()),
@@ -1044,14 +1041,8 @@ mod tests {
             stream
                 .write_all(format!("{{\"op\":\"read_layer\",\"index\":{idx}}}\n").as_bytes())
                 .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut header_line = String::new();
-            reader.read_line(&mut header_line).unwrap();
-            let hdr: serde_json::Value = serde_json::from_str(header_line.trim()).unwrap();
-            assert_eq!(hdr["ok"], json!(true));
-            assert_eq!(hdr["size"], json!(expected.len()));
             let mut payload = Vec::new();
-            reader.read_to_end(&mut payload).unwrap();
+            stream.read_to_end(&mut payload).unwrap();
             assert_eq!(payload, expected);
         }
 

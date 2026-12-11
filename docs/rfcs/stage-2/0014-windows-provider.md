@@ -1,8 +1,8 @@
 # RFC 0014: Native Windows Virtualization with OpenVMM and WHP
 
-Status: stage-1
+Status: stage-2
 Date: 2026-12-10
-Updated: 2026-12-10
+Updated: 2026-12-11
 
 ## Summary
 
@@ -673,16 +673,27 @@ with.
 
 ## Unresolved questions
 
-Phase 0 empirically resolved Questions 1–4 from Stage 0 (offline OpenVMM
-`v0.6.0` `+crt-static` build at 18.17 MiB / 5.05 MiB `zstd -19` with zero
-non-`System32` DLLs; direct Kata `vmlinux-x86_64` + `node24` boot via
-`--single-process`, PCIe `virtio-blk`, and MMIO/PCIe `virtio-vsock` with zero
-`--hv`; `async-io::Async<socket2::Socket>` over Windows 11 `afunix.sys` passing
-`select!` cancellation and 5 MiB `SD_SEND` half-close draining at 15.0 MiB/s;
-NTFS sparse 30.0 GiB → 550.2 MiB expansion, `AgentRequest::Sync` persistence
-across restarts, and `< 1 ms` stdin-EOF shutdown removing any need for `--rpc`
-in Phase 1; and unprivileged `WHvCreatePartition` + `WHvDeletePartition`
-probing).
+Phase 0 empirically resolved Questions 1–4 from Stage 0, and Phase 1
+implementation + live nested-WHP qualification (`whp_e2e` on Windows 11 LTSC
+`x86_64`) verified the full `WindowsProvider` stack end-to-end:
+
+- Published and SLSA-attested offline OpenVMM `v0.6.0` `+crt-static` binary
+  (`18.17 MiB` uncompressed / `5.05 MiB` `zstd -19`, zero non-`System32` DLLs)
+  pinned in `runtime-lock.json` (`schema_version: 2`) with immutable
+  `by-sha256/<sha>/openvmm.exe` installs.
+- Direct Kata `vmlinux-x86_64` + `node24` (`v24.23.0`) boot via
+  `--single-process`, PCIe `virtio-blk`, MMIO `virtio-vsock`, and bounded
+  `--com1 stderr` logging (`4 MiB` pipe cap) with zero `--hv`.
+- `WindowsProvider` live E2E (`whp_e2e`, `34.85 s` total): capabilities +
+  fail-closed `persistent: "processes"` rejection, `exec` + file I/O,
+  `AgentPortProxy` HTTP route forwarding, `eth0` ↔ `v_1025` ↔ `smoltcp` host
+  loopback under `deny_all`, `persistent: true` cold stop/start disk
+  persistence, Stage B TLS MITM + SCB placeholder secret substitution over
+  HTTPS, two-pass `v_1026` OCI layer unpacking (`5.18 MB` allocated / `128 MiB`
+  logical NTFS sparse), and zero leaked `openvmm.exe` processes.
+- Unprivileged `guest-sandbox doctor --json` reporting `provider: "whp-openvmm"`,
+  `whp: { state: "ready" }`, `sparseStorage: { state: "supported", filesystem: "NTFS" }`,
+  and the Windows 11 Dev Drive tip.
 
 One operational question remains open ahead of Phase 1 external beta:
 
