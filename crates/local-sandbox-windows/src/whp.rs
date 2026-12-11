@@ -22,9 +22,10 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_SPARSE_FILES;
 use windows_sys::Win32::System::Threading::{IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
 
-/// `WHvCapabilityCodeHypervisorPresent` (0x0000_0000) in `WinHvPlatformDefs.h`.
+/// `WHvCapabilityCodeHypervisorPresent` (`0x0000_0000`) in `WinHvPlatformDefs.h`.
 const WHV_CAPABILITY_CODE_HYPERVISOR_PRESENT: u32 = 0x0000_0000;
 
+type RawProcFn = unsafe extern "system" fn() -> isize;
 type WhvCreatePartitionFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 type WhvDeletePartitionFn = unsafe extern "system" fn(*mut c_void) -> i32;
 type WhvGetCapabilityFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
@@ -111,8 +112,8 @@ pub(crate) fn probe_whp_readiness() -> WhpStatus {
     #[allow(unsafe_code)]
     let (create_partition, delete_partition) = unsafe {
         (
-            transmute::<_, WhvCreatePartitionFn>(create_raw),
-            transmute::<_, WhvDeletePartitionFn>(delete_raw),
+            transmute::<RawProcFn, WhvCreatePartitionFn>(create_raw),
+            transmute::<RawProcFn, WhvDeletePartitionFn>(delete_raw),
         )
     };
 
@@ -141,7 +142,7 @@ fn classify_whp_partition_failure(
     if let Some(cap_raw) = cap_sym {
         // SAFETY: `WHvGetCapability` matches `WinHvPlatform.h` ABI.
         #[allow(unsafe_code)]
-        let get_cap = unsafe { transmute::<_, WhvGetCapabilityFn>(cap_raw) };
+        let get_cap = unsafe { transmute::<RawProcFn, WhvGetCapabilityFn>(cap_raw) };
         let mut present_val: u32 = 0;
         let mut written: u32 = 0;
         // SAFETY: `present_val` (4 bytes) and `written` are valid writable out-buffers.

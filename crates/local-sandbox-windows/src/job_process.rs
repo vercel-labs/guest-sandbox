@@ -64,7 +64,7 @@ pub fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
 mod imp {
     use super::build_windows_command_line;
     use std::ffi::c_void;
-    use std::fs::{File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::mem::{size_of, MaybeUninit};
     use std::os::windows::ffi::OsStrExt;
@@ -331,11 +331,12 @@ mod imp {
     ) -> io::Result<()> {
         let clean_log = local_sandbox_win32::strip_verbatim_prefix(log_path.to_path_buf());
         local_sandbox_win32::reject_symlink_or_mount_point(&clean_log)?;
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&clean_log)?;
+        match fs::remove_file(&clean_log) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let mut out_file = local_sandbox_win32::create_file_owner_only(&clean_log)?;
         let mut reader = File::from(read_end);
         thread::Builder::new()
             .name("openvmm-stderr-drain".to_string())
@@ -587,9 +588,10 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cmd_exe = std::env::var_os("ComSpec")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let cmd_exe = std::env::var_os("ComSpec").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+            std::path::PathBuf::from,
+        );
 
         // 1. Closing stdin exits a child blocked on stdin cleanly.
         let mut stdin_child = JobManagedProcess::spawn(

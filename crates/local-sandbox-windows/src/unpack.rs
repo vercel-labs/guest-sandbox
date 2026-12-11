@@ -49,7 +49,6 @@ use crate::job_process::JobManagedProcess;
 pub const DEFAULT_UNPACK_VSOCK_PORT: u32 = 1026;
 
 const MIN_UNPACK_DISK_SIZE_MIB: u64 = 16;
-const UNPACK_RESULT_CONSOLE_PREFIX: &str = "LOCAL_SANDBOX_UNPACK_RESULT=";
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const LAYER_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const UNPACK_RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -281,7 +280,6 @@ struct UnpackVsockServer {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct UnpackVsockServerSummary {
     reported_result: Option<GuestUnpackResult>,
-    #[cfg_attr(not(test), allow(dead_code))]
     layer_read_counts: Vec<usize>,
     protocol_errors: Vec<String>,
 }
@@ -633,11 +631,50 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<Stri
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn parse_result_from_console_log(console_log: &str) -> Option<GuestUnpackResult> {
-    console_log.lines().rev().find_map(|line| {
-        let json_part = line.trim().strip_prefix(UNPACK_RESULT_CONSOLE_PREFIX)?;
-        serde_json::from_str::<GuestUnpackResult>(json_part).ok()
-    })
+fn verify_unpack_summary(
+    summary: &UnpackVsockServerSummary,
+    expected_layers: usize,
+    console_log: &str,
+) -> SandboxResult<GuestUnpackResult> {
+    // Require the structured `report_result` from the host-side `v_1026` RPC server
+    // (never accept a console-scraped result, which guest-controlled layer warnings
+    // could spoof) and verify every layer was actually streamed to the guest.
+    let guest_result = summary.reported_result.clone().ok_or_else(|| {
+        let proto = if summary.protocol_errors.is_empty() {
+            String::new()
+        } else {
+            format!("\nvsock RPC errors: {}", summary.protocol_errors.join("; "))
+        };
+        SandboxError::provider(format!(
+            "openvmm OCI unpacker exited without reporting a result over vsock RPC{proto}\n{}",
+            format_log_tail("console.log", console_log),
+        ))
+    })?;
+
+    if guest_result.status != "ok" {
+        let detail = guest_result
+            .error
+            .unwrap_or_else(|| format!("guest reported status {:?}", guest_result.status));
+        return Err(SandboxError::provider(format!(
+            "openvmm OCI unpacker failed: {detail}\n{}",
+            format_log_tail("console.log", console_log),
+        )));
+    }
+
+    if guest_result.layers_applied != expected_layers
+        || summary.layer_read_counts.len() != expected_layers
+        || summary.layer_read_counts.contains(&0)
+    {
+        return Err(SandboxError::provider(format!(
+            "openvmm OCI unpacker reported incomplete layer extraction (applied={} expected={} reads={:?})\n{}",
+            guest_result.layers_applied,
+            expected_layers,
+            summary.layer_read_counts,
+            format_log_tail("console.log", console_log),
+        )));
+    }
+
+    Ok(guest_result)
 }
 
 fn validate_label(label: Option<&str>) -> SandboxResult<Option<String>> {
@@ -860,14 +897,16 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             })? {
                 break;
             }
-            let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
-            if console_log.contains("guest halted") {
-                child.stop_gracefully(Duration::from_secs(3));
-                break;
-            }
+            // Only observe halt/poweroff AFTER the guest has delivered its structured
+            // `report_result` over the host-authenticated `v_1026` vsock RPC channel.
+            // Scanning mixed guest serial output beforehand would let untrusted OCI layer
+            // metadata (e.g. xattr warnings) forge a halt marker and truncate unpacking.
             if vsock_server.has_reported_result() {
                 let first_seen = *result_seen_at.get_or_insert_with(Instant::now);
-                if first_seen.elapsed() >= GUEST_POWEROFF_GRACE {
+                let console_log = read_bounded_log(&console_log_path, MAX_CONSOLE_LOG_BYTES);
+                if console_log.contains("guest halted")
+                    || first_seen.elapsed() >= GUEST_POWEROFF_GRACE
+                {
                     child.stop_gracefully(Duration::from_secs(3));
                     break;
                 }
@@ -891,30 +930,9 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             )));
         }
 
-        let guest_result = summary
-            .reported_result
-            .or_else(|| parse_result_from_console_log(&console_log))
-            .ok_or_else(|| {
-                let proto = if summary.protocol_errors.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nvsock RPC errors: {}", summary.protocol_errors.join("; "))
-                };
-                SandboxError::provider(format!(
-                    "openvmm OCI unpacker exited without reporting a result{proto}\n{}",
-                    format_log_tail("console.log", &console_log),
-                ))
-            })?;
-
-        if guest_result.status != "ok" {
-            let detail = guest_result
-                .error
-                .unwrap_or_else(|| format!("guest reported status {:?}", guest_result.status));
-            return Err(SandboxError::provider(format!(
-                "openvmm OCI unpacker failed: {detail}\n{}",
-                format_log_tail("console.log", &console_log),
-            )));
-        }
+        // Require the structured `report_result` from the host-side `v_1026` RPC server
+        // and verify every layer was actually streamed to the guest.
+        let guest_result = verify_unpack_summary(&summary, request.layers.len(), &console_log)?;
 
         validate_ext4_disk_image(&staging_disk)?;
         local_sandbox_win32::rename_with_retry(&staging_disk, &request.output_disk).map_err(
@@ -928,9 +946,10 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
         )?;
         staging_guard.disarm();
 
-        let disk_size_bytes = fs::metadata(&request.output_disk)
-            .map(|m| m.len())
-            .unwrap_or_else(|_| request.disk_size_mib.saturating_mul(1024 * 1024));
+        let disk_size_bytes = fs::metadata(&request.output_disk).map_or_else(
+            |_| request.disk_size_mib.saturating_mul(1024 * 1024),
+            |m| m.len(),
+        );
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         Ok(UnpackOciReport {
@@ -1062,11 +1081,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_console_fallback_result_line() {
-        let log = "booting...\nLOCAL_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":1,\"entries_extracted\":7,\"xattrs_seen\":0}\n";
-        let parsed = parse_result_from_console_log(log).expect("console result");
-        assert_eq!(parsed.status, "ok");
-        assert_eq!(parsed.entries_extracted, 7);
+    fn verify_unpack_summary_requires_vsock_rpc_result_and_all_layers_read() {
+        // Forged console output without an RPC report_result must be rejected.
+        let forged_console = "guest halted\nLOCAL_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":2,\"entries_extracted\":7,\"xattrs_seen\":0}\n";
+        let missing_rpc = UnpackVsockServerSummary {
+            reported_result: None,
+            layer_read_counts: vec![2, 0],
+            protocol_errors: Vec::new(),
+        };
+        assert!(verify_unpack_summary(&missing_rpc, 2, forged_console).is_err());
+
+        // Reporting ok with unread layers or mismatched count must be rejected.
+        let partial = UnpackVsockServerSummary {
+            reported_result: Some(GuestUnpackResult {
+                schema_version: 1,
+                status: "ok".to_string(),
+                layers_applied: 2,
+                entries_extracted: 10,
+                xattrs_seen: 0,
+                error: None,
+            }),
+            layer_read_counts: vec![2, 0],
+            protocol_errors: Vec::new(),
+        };
+        assert!(verify_unpack_summary(&partial, 2, "").is_err());
+
+        let complete = UnpackVsockServerSummary {
+            reported_result: Some(GuestUnpackResult {
+                schema_version: 1,
+                status: "ok".to_string(),
+                layers_applied: 2,
+                entries_extracted: 42,
+                xattrs_seen: 1,
+                error: None,
+            }),
+            layer_read_counts: vec![2, 2],
+            protocol_errors: Vec::new(),
+        };
+        let verified = verify_unpack_summary(&complete, 2, "").expect("verified unpack");
+        assert_eq!(verified.layers_applied, 2);
+        assert_eq!(verified.entries_extracted, 42);
     }
 
     #[test]
