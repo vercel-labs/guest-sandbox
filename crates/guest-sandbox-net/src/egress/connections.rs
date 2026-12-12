@@ -227,13 +227,19 @@ impl ConnectionRegistry {
                 prev,
                 guard_barrier,
             } => {
-                if let Some(prev_barrier) = prev {
-                    prev_barrier.wait_async().await;
-                }
-                for closer in items.into_values() {
-                    closer.close();
-                }
-                drop(guard_barrier);
+                // Run retirement in a detached task so cancelling the caller's future while
+                // awaiting `prev_barrier` never drops `items` unclosed or signals `guard_barrier`
+                // prematurely before all flows are closed.
+                let retire_task = tokio::spawn(async move {
+                    if let Some(prev_barrier) = prev {
+                        prev_barrier.wait_async().await;
+                    }
+                    for closer in items.into_values() {
+                        closer.close();
+                    }
+                    drop(guard_barrier);
+                });
+                let _ = retire_task.await;
             }
         }
     }

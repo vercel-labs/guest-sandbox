@@ -562,30 +562,42 @@ impl EgressAuthority {
                 LookupAction::Mint(flight) => flight,
             };
 
-            let _guard = InflightGuard(Arc::clone(&flight));
+            // Detach the cache-update + inflight-cleanup into a task so cancelling the caller
+            // (e.g. guest TCP reset during TLS handshake) never leaves a stale `inflight` entry
+            // behind for waiters to spin on.
             let authority = Arc::clone(self);
             let mint_host = host.clone();
-            let minted = tokio::task::spawn_blocking(move || authority.mint_leaf(&mint_host, now))
-                .await
-                .map_err(|err| {
-                    NetError::Backend(format!("egress: leaf mint task failed: {err}"))
-                })?;
+            let mint_flight = Arc::clone(&flight);
+            let mint_task = tokio::spawn(async move {
+                let _guard = InflightGuard(mint_flight);
+                let sign_authority = Arc::clone(&authority);
+                let sign_host = mint_host.clone();
+                let minted =
+                    tokio::task::spawn_blocking(move || sign_authority.mint_leaf(&sign_host, now))
+                        .await
+                        .map_err(|err| {
+                            NetError::Backend(format!("egress: leaf mint task failed: {err}"))
+                        })?;
 
-            let mut cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.inflight.remove(&host);
-            match minted {
-                Ok(leaf) => {
-                    let leaf = Arc::new(leaf);
-                    cache.evict_to_capacity(LEAF_CACHE_LIMIT);
-                    cache.entries.insert(host.clone(), Arc::clone(&leaf));
-                    cache.touch(&host);
-                    return Ok(leaf);
+                let mut cache = authority
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.inflight.remove(&mint_host);
+                match minted {
+                    Ok(leaf) => {
+                        let leaf = Arc::new(leaf);
+                        cache.evict_to_capacity(LEAF_CACHE_LIMIT);
+                        cache.entries.insert(mint_host.clone(), Arc::clone(&leaf));
+                        cache.touch(&mint_host);
+                        Ok(leaf)
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => return Err(err),
-            }
+            });
+            return mint_task.await.map_err(|err| {
+                NetError::Backend(format!("egress: leaf mint task failed: {err}"))
+            })?;
         }
     }
 

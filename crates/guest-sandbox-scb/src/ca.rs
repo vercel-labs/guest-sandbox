@@ -498,16 +498,18 @@ impl CertAuthority {
             ));
         }
 
-        // Hold the cache mutex across single-flight minting so concurrent SNI bursts for
-        // identical hosts reuse one signed leaf and cache size stays strictly bounded at 256.
-        let mut cache = self
-            .leaf_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = cache.get_valid(normalized_host, now) {
-            return Ok(existing);
+        {
+            let mut cache = self
+                .leaf_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = cache.get_valid(normalized_host, now) {
+                return Ok(existing);
+            }
         }
 
+        // Sign outside `leaf_cache` so concurrent TLS handshakes on Tokio worker threads
+        // never block waiting on the cache mutex while ECDSA signing runs.
         let not_before = now - TimeDuration::minutes(5);
         let not_after = (now + TimeDuration::hours(LEAF_TTL_HOURS)).min(self.ca_not_after);
 
@@ -537,6 +539,13 @@ impl CertAuthority {
             vec![leaf_cert.der().clone(), self.ca_cert_der.clone()],
             Arc::clone(&self.leaf_signing_key),
         ));
+        let mut cache = self
+            .leaf_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get_valid(normalized_host, now) {
+            return Ok(existing);
+        }
         cache.insert(normalized_host.to_owned(), certified.clone(), not_after);
         Ok(certified)
     }
