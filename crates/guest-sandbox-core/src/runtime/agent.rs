@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use guest_sandbox_protocol::{read_frame, write_frame};
 use guest_sandbox_protocol::{
     AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest, AgentResponse,
-    BROKER_TRUST_PROTOCOL_VERSION,
+    BROKER_TRUST_PROTOCOL_VERSION, FREEZE_FILESYSTEM_PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -588,6 +588,22 @@ pub trait SandboxAgent: Send + Sync {
         Ok(())
     }
 
+    /// Freeze the guest root filesystem (`FIFREEZE`) with a guest-side auto-thaw
+    /// watchdog (`timeout_ms`). Defaults to `Unsupported` for fake/in-memory agents
+    /// and older guest-agent binaries so callers can fall back to `sync_filesystem`.
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        let _ = (sandbox_id, timeout_ms);
+        Err(SandboxError::unsupported("freeze_filesystem").into())
+    }
+
+    /// Thaw a previously frozen guest root filesystem (`FITHAW`), returning
+    /// `Ok(true)` if the filesystem was still frozen at thaw time or `Ok(false)`
+    /// if the guest auto-thaw watchdog had already fired.
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        let _ = sandbox_id;
+        Err(SandboxError::unsupported("thaw_filesystem").into())
+    }
+
     /// Set the guest wall clock (`CLOCK_REALTIME`) to host UTC (for example after VM restore).
     fn set_clock(
         &self,
@@ -816,6 +832,22 @@ impl SandboxAgent for DefaultAgent {
             self.protocol.sync_filesystem(sandbox_id)
         } else {
             self.in_memory.sync_filesystem(sandbox_id)
+        }
+    }
+
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.freeze_filesystem(sandbox_id, timeout_ms)
+        } else {
+            self.in_memory.freeze_filesystem(sandbox_id, timeout_ms)
+        }
+    }
+
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.thaw_filesystem(sandbox_id)
+        } else {
+            self.in_memory.thaw_filesystem(sandbox_id)
         }
     }
 
@@ -1318,6 +1350,33 @@ impl SandboxAgent for ProtocolAgent {
 
         match response {
             AgentResponse::SyncOk => Ok(()),
+            AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
+            response => Err(unexpected_agent_response(&response).into()),
+        }
+    }
+
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        let identity = self.client(sandbox_id)?.socket.expected_identity()?;
+        let supports_freeze = identity.is_some_and(|identity| {
+            identity.protocol_version >= FREEZE_FILESYSTEM_PROTOCOL_VERSION
+        });
+        if !supports_freeze {
+            return Err(SandboxError::unsupported("freeze_filesystem").into());
+        }
+        let response = self.send(sandbox_id, AgentRequest::FreezeFilesystem { timeout_ms })?;
+
+        match response {
+            AgentResponse::FreezeFilesystemOk => Ok(()),
+            AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
+            response => Err(unexpected_agent_response(&response).into()),
+        }
+    }
+
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        let response = self.send(sandbox_id, AgentRequest::ThawFilesystem)?;
+
+        match response {
+            AgentResponse::ThawFilesystemOk { still_frozen } => Ok(still_frozen),
             AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
             response => Err(unexpected_agent_response(&response).into()),
         }
@@ -2372,6 +2431,8 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::Ping => "Ping",
         AgentRequest::Sync => "Sync",
         AgentRequest::SetClock { .. } => "SetClock",
+        AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
+        AgentRequest::ThawFilesystem => "ThawFilesystem",
     }
 }
 

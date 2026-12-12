@@ -42,6 +42,8 @@ use std::{
 };
 
 const SYNC_DEADLINE: Duration = Duration::from_secs(1);
+/// Default guest `FIFREEZE` auto-thaw watchdog timeout for live disk forks and snapshots.
+const FREEZE_WATCHDOG_TIMEOUT_MS: u64 = 10_000;
 
 /// Backend-agnostic implementation of [`SandboxProvider`] orchestrating disk,
 /// network, process, guest-agent, route, and port-proxy seams.
@@ -296,6 +298,76 @@ impl ManagedSandboxProvider {
         )
     }
 
+    /// Execute `clone_op` while the guest root filesystem is quiesced.
+    ///
+    /// Attempts `AgentRequest::FreezeFilesystem` (`FIFREEZE` with a 10s guest
+    /// auto-thaw watchdog) first. When supported by the guest agent, runs
+    /// `clone_op`, immediately thaws via `AgentRequest::ThawFilesystem`, and
+    /// **fails closed** (invoking `rollback_on_thaw_failure` if `clone_op`
+    /// succeeded) whenever the guest auto-thaw watchdog expired before the clone
+    /// completed (`still_frozen == false`) or thaw failed.
+    ///
+    /// When the guest agent is an older build or in-memory/fake backend that
+    /// does not implement `FreezeFilesystem`, falls back cleanly to
+    /// `sync_filesystem_bounded`.
+    fn run_quiesced<T>(
+        &self,
+        sandbox_id: SandboxId,
+        clone_op: impl FnOnce() -> SandboxResult<T>,
+        rollback_on_thaw_failure: impl FnOnce(&T),
+    ) -> SandboxResult<T> {
+        let frozen = match self
+            .agent
+            .freeze_filesystem(sandbox_id, FREEZE_WATCHDOG_TIMEOUT_MS)
+        {
+            Ok(()) => true,
+            // Only fall back to `Sync` when the agent explicitly reports `Unsupported`
+            // (older guest-agent protocol version < 5 or in-memory/fake backend).
+            // Transport/control errors (e.g., lost reply after guest accepted freeze)
+            // must fail closed rather than cloning an ambiguously frozen disk.
+            Err(AgentOperationError::Operation(SandboxError::Unsupported { .. })) => {
+                let _ = self.sync_filesystem_bounded(sandbox_id);
+                false
+            }
+            Err(AgentOperationError::Operation(error)) => return Err(error),
+            Err(AgentOperationError::Control(error)) => {
+                // Best-effort thaw in case the guest accepted the freeze before the
+                // response was lost, then fail closed.
+                let _ = self.agent.thaw_filesystem(sandbox_id);
+                return Err(SandboxError::provider(format!(
+                    "failed freezing guest filesystem before disk clone: {error}"
+                )));
+            }
+        };
+
+        let clone_result = clone_op();
+        if !frozen {
+            return clone_result;
+        }
+
+        let thaw_result = self.agent.thaw_filesystem(sandbox_id);
+        match (clone_result, thaw_result) {
+            (Ok(value), Ok(true)) => Ok(value),
+            (Ok(value), Ok(false)) => {
+                rollback_on_thaw_failure(&value);
+                Err(SandboxError::provider(
+                    "guest filesystem auto-thawed before disk clone completed; stop the source sandbox or retry on a CoW-capable volume",
+                ))
+            }
+            (Ok(value), Err(error)) => {
+                rollback_on_thaw_failure(&value);
+                let detail = match error {
+                    AgentOperationError::Operation(err) => err.to_string(),
+                    AgentOperationError::Control(err) => err.to_string(),
+                };
+                Err(SandboxError::provider(format!(
+                    "failed thawing guest filesystem after disk clone: {detail}"
+                )))
+            }
+            (Err(clone_error), _) => Err(clone_error),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn fork_sandbox_sync(
         &self,
@@ -368,10 +440,6 @@ impl ManagedSandboxProvider {
         let timeout_ms = request.timeout_ms.or(source_info.timeout_ms);
         let labels = request.labels.clone().unwrap_or(source_info.labels);
 
-        if source_info.status == SandboxStatus::Running {
-            let _ = self.sync_filesystem_bounded(source_id);
-        }
-
         let now = self.clock.now_unix_ms();
         let created_info = SandboxInfo {
             id: fork_id,
@@ -426,10 +494,18 @@ impl ManagedSandboxProvider {
             },
             launch_state: LaunchState::NotLaunched,
         };
-        let disk = match self
-            .disk
-            .prepare_fork(&source_disk, fork_id, &initial_record)
-        {
+        let stage_fork = || {
+            self.disk
+                .prepare_fork(&source_disk, fork_id, &initial_record)
+        };
+        let disk_result = if source_info.status == SandboxStatus::Running {
+            self.run_quiesced(source_id, stage_fork, |staged_disk| {
+                let _ = self.disk.cleanup(staged_disk);
+            })
+        } else {
+            stage_fork()
+        };
+        let disk = match disk_result {
             Ok(disk) => disk,
             Err(error) => {
                 drop(fork_guard);
@@ -2203,7 +2279,13 @@ impl SandboxProvider for ManagedSandboxProvider {
                 snapshot.architecture = Some(info.architecture);
                 snapshot.image = info.image;
                 snapshot.default_cwd = info.default_cwd;
-                provider.disk.create_snapshot(&disk, &snapshot)?;
+                provider.run_quiesced(
+                    sandbox_id,
+                    || provider.disk.create_snapshot(&disk, &snapshot),
+                    |()| {
+                        let _ = provider.disk.delete_snapshot(snapshot.id);
+                    },
+                )?;
                 provider
                     .lock_state()?
                     .snapshots
