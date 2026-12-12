@@ -1,12 +1,14 @@
 # RFC 0015: Developer CLI, Ergonomic Credential Binding, and Interactive Sandboxes
 
-- **Status:** Stage 0 (Proposal)
+- **Status:** Stage 2 (Implemented: Phase 1 & Phase 2A; Phase 2B `--mount` deferred)
 - **Author:** Yehuda Katz
+- **Updated:** 2026-12-12
 - **Related RFCs:**
-  - [RFC 0011: Direct Kernel Boot, Pure OCI Rootfs, and Native `Virtualization.framework`](../stage-2/0011-direct-kernel-boot-and-native-virtualization.md)
+  - [RFC 0011: Direct Kernel Boot, Pure OCI Rootfs, and Native `Virtualization.framework`](0011-direct-kernel-boot-and-native-virtualization.md)
   - [RFC 0012: Credential Binding for Sandbox Egress](0012-credential-binding-for-sandbox-egress.md)
-  - [RFC 0013: Rootless Linux KVM Virtualization with Firecracker](../stage-2/0013-linux-kvm-provider.md)
-  - [RFC 0014: Native Windows Virtualization with OpenVMM and WHP](../stage-1/0014-windows-provider.md)
+  - [RFC 0013: Rootless Linux KVM Virtualization with Firecracker](0013-linux-kvm-provider.md)
+  - [RFC 0014: Native Windows Virtualization with OpenVMM and WHP](0014-windows-provider.md)
+  - [RFC 0016: Cross-Platform `Sandbox.fork()`](0016-sandbox-fork.md)
 
 ## 1. Motivation
 
@@ -32,7 +34,7 @@ This RFC defines a first-class developer CLI and interactive PTY transport built
    ```
 
 2. **Local `@vercel/sandbox` development CLI:**
-   Mirror Vercel's `sandbox` CLI vocabulary (`run`, `create`, `exec`, `connect`, `list`/`ls`, `stop`, `cp`, `snapshot`, `snapshots`) backed by an auto-started per-user default daemon, plus `guest-sandbox daemon` and `guest-sandbox env` to point local apps at the daemon.
+   Expose a distilled 15-command CLI mirroring Vercel's `sandbox` lifecycle vocabulary (`run`, `create`, `ls` with `list` alias, `exec`, `connect`, `stop`, `rm`, `cp`, `snapshot {create, ls, rm}`), plus `grants`, `daemon`, `env`, `doctor`, `runtime`, and `image`, backed by an auto-started per-user default daemon.
 
 ### Explicit non-goals
 
@@ -42,41 +44,55 @@ This RFC defines a first-class developer CLI and interactive PTY transport built
 
 ## 3. Auto-Managed Per-User Default Daemon
 
-When `guest-sandbox` lifecycle commands (`run`, `create`, `exec`, `connect`, `ls`, `stop`, `cp`, `snapshot`) run without `--runtime-config` / `GUEST_SANDBOX_ENDPOINT`:
+When `guest-sandbox` lifecycle or grant commands (`run`, `create`, `ls`, `exec`, `connect`, `stop`, `rm`, `cp`, `snapshot`, `grants`) run without `--runtime-config` / `--endpoint` / `GUEST_SANDBOX_ENDPOINT`:
 
 1. The CLI resolves a single per-user default instance directory (`~/.cache/guest-sandbox/daemon` on Unix; `%LOCALAPPDATA%\guest-sandbox\daemon` on Windows).
-2. If `runtime.json` points to a healthy, live daemon (verified via `GET /health` + owner PID/socket liveness), the CLI reuses it.
-3. Otherwise, the CLI spawns `guest-sandbox-daemon --instance-dir <default-dir>` detached in the background, waits for `guest-sandbox-daemon-ready`, and reads `endpoint` + `token` from `runtime.json`.
-4. Explicit daemon control is available via:
-   - `guest-sandbox daemon start | status | stop`
-   - `guest-sandbox env` (prints `export GUEST_SANDBOX_ENDPOINT=...` and `export GUEST_SANDBOX_TOKEN=...` for shell evaluation)
+2. If `owner.json` reports `state: "starting"` for a live concurrent daemon startup, the CLI waits (up to 60 seconds) for readiness instead of racing a duplicate spawn.
+3. If `runtime.json` points to a healthy, live daemon (verified via `GET /health` + owner PID/socket liveness):
+   - The CLI checks `GET /capabilities` against the CLI binary version.
+   - If the daemon version mismatches the CLI binary and has zero running sandboxes (failing closed if the sandbox listing is paginated), the CLI automatically shuts down the stale idle daemon and starts a fresh one matching the current CLI version. If sandboxes are still running, it warns and keeps the live daemon intact.
+4. Otherwise, the CLI spawns `guest-sandbox-daemon --instance-dir <default-dir>` detached in the background, waits for `guest-sandbox-daemon-ready`, and reads `endpoint` + `token` from `runtime.json`.
+5. Explicit daemon control is available via:
+   - `guest-sandbox daemon start | status | stop` (stopping prefers `POST /v1/local/shutdown` for clean cross-platform teardown before falling back to OS signals).
+   - `guest-sandbox env [--shell sh|fish|powershell]` (prints shell-appropriate exports for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`).
 
-Because the daemon stays warm across CLI invocations, subsequent `guest-sandbox run`, `exec`, and `ls` commands reuse cached runtime artifacts and APFS/FICLONE/sparse disk clones immediately.
+Because the daemon stays warm across CLI invocations, subsequent `guest-sandbox run`, `exec`, and `ls` commands reuse cached runtime artifacts and APFS/FICLONE/sparse disk clones immediately. Non-interactive command output (`run` and `exec`) streams incrementally via NDJSON chunks (up to a 32 MiB per-line cap) rather than buffering the full output until command exit.
 
-## 4. CLI Command Surface (Vercel `sandbox` Parity)
+## 4. Distilled CLI Command Surface (15 Top-Level Commands)
 
-| Command                                            | Behavior                                                                                                                                                                                                                                       |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guest-sandbox run [opts] [-- <cmd...>]`           | Create a sandbox (ephemeral with `--rm` by default when unnamed; persistent when `--name <name>` is passed), apply workspace & grants, run `<cmd...>` (or open a shell when `-it` with no command), stream stdout/stderr, propagate exit code. |
-| `guest-sandbox create [opts]`                      | Create a sandbox and print its ID/name (supports `--name`, `--image`, `--vcpus`, `-p/--publish-port`, `-e/--env`, `--network-policy`, `--allowed-domains`, `--snapshot`, `--persistent`).                                                      |
-| `guest-sandbox exec <sandbox> [-it] [-- <cmd...>]` | Execute a command inside an existing sandbox.                                                                                                                                                                                                  |
-| `guest-sandbox connect <sandbox>`                  | Open an interactive shell inside an existing sandbox (Phase 2).                                                                                                                                                                                |
-| `guest-sandbox list` (`ls`)                        | List running/stopped sandboxes, their status, provider, and exposed host loopback routes.                                                                                                                                                      |
-| `guest-sandbox stop <sandbox>` / `rm <sandbox>`    | Stop or delete a sandbox.                                                                                                                                                                                                                      |
-| `guest-sandbox cp <src> <dst>`                     | Copy files/directories between host and `<sandbox>:<path>` via `/fs/write` and `/fs/read` (tar-streamed).                                                                                                                                      |
-| `guest-sandbox snapshot <sandbox>` / `snapshots`   | Create, list, and delete snapshots.                                                                                                                                                                                                            |
+The shipped `v0.1.0` CLI exposes 15 top-level commands (removing internal/redundant `health`, `capabilities`, and `runtime-image` subcommands in favor of `doctor --json` and `image`, and routing `grants` through the shared `daemon_client`):
 
-## 5. Workspace Modes (`--copy` vs. `--mount`)
+| Command                                             | Behavior                                                                                                                                                                                                                             |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `guest-sandbox run [opts] [-- <cmd...>]`            | Create a sandbox, apply workspace & grants, run `<cmd...>` (or open a shell when `-it` with no command), stream stdout/stderr incrementally via NDJSON (or attach raw PTY in `-it` mode), and propagate exit code.                   |
+| `guest-sandbox create [opts]`                       | Create a sandbox and print its ID/name (supports `--name`, `--image`, `--vcpus`, `--memory-mib`, `-p/--publish-port`, `-e/--env`, `--network-policy`, `--allowed-domain`, `--grant`, `--grants-file`, `--snapshot`, `--persistent`). |
+| `guest-sandbox ls` (alias `list`)                   | List running/stopped sandboxes, their status, provider, and exposed host loopback routes.                                                                                                                                            |
+| `guest-sandbox exec <sandbox> [-it] [-- <cmd...>]`  | Execute a command (streaming NDJSON) or open an interactive PTY (`-it`) inside an existing sandbox.                                                                                                                                  |
+| `guest-sandbox connect <sandbox>`                   | Open an interactive PTY shell inside an existing running sandbox (never deletes the sandbox on exit).                                                                                                                                |
+| `guest-sandbox stop <sandbox>`                      | Stop a running sandbox.                                                                                                                                                                                                              |
+| `guest-sandbox rm <sandbox>`                        | Delete a sandbox.                                                                                                                                                                                                                    |
+| `guest-sandbox cp <src> <dst>`                      | Copy files/directories between host and `<sandbox>:<path>` via `/fs/write` and `/fs/read` (tar-streamed).                                                                                                                            |
+| `guest-sandbox snapshot {create, ls, rm}`           | Create, list, and delete snapshots.                                                                                                                                                                                                  |
+| `guest-sandbox grants {ls, set, revoke}`            | Inspect, apply, or revoke SCB v0.1 credential grants on the default or targeted daemon (using shared `daemon_client`).                                                                                                               |
+| `guest-sandbox daemon {start, status, stop}`        | Start, inspect, or cleanly stop (`POST /v1/local/shutdown`) the per-user default daemon.                                                                                                                                             |
+| `guest-sandbox env [--shell sh\|fish\|powershell]`  | Emit shell environment exports for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.                                                                                                                                               |
+| `guest-sandbox doctor [--json]`                     | Check host virtualization readiness, provider capabilities (`providerFeatures`, `vmmVersion`), storage clone support, and cached runtime artifacts without network pulls.                                                            |
+| `guest-sandbox runtime {pull, status}`              | Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`) verified against `runtime-lock.json`.                                                                                      |
+| `guest-sandbox image {pull, ls, rm, unpack, check}` | Pull, list, remove, unpack, or validate pure-OCI ext4 root filesystem images.                                                                                                                                                        |
 
-Coding agents need access to a project, but the right trust/ergonomics tradeoff depends on the user's workflow:
+## 5. Workspace Modes (`--copy` Shipped; `--mount` Deferred to Phase 2B)
 
-- **`--copy <host-dir>` (default, cross-platform):**
-  - Archives `<host-dir>` (respecting `.gitignore` by default, with `--copy-all` to include ignored files) and uploads it into `/vercel/sandbox` via `/v2/sandboxes/sessions/{id}/fs/write`.
+Coding agents need access to a project, and the right trust/ergonomics tradeoff depends on the user's workflow:
+
+- **`--copy <host-dir>` (shipped, default, cross-platform):**
+  - Walks `<host-dir>` with `.gitignore`-aware traversal (via the `ignore` crate), safely skipping and warning on symlinks, and uploads the archive into `/vercel/sandbox` via `/v2/sandboxes/sessions/{id}/fs/write`.
+  - Preserves `.git/` by default so git status, diffs, and branch inspection work inside the sandbox, with `--no-git` to opt out.
+  - Protects host credentials inside `.git/` by skipping `FETCH_HEAD` and sanitizing `.git/config` using a fail-closed allowlist (stripping credentials, embedded URL userinfo, credential helpers, and non-allowlisted sections before upload).
   - Host files are never touched while the agent runs.
-  - Pair with `--out <host-dir>` or `guest-sandbox cp <sandbox>:/vercel/sandbox <dir>` (or git push / patch export) to pull changes back after review.
-- **`--mount <host-dir>[:<guest-dir>[:ro|rw]]` (opt-in):**
-  - Attaches a live host directory share where the hypervisor supports it (Apple `Virtualization.framework` VirtioFS on macOS first; `virtiofsd` / Plan9 on Linux and Windows in follow-ups).
-  - Fails fast with an actionable error suggesting `--copy` on platforms that do not yet support live directory shares.
+  - Pair with `guest-sandbox cp <sandbox>:/vercel/sandbox <dir>` (or git patch export) to pull changes back after review.
+- **`--mount <host-dir>[:<guest-dir>[:ro|rw]]` (deferred post-`v0.1.0`, Phase 2B):**
+  - Opt-in live host directory share where the hypervisor supports it (Apple `Virtualization.framework` VirtioFS on macOS first; `virtiofsd` / Plan9 on Linux and Windows in follow-ups).
+  - Explicitly incompatible with `persistent: "processes"`, and fails fast with an actionable error suggesting `--copy` on platforms that do not yet support live directory shares.
 
 ## 6. Ergonomic Credential Binding (`--grant`)
 
@@ -118,7 +134,7 @@ To run interactive coding agents (`fx`, `claude`, `codex`) and `guest-sandbox co
 
 Follow the same single-connection upgrade pattern already used by `AgentRequest::Connect` / `AgentResponse::ConnectOk`:
 
-1. Bump `AGENT_PROTOCOL_VERSION` from `5` to `6` (backward compatible for all existing `v4`/`v5` requests; `v5` added `FreezeFilesystem`/`ThawFilesystem`). Because an older guest agent closes the connection when it fails to deserialize an unknown request variant, the host **must** check `protocol_version >= 6` (from the agent identity / `Ping`) _before_ sending `StartPty`, returning an actionable upgrade error if the running guest initrd is `< 6`.
+1. Bump `AGENT_PROTOCOL_VERSION` from `5` to `6` and define `INTERACTIVE_PTY_PROTOCOL_VERSION = 6` (backward compatible for all existing `v4`/`v5` requests; `v5` added `FreezeFilesystem`/`ThawFilesystem` in `#39`/`#41`). Because an older guest agent closes the connection when it fails to deserialize an unknown request variant, the host **must** check `protocol_version >= INTERACTIVE_PTY_PROTOCOL_VERSION` (from the agent identity / `Ping`) _before_ sending `StartPty`, returning an actionable upgrade error if the running guest initrd is `< 6`.
 2. Add `AgentRequest::StartPty`:
    - `cmd: Option<String>`, `args: Vec<String>`: when `cmd` is `None` (or empty), the guest agent resolves a default login shell (`/bin/bash -l` if `/bin/bash` is executable, else `/bin/sh`), so `run -it` and `connect` work identically on both `node24` and minimal images like `alpine:3.21`.
    - `cwd: Option<String>`
@@ -150,7 +166,7 @@ Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes
 - **Reaper & cgroup containment:** Spawn the PTY child via `reaper::tracked_children().spawn_tracked(&mut command)` inside the existing `CommandCgroup` leaf (matching `spawn_command`), so PID 1's `SIGCHLD` reaper never reaps the child out from under `child.wait()`, and `cgroup.kill` prevents `setsid()` descendants from escaping teardown.
 - **Linux `EIO` EOF handling:** On Linux, `read(master_fd)` returns `EIO` (`errno == 5`) when the last slave fd closes on child exit. Treat `EIO` as normal slave EOF, wait for `child.wait()`, emit binary frame `0x03` + `i32BE exit_code`, and close the stream cleanly.
 - **Disconnect & cleanup:** When the host closes the vsock stream (client disconnect or daemon shutdown), close the PTY master fd, send `SIGHUP` to the child process group / cgroup, wait up to 500ms, then call `cgroup::signal_cgroup_dir(cg.dir(), libc::SIGKILL)`, reap the child via `child.wait()`, and finally call `cg.cleanup()`.
-- **Rollout requirement:** Because `guest-sandbox-guest-agent` is baked into the initrd, after Phase 2A merges to `main`, dispatch `kernel-ghcr.yml` and bump `runtime-lock.json` in a follow-up PR.
+- **Rollout status:** Protocol v6 kernel/initrd artifacts were built via `kernel-ghcr.yml` and pinned in `runtime-lock.json` (`#46`).
 
 ### 7.4 Provider seam & Daemon WebSocket endpoint (`guest-sandbox-core`, `guest-sandbox-daemon`)
 
@@ -182,25 +198,25 @@ Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes
   - Use `tokio-tungstenite` with `default-features = false` (no TLS crate bloat for loopback `ws://127.0.0.1`), and do **not** apply the 5-minute `DAEMON_REQUEST_TIMEOUT` to the upgraded WebSocket stream.
   - Disable the `tokio::signal::ctrl_c()` select branch during raw PTY mode (Ctrl-C goes to the guest as `0x03`); handle `SIGTERM`/`SIGHUP` for graceful terminal restoration. Skip SSH-style `~.` escape parsing in Phase 2A (`guest-sandbox stop <sandbox>` handles hung guests without breaking pasted markdown).
   - Restore terminal raw mode via an RAII `Drop` guard **before** printing any post-session stderr messages (such as `sandbox kept: ...` or errors), and propagate the guest exit code from `0x03`.
-- **Lifecycle & `--copy` notice:**
-  - `guest-sandbox run -it` keeps the same ephemeral/persistent rule as non-interactive `run`: unnamed sandboxes are deleted on exit unless `--keep` is passed; named sandboxes (`--name <name>`) persist unless `--rm` is passed.
-  - When `run -it --copy <dir>` runs without `--keep` or `--name`, print a one-line stderr notice _before_ entering raw mode (`ephemeral sandbox: edits inside /vercel/sandbox will be discarded on exit (pass --keep or --name to preserve)`).
+- **Lifecycle & `--copy` default:**
+  - Non-interactive unnamed `guest-sandbox run` sandboxes are removed on exit unless `--keep` is passed; named sandboxes (`--name <name>`) persist unless `--rm` is passed.
+  - Interactive `guest-sandbox run -it --copy <dir>` unnamed sandboxes default to `--keep` (preserving edits inside `/vercel/sandbox` and printing the sandbox ID on exit) unless `--rm` is explicitly passed.
 
-## 8. Phased Rollout
+## 8. Implementation Status
 
-- **Phase 1 (Shipped in #32, #34):**
-  - Auto-managed per-user default daemon (`guest-sandbox daemon`, `guest-sandbox env`).
-  - `run` (non-interactive streaming), `create`, `exec`, `list`/`ls`, `stop`, `rm`, `cp`, `snapshot`/`snapshots`.
-  - `--copy` workspace upload + built-in `--grant` SCB profiles (`ai-gateway`, `anthropic`, `openai`, `github`) + `--grants-file`.
+- **Phase 1 (Shipped in `#32`, `#34`, `#43`):**
+  - Auto-managed per-user default daemon (`guest-sandbox daemon`, `guest-sandbox env --shell <sh|fish|powershell>`), hardened with `POST /v1/local/shutdown`, concurrent `"starting"` wait, and version-mismatch idle auto-restart.
+  - Distilled 15-command CLI surface: `run`, `create` (with `--grant` / `--grants-file`), `ls` (alias `list`), `exec`, `connect`, `stop`, `rm`, `cp`, `snapshot {create, ls, rm}`, `grants` (on shared `daemon_client`), `daemon`, `env`, `doctor`, `runtime`, and `image`.
+  - Incremental NDJSON streaming for non-interactive `run` and `exec`.
+  - `.gitignore`-aware `--copy` workspace upload preserving `.git` with fail-closed `.git/config` allowlist sanitization (and skipping `FETCH_HEAD`), `--no-git` opt-out, built-in `--grant` SCB profiles (`ai-gateway`, `anthropic`, `openai`, `github`), and `--grants-file`.
   - Updated Geistdocs `Run a Coding Agent` quickstart and CLI reference.
-- **Phase 2A (Interactive PTY, next delegated PR):**
-  - `AgentRequest::StartPty` / `AgentResponse::PtyReady` (`AGENT_PROTOCOL_VERSION = 5`) in `guest-sandbox-protocol`.
-  - Linux PTY allocation + `AsyncFd` + `EIO` EOF + `spawn_tracked` + `CommandCgroup` cleanup in `guest-sandbox-guest-agent`.
+- **Phase 2A (Interactive PTY, shipped in `#40`, `#43`, `#46`):**
+  - `AgentRequest::StartPty` / `AgentResponse::PtyReady` (`AGENT_PROTOCOL_VERSION = 6`, `INTERACTIVE_PTY_PROTOCOL_VERSION = 6`) in `guest-sandbox-protocol`.
+  - Linux PTY allocation + `AsyncFd` + `EIO` EOF + `spawn_tracked` + `CommandCgroup` cleanup in `guest-sandbox-guest-agent`, with protocol v6 kernel/initrd artifacts pinned in `runtime-lock.json` (`#46`).
   - `SandboxProvider::open_pty_stream` + `ProtocolAgent` PTY upgrade in `guest-sandbox-core`.
-  - `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket relay + `SandboxFeature::InteractivePty` in `guest-sandbox-daemon`.
-  - Raw-mode `-it` on `run`/`exec`, `guest-sandbox connect`, and `guest-sandbox-win32::console` in `guest-sandbox-cli`.
-  - Follow-up: dispatch `kernel-ghcr.yml` on `main` and bump `runtime-lock.json`.
-- **Phase 2B (Opt-in live `--mount`, separate follow-up):**
+  - `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket relay + `SandboxFeature::InteractivePty` in `guest-sandbox-daemon` (keeping `POST /v2/sandboxes/sessions/{session_id}/interactive` reserved for upstream `@vercel/sandbox` parity).
+  - Raw-mode `-it` on `run`/`exec` (with `run -it --copy` defaulting to `--keep`), `guest-sandbox connect`, and `guest-sandbox-win32::console` in `guest-sandbox-cli`.
+- **Phase 2B (Opt-in live `--mount`, deferred post-`v0.1.0`):**
   - Opt-in `--mount <host>:<guest>[:ro|rw]` backed by macOS VirtioFS (`guest-sandbox-vz`), explicitly incompatible with `persistent: "processes"`, and failing fast with `--copy` guidance on Linux/Windows until their directory-share backends land.
 
 ## 9. Open Questions (Resolved for Phase 2A; Remaining for Phase 2B)

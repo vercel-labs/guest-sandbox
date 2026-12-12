@@ -1,8 +1,10 @@
 # RFC 0012: Credential Binding for Sandbox Egress
 
-- **Status:** stage-0 (draft)
+- **Status:** Stage 2 (Implemented)
 - **Date:** 2026-12-07
-- **Attached Specification:** [Sandbox Credential Binding (SCB) v0.1](../../specs/sandbox-credential-binding-v0.1.md)
+- **Updated:** 2026-12-12
+- **Canonical Specification:** [Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev) ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding)); local snapshot and conformance vectors in [`docs/specs/sandbox-credential-binding-v0.1.md`](../../specs/sandbox-credential-binding-v0.1.md) and [`docs/specs/conformance/v0.1/`](../../specs/conformance/v0.1/)
+- **Supersedes:** [RFC 0010: Authenticating Egress Proxy for Sandbox Network Policy](../stage-0/0010-authenticating-egress-proxy-for-sandbox-network-policy.md) (for credential injection and L7 grant binding; preserves RFC 0010's Stage A/B `guest-sandbox-net` substrate)
 
 ## Summary
 
@@ -14,10 +16,12 @@ the right enforcement floor, yet a real gap remains between raw HTTP header
 transforms and how developer tools, secret managers, and OAuth connectors
 actually work.
 
-This RFC proposes adopting the attached **Sandbox Credential Binding (SCB)
-v0.1** specification in `guest-sandbox` via a dedicated pure-Rust SCB engine
+This RFC specifies adopting the **Sandbox Credential Binding (SCB) v0.1**
+specification ([sandbox-credential-binding.labs.vercel.dev](https://sandbox-credential-binding.labs.vercel.dev),
+[`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding))
+in `guest-sandbox` via a dedicated pure-Rust SCB engine
 (`crates/guest-sandbox-scb`) paired with additive daemon, CLI, and client
-APIs—preserving 100% compatibility with `@vercel/sandbox` 5.x while hooking
+APIs, preserving 100% compatibility with `@vercel/sandbox` 5.x while hooking
 into `guest-sandbox-net`'s Stage B egress seam. Under SCB, a sandbox receives
 only opaque, high-entropy placeholders in its environment (or templated config
 files), while `guest-sandbox-scb` substitutes real secrets strictly inside
@@ -219,9 +223,11 @@ cleanly:
 ## Reference-level explanation
 
 All normative schema definitions, capability definitions, proxy rules, and
-conformance vectors live in
-[Sandbox Credential Binding (SCB) v0.1](../../specs/sandbox-credential-binding-v0.1.md).
-This section specifies the `guest-sandbox` implementation plan across
+conformance vectors live in the canonical
+[Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev)
+specification ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding),
+local snapshot in [`docs/specs/sandbox-credential-binding-v0.1.md`](../../specs/sandbox-credential-binding-v0.1.md)).
+This section specifies the shipped `guest-sandbox` implementation across
 `guest-sandbox-scb` (pure safe Rust SCB engine + HTTP/TLS proxy),
 `guest-sandbox-net` (in-process `smoltcp` integration), `guest-sandbox-core`,
 `guest-sandbox-daemon`, and `guest-sandbox-cli`.
@@ -301,15 +307,22 @@ To keep `guest-sandbox-scb` independently reusable across the in-process
 
 ### `guest-sandbox-core`, daemon, and CLI integration
 
-- **Additive HTTP routes on `guest-sandbox-daemon`:** Add sandbox-scoped grant
-  and profile routes (for example `PUT/GET/DELETE
-/v1/local/sandboxes/:id/grants` and optional create-time `grants` extension
-  field) without altering existing `/v2/sandboxes` or `/v3/sandboxes` schemas
-  expected by `@vercel/sandbox` 5.x.
+- **Additive HTTP routes on `guest-sandbox-daemon`:** Sandbox-scoped grant
+  routes (`PUT` and `GET /v1/local/sandboxes/{id}/grants`, plus
+  `DELETE /v1/local/sandboxes/{id}/grants/{grant_id}`) manage active grants
+  without altering existing `/v2/sandboxes` or `/v3/sandboxes` schemas expected
+  by `@vercel/sandbox` 5.x.
+- **CLI integration (`guest-sandbox-cli`):** `guest-sandbox run` and
+  `guest-sandbox create` accept `--grant <preset[=URI]>` (built-in presets for
+  `ai-gateway`, `anthropic`, `openai`, `github`) and `--grants-file <path>`,
+  while `guest-sandbox grants {ls, set, revoke}` inspects, applies, and revokes
+  grants on any running daemon (see
+  [RFC 0015](0015-developer-cli-and-interactive-sandboxes.md)).
 - **Guest environment & file rendering (`guest-sandbox-core`):** On grant
   admission, `guest-sandbox-core` mints compliant CSPRNG placeholders (honoring
   optional `placeholder_prefix`), merges `credentials[].env[]` placeholders
-  into the sandbox's default command environment, renders any optional
+  into the sandbox's default command environment (including interactive PTY
+  sessions via `state.scb.merged_env`), renders any optional
   `credentials[].files[]` via `WriteFiles` using ONLY the placeholder string,
   and never persists resolved secret values to `sandbox.json`, logs, or
   snapshot manifests.
@@ -416,6 +429,16 @@ packets are terminated.
   substitution.
 - **IETF WIMSE & SPIFFE:** Standardize orthogonal workload identity and token
   delegation that can mint short-lived tokens upstream of SCB grants.
+
+## Implementation status
+
+Shipped in `v0.1.0`:
+
+- **SCB engine (`crates/guest-sandbox-scb`):** Pure safe Rust (`#![forbid(unsafe_code)]`) implementation of `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, and `scb.query`, with constant-time placeholder lookup (`subtle`), `zeroize` secret custody, `GrantStore` tombstone tracking, shared IP blocklist enforcement, and all 21 conformance vectors (`SCB-01` through `SCB-21`) verified in `crates/guest-sandbox-scb/tests/conformance.rs`.
+- **In-process egress integration (`crates/guest-sandbox-net`):** Embeds `ScbProxy` directly over `smoltcp` for Stage B TLS interception, unified with `guest-sandbox-net`'s async per-sandbox CA and HTTP/1.1 parser hardening.
+- **Daemon & CLI (`crates/guest-sandbox-daemon`, `crates/guest-sandbox-cli`):** Exposes `/v1/local/sandboxes/{id}/grants` (`GET`, `PUT`, `DELETE`) and `/v1/local/sandboxes/{id}/grants/{grant_id}` (`DELETE`), inherits active grant placeholders into both non-interactive commands and interactive PTY sessions, enforces fail-closed zero-grant isolation on snapshot restore and `Sandbox.fork()`, and exposes `--grant`, `--grants-file`, and `guest-sandbox grants {ls, set, revoke}` in the CLI.
+- **Canonical external specification:** Published at [sandbox-credential-binding.labs.vercel.dev](https://sandbox-credential-binding.labs.vercel.dev) ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding)).
+- **Deferred post-`v0.1.0`:** `scb.path_template` and `scb.aws_sigv4` remain explicitly unsupported (`scb_unsupported`) until implemented in follow-up slices.
 
 ## Unresolved questions
 
