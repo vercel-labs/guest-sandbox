@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 use zeroize::{Zeroize as _, Zeroizing};
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NDJSON_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RUNTIME_CONFIG_BYTES: usize = 64 * 1024;
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);

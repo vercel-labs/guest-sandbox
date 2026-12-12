@@ -1328,9 +1328,17 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 skipped_symlinks,
             )?;
         } else if file_type.is_file() {
-            // Sanitize `.git/config` so host authentication extraheaders, credential helpers,
-            // and userinfo-bearing remote URLs are never copied into untrusted guest sandboxes.
-            if child_dst == Path::new(".git/config") {
+            // Sanitize `.git/config` (including worktree/submodule git configs) and skip
+            // `.git/config.worktree` so host authentication headers, credential helpers,
+            // includeIf paths, and userinfo-bearing remote URLs never enter guest sandboxes.
+            let is_git_config = file_name == "config"
+                && (child_dst == Path::new(".git/config")
+                    || child_dst.starts_with(Path::new(".git/modules"))
+                    || child_dst.starts_with(Path::new(".git/worktrees")));
+            if file_name == "config.worktree" {
+                continue;
+            }
+            if is_git_config {
                 let raw = std::fs::read_to_string(&child_src)
                     .with_context(|| format!("read git config {}", child_src.display()))?;
                 let sanitized = sanitize_git_config(&raw);
@@ -1349,26 +1357,30 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
     Ok(())
 }
 
-/// Strip credential-bearing directives (`extraHeader`, `credential.*`, `http.*`, `sshCommand`)
-/// and userinfo (`user:pass@` / `token@`) from remote URLs in `.git/config` before copying a
-/// repository's `.git` directory into a sandbox.
+/// Strip credential-bearing directives (`extraHeader`, `credential.*`, `http.*`, `sshCommand`,
+/// `include`/`includeIf`, `core.askPass`, `url.*.insteadOf`) and userinfo (`user:pass@` /
+/// `token@`) from remote URLs in `.git/config` before copying a repository's `.git` directory
+/// into a sandbox.
 fn sanitize_git_config(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut in_credential_section = false;
+    let mut in_excluded_section = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let header_lower = trimmed.to_ascii_lowercase();
-            in_credential_section = header_lower.starts_with("[credential")
+            in_excluded_section = header_lower.starts_with("[credential")
                 || header_lower.starts_with("[http ")
-                || header_lower == "[http]";
-            if !in_credential_section {
+                || header_lower == "[http]"
+                || header_lower.starts_with("[url ")
+                || header_lower.starts_with("[include")
+                || header_lower.starts_with("[sendemail");
+            if !in_excluded_section {
                 out.push_str(line);
                 out.push('\n');
             }
             continue;
         }
-        if in_credential_section {
+        if in_excluded_section {
             continue;
         }
         if let Some((key, val)) = trimmed.split_once('=') {
@@ -1378,6 +1390,8 @@ fn sanitize_git_config(raw: &str) -> String {
                 || key_lower.contains("password")
                 || key_lower.contains("token")
                 || key_lower.contains("sshcommand")
+                || key_lower.contains("askpass")
+                || key_lower.contains("proxy")
             {
                 continue;
             }
