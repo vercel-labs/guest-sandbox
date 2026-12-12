@@ -63,28 +63,23 @@ struct ProviderCapabilitiesSummary {
 
 /// Validate `-i` / `--interactive` and `-t` / `--tty` flag combinations.
 ///
-/// Phase 2A requires both `-i` and `-t` together (`-it`). Returns `Ok(true)` when
-/// interactive PTY mode is requested, `Ok(false)` for non-interactive mode.
+/// Either `-i` / `--interactive`, `-t` / `--tty`, or `-it` activates interactive PTY mode.
+/// Returns `Ok(true)` when interactive PTY mode is requested, `Ok(false)` for non-interactive mode.
 pub(crate) fn validate_interactive_flags(
     interactive: bool,
     tty: bool,
     command: &[String],
     subcommand: &str,
 ) -> anyhow::Result<bool> {
-    match (interactive, tty) {
-        (true, true) => Ok(true),
-        (true, false) | (false, true) => {
-            bail!("interactive PTY mode requires both -i and -t (-it)")
-        }
-        (false, false) => {
-            if command.is_empty() {
-                bail!(
-                    "`guest-sandbox {subcommand}` requires a command unless -it is specified (for example: `guest-sandbox {subcommand} -it`)"
-                );
-            }
-            Ok(false)
-        }
+    if interactive || tty {
+        return Ok(true);
     }
+    if command.is_empty() {
+        bail!(
+            "`guest-sandbox {subcommand}` requires a command unless -i / -it is specified (for example: `guest-sandbox {subcommand} -it`)"
+        );
+    }
+    Ok(false)
 }
 
 /// Fail fast when stdin or stdout is not attached to a terminal.
@@ -674,18 +669,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_interactive_flags_enforces_it_pairing_and_command_requirement() {
+    fn validate_interactive_flags_allows_i_or_t_and_requires_command_otherwise() {
         assert!(validate_interactive_flags(true, true, &[], "run").unwrap());
         assert!(validate_interactive_flags(true, true, &["sh".into()], "exec").unwrap());
+        assert!(validate_interactive_flags(true, false, &[], "run").unwrap());
+        assert!(validate_interactive_flags(true, false, &["sh".into()], "run").unwrap());
+        assert!(validate_interactive_flags(false, true, &["sh".into()], "exec").unwrap());
         assert!(!validate_interactive_flags(false, false, &["echo".into()], "run").unwrap());
-
-        let interactive_only_err =
-            validate_interactive_flags(true, false, &["sh".into()], "run").unwrap_err();
-        assert!(interactive_only_err.to_string().contains("-it"));
-
-        let tty_only_err =
-            validate_interactive_flags(false, true, &["sh".into()], "exec").unwrap_err();
-        assert!(tty_only_err.to_string().contains("-it"));
 
         let err_no_cmd = validate_interactive_flags(false, false, &[], "run").unwrap_err();
         assert!(err_no_cmd.to_string().contains("requires a command"));

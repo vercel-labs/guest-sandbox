@@ -3,67 +3,64 @@ title: CLI & Daemon Reference
 description: Commands, flags, and environment variables for guest-sandbox and guest-sandbox-daemon.
 ---
 
-Installing `guest-sandbox` provides two native binaries: `guest-sandbox` (host diagnostics, runtime cache, image unpacking, and grant management) and `guest-sandbox-daemon` (the HTTP daemon that owns microVM lifecycles).
+Installing `guest-sandbox` provides two native binaries: `guest-sandbox` (sandbox lifecycle, interactive PTY, host diagnostics, runtime cache, image management, and grant management) and `guest-sandbox-daemon` (the HTTP daemon that owns microVM lifecycles).
 
 ## `guest-sandbox`
 
-Global flag: `--offline` (env: `GUEST_SANDBOX_OFFLINE`) disables automatic GHCR downloads and requires pre-cached or explicit local files.
+Global flag: `--offline` (env: `GUEST_SANDBOX_OFFLINE`) disables automatic GHCR downloads and requires pre-cached or explicit local files. Run `guest-sandbox --version` to print the CLI version.
 
 ### `guest-sandbox run`
 
-Create a sandbox (auto-starting the per-user default daemon if needed), optionally copy a local directory or file into `/vercel/sandbox` (skipping `.git`, `node_modules`, `target`, `.next`, `.turbo`, `.venv`, and `__pycache__`, and refusing symlinks), install built-in or custom SCB v0.1 credential grants, and execute a command. Unnamed sandboxes are removed on exit unless `--keep` is passed; named sandboxes (`--name`) persist unless `--rm` is passed.
+Create a sandbox (auto-starting the per-user default daemon if needed), optionally copy a local directory or file into `/vercel/sandbox` using `.gitignore`-aware traversal (preserving `.git` by default unless `--no-git` is passed, and safely skipping/warning on symlinks), install built-in or custom SCB v0.1 credential grants, and execute a command or interactive PTY session (`-i` / `-it`). Non-interactive unnamed sandboxes are removed on exit unless `--keep` is passed; interactive `run -it --copy` unnamed sandboxes default to `--keep` unless `--rm` is passed; named sandboxes (`--name`) persist unless `--rm` is passed.
 
 ```bash
 guest-sandbox run --copy . --grant ai-gateway --allowed-domain registry.npmjs.org \
   -- npx -y your-coding-agent "summarize this repo"
-guest-sandbox run --name dev --copy . --grant anthropic=op://Private/Anthropic/api_key \
+guest-sandbox run -it --copy . --grant anthropic=op://Private/Anthropic/api_key
+guest-sandbox run --name dev --copy . --no-git --grant github \
   -- bash -lc "npm test"
 ```
 
-Common flags: `--copy <PATH>`, `--grant <PRESET[=URI]>`, `--grants-file <PATH>`, `--allowed-domain <HOST>`, `--network-policy <allow-all|deny-all|allow-list>`, `-e <KEY=VALUE>`, `-p <PORT>`, `--cwd <PATH>`, `--image <REF>`, `--name <NAME>`, `--rm`, `--keep`, `--timeout-secs <N>`.
+Common flags: `--copy <PATH>`, `--no-git`, `-i` / `--interactive`, `-t` / `--tty`, `--grant <PRESET[=URI]>`, `--grants-file <PATH>`, `--allowed-domain <HOST>`, `--network-policy <allow-all|deny-all|allow-list>`, `-e <KEY=VALUE>`, `-p <PORT>`, `--cwd <PATH>`, `--image <REF>`, `--name <NAME>`, `--rm`, `--keep`, `--timeout-secs <N>`.
 
-### `guest-sandbox create`, `ls`, `exec`, `cp`, `snapshot`, `stop`, `rm`
+### `guest-sandbox create`, `ls`, `exec`, `connect`, `cp`, `snapshot`, `stop`, `rm`
 
 Manage sandboxes on the auto-managed default daemon (or pass `--runtime-config` / `--endpoint` + `--token` to target a private daemon).
 
 ```bash
-guest-sandbox create --name dev -p 3000 --persistent
+guest-sandbox create --name dev -p 3000 --persistent --grant ai-gateway
 guest-sandbox ls
 guest-sandbox exec dev -- node -v
+guest-sandbox exec -it dev
+guest-sandbox connect dev
 guest-sandbox cp ./README.md dev:README.md
 guest-sandbox cp dev:README.md ./README.out.md
-guest-sandbox snapshot dev
-guest-sandbox snapshots ls
+guest-sandbox snapshot create dev
+guest-sandbox snapshot ls
+guest-sandbox snapshot rm "$SNAPSHOT_ID"
 guest-sandbox stop dev
 guest-sandbox rm dev
 ```
 
 ### `guest-sandbox daemon` and `guest-sandbox env`
 
-Control the per-user default daemon or export its loopback endpoint and bearer token into your shell.
+Control the per-user default daemon or export its loopback endpoint and bearer token into your shell (`--shell sh`, `fish`, or `powershell`).
 
 ```bash
 guest-sandbox daemon start
 guest-sandbox daemon status
 eval "$(guest-sandbox env)"
+guest-sandbox env --shell fish | source
 guest-sandbox daemon stop
 ```
 
 ### `guest-sandbox doctor`
 
-Check host virtualization readiness, storage clone support, and cached runtime artifacts.
+Check host virtualization readiness, provider capabilities (`providerFeatures` and `vmmVersion` in `--json`), storage clone support, and cached runtime artifacts without triggering network pulls.
 
 ```bash
 guest-sandbox doctor
 guest-sandbox doctor --json
-```
-
-### `guest-sandbox capabilities`
-
-Query the active host hypervisor's advertised capabilities.
-
-```bash
-guest-sandbox capabilities
 ```
 
 ### `guest-sandbox runtime`
@@ -79,9 +76,13 @@ guest-sandbox runtime status
 
 ### `guest-sandbox image`
 
-Unpack ordered OCI tar layers into a pure ext4 root filesystem image using an air-gapped microVM, or validate an existing ext4 image.
+Pull, list, remove, unpack, or validate pure-OCI ext4 root filesystem images.
 
 ```bash
+guest-sandbox image pull alpine:3.21
+guest-sandbox image ls
+guest-sandbox image rm alpine:3.21
+
 guest-sandbox image unpack \
   --layer ./layer-0.tar \
   --layer ./layer-1.tar \
@@ -93,17 +94,17 @@ guest-sandbox image check --image ./rootfs.ext4
 
 ### `guest-sandbox grants`
 
-Inspect, apply, or revoke SCB v0.1 credential-binding grants on a running daemon. Pass `--runtime-config <path/to/runtime.json>` (or `--endpoint` and `--token`).
+Inspect, apply, or revoke SCB v0.1 credential-binding grants on the default daemon (or pass `--runtime-config <path/to/runtime.json>` / `--endpoint` + `--token`).
 
 ```bash
-guest-sandbox grants list "$SANDBOX_ID" --runtime-config ~/.guest-sandbox/dev/runtime.json
-guest-sandbox grants set "$SANDBOX_ID" --file ./grants.json --runtime-config ~/.guest-sandbox/dev/runtime.json
-guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway --runtime-config ~/.guest-sandbox/dev/runtime.json
+guest-sandbox grants ls "$SANDBOX_ID"
+guest-sandbox grants set "$SANDBOX_ID" --file ./grants.json
+guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway
 ```
 
 ## `guest-sandbox-daemon`
 
-Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v3/sandboxes`, `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants` on host loopback.
+Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v3/sandboxes`, `/v2/sandboxes`, `/v1/local/sandboxes/{id}/grants`, `/v1/local/sandboxes/{id}/pty`, and `/v1/local/shutdown` on host loopback.
 
 ```bash
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev

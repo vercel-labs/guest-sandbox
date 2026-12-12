@@ -1,16 +1,17 @@
-//! High-level developer CLI commands (`daemon`, `env`, `create`, `list`/`ls`, `exec`, `stop`,
-//! `rm`, `cp`, `snapshot`, `snapshots`) backed by `guest-sandbox-daemon` (RFC 0015 Phase 1).
+//! High-level developer CLI commands (`daemon`, `env`, `create`, `ls`, `exec`, `connect`,
+//! `stop`, `rm`, `cp`, `snapshot`) backed by `guest-sandbox-daemon` (RFC 0015 Phase 1).
 
 use crate::{
     daemon_client::{
         default_daemon_instance_dir, ensure_default_daemon, read_owner_record, request_json,
-        request_raw, request_raw_with_timeout, resolve_existing_daemon, resolve_or_start_daemon,
+        request_ndjson_stream, request_raw, resolve_existing_daemon, resolve_or_start_daemon,
         runtime_config_path, stop_default_daemon, validate_path_segment, verify_owned_daemon,
         DaemonConnection, DaemonTargetArgs,
     },
     pty_client::{
         attach_interactive_tty, ensure_stdio_is_tty, validate_interactive_flags, PtyAttachOptions,
     },
+    run_cmd::compile_cli_grants_and_domains,
 };
 use anyhow::{bail, Context};
 use bytes::Bytes;
@@ -121,7 +122,7 @@ pub(crate) enum DaemonCommand {
     /// Ensure the per-user default daemon is running.
     Start {
         /// Start in `--in-memory` mode (no VMs; for SDK/CLI testing).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         in_memory: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -137,6 +138,24 @@ pub(crate) enum DaemonCommand {
     Stop,
 }
 
+/// Shell syntax for `guest-sandbox env`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum EnvShellArg {
+    Sh,
+    Fish,
+    Powershell,
+}
+
+impl EnvShellArg {
+    fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::Powershell
+        } else {
+            Self::Sh
+        }
+    }
+}
+
 /// `guest-sandbox env` arguments.
 #[derive(Args, Debug)]
 pub(crate) struct EnvArgs {
@@ -145,6 +164,9 @@ pub(crate) struct EnvArgs {
     /// Start the default daemon if it is not already running.
     #[arg(long)]
     pub(crate) start: bool,
+    /// Output shell syntax (`sh`, `fish`, or `powershell`; defaults to `powershell` on Windows and `sh` on Unix).
+    #[arg(long, value_enum)]
+    pub(crate) shell: Option<EnvShellArg>,
 }
 
 /// Network policy preset for `create`.
@@ -190,6 +212,13 @@ pub(crate) struct CreateArgs {
     /// Persist live guest processes across stops (`persistent: "processes"`).
     #[arg(long, conflicts_with = "persistent")]
     pub(crate) persistent_processes: bool,
+    /// Bind a built-in SCB credential preset (`ai-gateway`, `anthropic`, `openai`, `github`),
+    /// optionally overriding its secret source (`<preset>=env://VAR` or `<preset>=op://...`).
+    #[arg(long = "grant", value_name = "PRESET[=URI]")]
+    pub(crate) grants: Vec<String>,
+    /// Path to a custom SCB v0.1 authoring grants JSON array file.
+    #[arg(long = "grants-file", value_name = "PATH")]
+    pub(crate) grants_file: Option<PathBuf>,
     /// Network policy mode (`allow-all`, `deny-all`, `allow-list`).
     #[arg(long, value_enum)]
     pub(crate) network_policy: Option<NetworkPolicyArg>,
@@ -227,13 +256,13 @@ pub(crate) struct ExecArgs {
     /// Command timeout in seconds.
     #[arg(long)]
     pub(crate) timeout_secs: Option<u64>,
-    /// Keep stdin open for interactive PTY mode (requires `-t` / `--tty`).
+    /// Keep stdin open for interactive PTY mode.
     #[arg(short = 'i', long = "interactive")]
     pub(crate) interactive: bool,
-    /// Allocate a pseudo-TTY for interactive mode (requires `-i` / `--interactive`).
+    /// Allocate a pseudo-TTY for interactive mode.
     #[arg(short = 't', long = "tty")]
     pub(crate) tty: bool,
-    /// Command and arguments to execute (optional with `-it`, which launches a login shell).
+    /// Command and arguments to execute (optional with `-i` / `-it`, which launches a login shell).
     #[arg(last = true)]
     pub(crate) command: Vec<String>,
 }
@@ -279,33 +308,27 @@ pub(crate) struct CpArgs {
     pub(crate) dst: String,
 }
 
-/// `guest-sandbox snapshot` arguments.
+/// `guest-sandbox snapshot` arguments (`create`, `ls`/`list`, `rm`).
 #[derive(Args, Debug)]
-pub(crate) struct SnapshotCreateArgs {
-    #[command(flatten)]
-    pub(crate) target: DaemonTargetArgs,
-    /// Sandbox ID or name to snapshot.
-    pub(crate) sandbox: String,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-/// `guest-sandbox snapshots` arguments.
-#[derive(Args, Debug)]
-pub(crate) struct SnapshotsArgs {
+pub(crate) struct SnapshotArgs {
     #[command(flatten)]
     pub(crate) target: DaemonTargetArgs,
     #[command(subcommand)]
-    pub(crate) command: Option<SnapshotsCommand>,
-    /// Emit machine-readable JSON output (when listing).
-    #[arg(long)]
-    pub(crate) json: bool,
+    pub(crate) command: SnapshotCommand,
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum SnapshotsCommand {
+pub(crate) enum SnapshotCommand {
+    /// Create a snapshot of an existing sandbox.
+    Create {
+        /// Sandbox ID or name to snapshot.
+        sandbox: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List snapshots.
+    #[command(alias = "list")]
     Ls {
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -396,19 +419,81 @@ pub(crate) async fn run_env(args: EnvArgs, offline: bool) -> anyhow::Result<()> 
             "default daemon is not running; run `guest-sandbox daemon start` or pass `--start`",
         )?
     };
-    println!(
-        "export GUEST_SANDBOX_ENDPOINT={}",
-        shell_quote(&conn.endpoint_url())
+    let shell = args.shell.unwrap_or_else(EnvShellArg::platform_default);
+    print!(
+        "{}",
+        render_env_exports(
+            shell,
+            &conn.endpoint_url(),
+            conn.token.as_deref().map(String::as_str),
+        )
     );
-    if let Some(token) = &conn.token {
-        println!("export GUEST_SANDBOX_TOKEN={}", shell_quote(token.as_str()));
-    }
     Ok(())
+}
+
+fn render_env_exports(shell: EnvShellArg, endpoint: &str, token: Option<&str>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match shell {
+        EnvShellArg::Sh => {
+            let _ = writeln!(
+                out,
+                "export GUEST_SANDBOX_ENDPOINT={}",
+                shell_quote(endpoint)
+            );
+            if let Some(tok) = token {
+                let _ = writeln!(out, "export GUEST_SANDBOX_TOKEN={}", shell_quote(tok));
+            }
+        }
+        EnvShellArg::Fish => {
+            let _ = writeln!(
+                out,
+                "set -gx GUEST_SANDBOX_ENDPOINT {}",
+                shell_quote(endpoint)
+            );
+            if let Some(tok) = token {
+                let _ = writeln!(out, "set -gx GUEST_SANDBOX_TOKEN {}", shell_quote(tok));
+            }
+        }
+        EnvShellArg::Powershell => {
+            let _ = writeln!(
+                out,
+                "$env:GUEST_SANDBOX_ENDPOINT = {}",
+                powershell_quote(endpoint)
+            );
+            if let Some(tok) = token {
+                let _ = writeln!(out, "$env:GUEST_SANDBOX_TOKEN = {}", powershell_quote(tok));
+            }
+        }
+    }
+    out
 }
 
 pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Result<()> {
     let conn = resolve_or_start_daemon(&args.target, offline).await?;
-    let body = build_create_payload(&args)?;
+    let (all_grants, allowed_domains) = compile_cli_grants_and_domains(
+        &args.grants,
+        args.grants_file.as_deref(),
+        args.timeout_secs,
+        args.network_policy,
+        &args.allowed_domains,
+    )?;
+    let env = parse_env_pairs(&args.env)?;
+    let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
+    let body = build_create_payload_from_parts(&CreateOptions {
+        name: args.name.clone(),
+        image: args.image.clone(),
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
+        timeout_secs: args.timeout_secs,
+        ports: args.ports.clone(),
+        env,
+        snapshot: args.snapshot.clone(),
+        persistent: args.persistent,
+        persistent_processes: args.persistent_processes,
+        network_policy,
+    });
     let resp = request_json(
         &conn,
         Method::POST,
@@ -416,11 +501,21 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
         Some(Bytes::from(body.to_string())),
     )
     .await?;
+    let parsed: SdkCreateSandboxResponse =
+        serde_json::from_value(resp.clone()).context("parse create sandbox response")?;
+    if !all_grants.is_empty() {
+        let grants_path = format!(
+            "/v1/local/sandboxes/{}/grants",
+            parsed.sandbox.current_session_id
+        );
+        let payload = serde_json::to_vec(&all_grants).context("serialize SCB grants")?;
+        let _ = request_json(&conn, Method::PUT, &grants_path, Some(Bytes::from(payload)))
+            .await
+            .context("install SCB credential grants")?;
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
-        let parsed: SdkCreateSandboxResponse =
-            serde_json::from_value(resp).context("parse create sandbox response")?;
         println!("{}", parsed.sandbox.name);
     }
     Ok(())
@@ -560,7 +655,8 @@ pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i3
     );
 
     let path = format!("/v2/sandboxes/sessions/{session_id}/cmd");
-    let raw = request_raw_with_timeout(
+    let mut emitter = NdjsonCommandEmitter::new();
+    request_ndjson_stream(
         &conn,
         Method::POST,
         &path,
@@ -568,10 +664,14 @@ pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i3
         Some("application/json"),
         &[],
         transport_timeout,
+        |line| {
+            emitter.handle_line(line);
+            Ok(())
+        },
     )
     .await?;
 
-    emit_ndjson_command_output(&raw)
+    emitter.finish()
 }
 
 pub(crate) async fn run_connect(args: ConnectArgs, offline: bool) -> anyhow::Result<i32> {
@@ -648,33 +748,26 @@ pub(crate) async fn run_cp(args: CpArgs, offline: bool) -> anyhow::Result<()> {
     }
 }
 
-pub(crate) async fn run_snapshot_create(
-    args: SnapshotCreateArgs,
-    offline: bool,
-) -> anyhow::Result<()> {
-    let conn = resolve_or_start_daemon(&args.target, offline).await?;
-    let session_id = resolve_session_id(&conn, &args.sandbox).await?;
-    let path = format!("/v2/sandboxes/sessions/{session_id}/snapshot");
-    let resp = request_json(&conn, Method::POST, &path, Some(Bytes::from_static(b"{}"))).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-    } else {
-        let parsed: SdkCreateSnapshotResponse =
-            serde_json::from_value(resp).context("parse create snapshot response")?;
-        println!("{}", parsed.snapshot.id);
-    }
-    Ok(())
-}
-
-pub(crate) async fn run_snapshots(args: SnapshotsArgs, offline: bool) -> anyhow::Result<()> {
+pub(crate) async fn run_snapshot(args: SnapshotArgs, offline: bool) -> anyhow::Result<()> {
     match args.command {
-        None | Some(SnapshotsCommand::Ls { .. }) => {
-            let json_out = match args.command {
-                Some(SnapshotsCommand::Ls { json }) => json || args.json,
-                _ => args.json,
-            };
+        SnapshotCommand::Create { sandbox, json } => {
+            let conn = resolve_or_start_daemon(&args.target, offline).await?;
+            let session_id = resolve_session_id(&conn, &sandbox).await?;
+            let path = format!("/v2/sandboxes/sessions/{session_id}/snapshot");
+            let resp =
+                request_json(&conn, Method::POST, &path, Some(Bytes::from_static(b"{}"))).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                let parsed: SdkCreateSnapshotResponse =
+                    serde_json::from_value(resp).context("parse create snapshot response")?;
+                println!("{}", parsed.snapshot.id);
+            }
+            Ok(())
+        }
+        SnapshotCommand::Ls { json } => {
             let Some(conn) = resolve_existing_daemon(&args.target).await? else {
-                if json_out {
+                if json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({ "snapshots": [] }))?
@@ -685,7 +778,7 @@ pub(crate) async fn run_snapshots(args: SnapshotsArgs, offline: bool) -> anyhow:
                 return Ok(());
             };
             let resp = request_json(&conn, Method::GET, "/v2/sandboxes/snapshots", None).await?;
-            if json_out {
+            if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 return Ok(());
             }
@@ -702,7 +795,7 @@ pub(crate) async fn run_snapshots(args: SnapshotsArgs, offline: bool) -> anyhow:
             }
             Ok(())
         }
-        Some(SnapshotsCommand::Rm { snapshot_id }) => {
+        SnapshotCommand::Rm { snapshot_id } => {
             let conn = resolve_or_start_daemon(&args.target, offline).await?;
             validate_path_segment(&snapshot_id, "snapshot_id")?;
             let path = format!("/v2/sandboxes/snapshots/{snapshot_id}");
@@ -726,24 +819,6 @@ pub(crate) async fn resolve_session_id(
         }
     }
     Ok(sandbox_ref.to_owned())
-}
-
-fn build_create_payload(args: &CreateArgs) -> anyhow::Result<Value> {
-    let env = parse_env_pairs(&args.env)?;
-    let network_policy = build_network_policy_json(args.network_policy, &args.allowed_domains)?;
-    Ok(build_create_payload_from_parts(&CreateOptions {
-        name: args.name.clone(),
-        image: args.image.clone(),
-        vcpus: args.vcpus,
-        memory_mib: args.memory_mib,
-        timeout_secs: args.timeout_secs,
-        ports: args.ports.clone(),
-        env,
-        snapshot: args.snapshot.clone(),
-        persistent: args.persistent,
-        persistent_processes: args.persistent_processes,
-        network_policy,
-    }))
 }
 
 pub(crate) fn build_create_payload_from_parts(opts: &CreateOptions) -> Value {
@@ -844,20 +919,39 @@ pub(crate) fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
     Some((left, right))
 }
 
-pub(crate) fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
-    let text = String::from_utf8_lossy(raw);
-    let mut exit_code: Option<i32> = None;
-    let mut stream_error: Option<String> = None;
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
+pub(crate) struct NdjsonCommandEmitter {
+    exit_code: Option<i32>,
+    stream_error: Option<String>,
+}
 
-    for line in text.lines() {
+impl NdjsonCommandEmitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            exit_code: None,
+            stream_error: None,
+        }
+    }
+
+    pub(crate) fn handle_line(&mut self, line: &str) {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        self.handle_line_to(line, &mut stdout, &mut stderr);
+        let _ = stdout.flush();
+        let _ = stderr.flush();
+    }
+
+    fn handle_line_to<WOut: io::Write, WErr: io::Write>(
+        &mut self,
+        line: &str,
+        stdout: &mut WOut,
+        stderr: &mut WErr,
+    ) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return;
         };
         if let Some(stream) = value.get("stream").and_then(Value::as_str) {
             match stream {
@@ -881,7 +975,7 @@ pub(crate) fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
                                 .or_else(|| d.as_str())
                         })
                         .unwrap_or("command output stream reported an error");
-                    stream_error = Some(msg.to_owned());
+                    self.stream_error = Some(msg.to_owned());
                 }
                 _ => {}
             }
@@ -892,22 +986,22 @@ pub(crate) fn emit_ndjson_command_output(raw: &[u8]) -> anyhow::Result<i32> {
             .and_then(Value::as_i64)
             .or_else(|| value.get("exitCode").and_then(Value::as_i64))
         {
-            exit_code = i32::try_from(code).ok();
+            self.exit_code = i32::try_from(code).ok();
         }
     }
-    let _ = stdout.flush();
-    let _ = stderr.flush();
-    if let Some(err) = stream_error {
-        bail!("{err}");
+
+    pub(crate) fn finish(self) -> anyhow::Result<i32> {
+        if let Some(err) = self.stream_error {
+            bail!("{err}");
+        }
+        Ok(self.exit_code.unwrap_or(0))
     }
-    Ok(exit_code.unwrap_or(0))
 }
 
-/// Directory names skipped by default during `guest-sandbox run --copy <dir>` so
-/// real JS/TS/Rust/Python repositories stay well under daemon archive limits and avoid
-/// vendored symlink trees like `node_modules/.bin`.
+/// Directory names skipped as a fallback when a copied workspace has no `.gitignore`
+/// (or when generated build trees are not ignored) so uploads stay well under daemon
+/// archive limits. `.git` is handled separately via `include_git`.
 const WORKSPACE_COPY_SKIP_DIRS: &[&str] = &[
-    ".git",
     "node_modules",
     "target",
     ".next",
@@ -916,13 +1010,29 @@ const WORKSPACE_COPY_SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+#[derive(Clone, Copy, Debug)]
+struct UploadWalkOptions {
+    workspace_copy: bool,
+    include_git: bool,
+}
+
 pub(crate) async fn upload_path(
     conn: &DaemonConnection,
     session_id: &str,
     local_path: &Path,
     remote_path: &str,
 ) -> anyhow::Result<()> {
-    upload_path_with_options(conn, session_id, local_path, remote_path, false).await
+    upload_path_with_options(
+        conn,
+        session_id,
+        local_path,
+        remote_path,
+        UploadWalkOptions {
+            workspace_copy: false,
+            include_git: true,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn upload_workspace_copy(
@@ -930,6 +1040,7 @@ pub(crate) async fn upload_workspace_copy(
     session_id: &str,
     local_path: &Path,
     target_dir: &str,
+    include_git: bool,
 ) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(local_path)
         .with_context(|| format!("stat --copy path {}", local_path.display()))?;
@@ -948,7 +1059,17 @@ pub(crate) async fn upload_workspace_copy(
     } else {
         target_dir.to_owned()
     };
-    upload_path_with_options(conn, session_id, local_path, &remote_path, true).await
+    upload_path_with_options(
+        conn,
+        session_id,
+        local_path,
+        &remote_path,
+        UploadWalkOptions {
+            workspace_copy: true,
+            include_git,
+        },
+    )
+    .await
 }
 
 async fn upload_path_with_options(
@@ -956,7 +1077,7 @@ async fn upload_path_with_options(
     session_id: &str,
     local_path: &Path,
     remote_path: &str,
-    skip_generated_dirs: bool,
+    walk_opts: UploadWalkOptions,
 ) -> anyhow::Result<()> {
     let cwd = if remote_path.starts_with('/') {
         "/".to_owned()
@@ -966,7 +1087,7 @@ async fn upload_path_with_options(
     let local_owned = local_path.to_path_buf();
     let remote_owned = remote_path.to_owned();
     let tar_gz = tokio::task::spawn_blocking(move || {
-        build_upload_tar_gz(&local_owned, &remote_owned, skip_generated_dirs)
+        build_upload_tar_gz(&local_owned, &remote_owned, walk_opts)
     })
     .await
     .context("upload archive task panicked")??;
@@ -1000,7 +1121,7 @@ pub(crate) async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &st
 fn build_upload_tar_gz(
     local_path: &Path,
     remote_path: &str,
-    skip_generated_dirs: bool,
+    walk_opts: UploadWalkOptions,
 ) -> anyhow::Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local path {}", local_path.display()))?;
@@ -1023,12 +1144,16 @@ fn build_upload_tar_gz(
             tar.append_path_with_name(local_path, rel_remote)
                 .with_context(|| format!("archive file {}", local_path.display()))?;
         } else if meta.is_dir() {
-            append_dir_no_symlinks(
-                &mut tar,
-                local_path,
-                Path::new(rel_remote),
-                skip_generated_dirs,
-            )?;
+            if walk_opts.workspace_copy {
+                append_workspace_dir(
+                    &mut tar,
+                    local_path,
+                    Path::new(rel_remote),
+                    walk_opts.include_git,
+                )?;
+            } else {
+                append_dir_no_symlinks(&mut tar, local_path, Path::new(rel_remote))?;
+            }
         } else {
             bail!("unsupported local file type: {}", local_path.display());
         }
@@ -1037,13 +1162,140 @@ fn build_upload_tar_gz(
     encoder.finish().context("finish gzip stream")
 }
 
-/// Recursively archive `src_dir` into `tar` under `dst_prefix`, refusing any symlink
-/// entries so a malicious tree cannot exfiltrate host files outside `src_dir`.
-fn append_dir_no_symlinks<W: io::Write>(
+/// `.gitignore`-aware directory archival for `guest-sandbox run --copy`.
+///
+/// - Respects `.gitignore`, `.ignore`, and git exclude files (`ignore::WalkBuilder`).
+/// - Preserves `.git` by default so `git status`/`git diff` work inside the sandbox
+///   (unless `--no-git` is passed).
+/// - Skips fallback heavy generated directories (`node_modules`, `target`, etc.).
+/// - Safely skips and warns on symlinks (including out-of-tree symlinks) rather than
+///   aborting the entire workspace upload or exfiltrating host files outside `src_dir`.
+#[allow(clippy::too_many_lines)]
+fn append_workspace_dir<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     dst_prefix: &Path,
-    skip_generated_dirs: bool,
+    include_git: bool,
+) -> anyhow::Result<()> {
+    let canonical_root = std::fs::canonicalize(src_dir)
+        .with_context(|| format!("canonicalize workspace root {}", src_dir.display()))?;
+
+    let mut builder = ignore::WalkBuilder::new(src_dir);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .ignore(true)
+        .parents(true)
+        .require_git(false);
+
+    let root_owned = src_dir.to_path_buf();
+    builder.filter_entry(move |entry| {
+        if entry.path() == root_owned {
+            return true;
+        }
+        let Some(name) = entry.file_name().to_str() else {
+            return true;
+        };
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            if name == ".git" {
+                return false;
+            }
+            if WORKSPACE_COPY_SKIP_DIRS.contains(&name) {
+                return false;
+            }
+        }
+        true
+    });
+
+    let mut skipped_symlinks = Vec::new();
+    for result in builder.build() {
+        let entry = result.with_context(|| format!("walk workspace {}", src_dir.display()))?;
+        let path = entry.path();
+        if path == src_dir {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(src_dir) else {
+            continue;
+        };
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            let reason = match std::fs::canonicalize(path) {
+                Ok(target) if !target.starts_with(&canonical_root) => {
+                    format!("{} (points outside workspace)", rel.display())
+                }
+                Ok(_) => format!("{} (symlink)", rel.display()),
+                Err(_) => format!("{} (dangling symlink)", rel.display()),
+            };
+            skipped_symlinks.push(reason);
+            continue;
+        }
+        let dst = dst_prefix.join(rel);
+        if file_type.is_dir() {
+            tar.append_dir(&dst, path)
+                .with_context(|| format!("archive dir {}", path.display()))?;
+        } else if file_type.is_file() {
+            tar.append_path_with_name(path, &dst)
+                .with_context(|| format!("archive file {}", path.display()))?;
+        }
+    }
+
+    if include_git {
+        let git_dir = src_dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&git_dir) {
+            if meta.is_dir() {
+                let git_dst = dst_prefix.join(".git");
+                tar.append_dir(&git_dst, &git_dir)
+                    .with_context(|| format!("archive dir {}", git_dir.display()))?;
+                append_git_dir_skipping_symlinks(
+                    tar,
+                    &git_dir,
+                    &git_dst,
+                    &canonical_root,
+                    &mut skipped_symlinks,
+                )?;
+            } else if meta.is_file() {
+                // Git worktree `.git` file (points to host gitdir outside the workspace).
+                // Skip rather than copying a broken host path into the guest.
+                skipped_symlinks.push(".git (worktree gitfile)".to_owned());
+            }
+        }
+    }
+
+    if !skipped_symlinks.is_empty() {
+        let preview: Vec<&str> = skipped_symlinks
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let extra = skipped_symlinks.len().saturating_sub(preview.len());
+        if extra > 0 {
+            eprintln!(
+                "warning: skipped {} symlink(s) during --copy: {}, ... (+{extra} more)",
+                skipped_symlinks.len(),
+                preview.join(", ")
+            );
+        } else {
+            eprintln!(
+                "warning: skipped {} symlink(s) during --copy: {}",
+                skipped_symlinks.len(),
+                preview.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn append_git_dir_skipping_symlinks<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    dst_prefix: &Path,
+    canonical_root: &Path,
+    skipped_symlinks: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(src_dir)
         .with_context(|| format!("read directory {}", src_dir.display()))?
@@ -1053,14 +1305,51 @@ fn append_dir_no_symlinks<W: io::Write>(
         let file_type = entry
             .file_type()
             .with_context(|| format!("inspect entry {}", entry.path().display()))?;
-        if skip_generated_dirs
-            && file_type.is_dir()
-            && file_name
-                .to_str()
-                .is_some_and(|n| WORKSPACE_COPY_SKIP_DIRS.contains(&n))
-        {
+        let child_src = entry.path();
+        if file_type.is_symlink() {
+            let reason = match std::fs::canonicalize(&child_src) {
+                Ok(target) if !target.starts_with(canonical_root) => {
+                    format!("{} (points outside workspace)", child_src.display())
+                }
+                _ => format!("{} (symlink)", child_src.display()),
+            };
+            skipped_symlinks.push(reason);
             continue;
         }
+        let child_dst = dst_prefix.join(&file_name);
+        if file_type.is_dir() {
+            tar.append_dir(&child_dst, &child_src)
+                .with_context(|| format!("archive dir {}", child_src.display()))?;
+            append_git_dir_skipping_symlinks(
+                tar,
+                &child_src,
+                &child_dst,
+                canonical_root,
+                skipped_symlinks,
+            )?;
+        } else if file_type.is_file() {
+            tar.append_path_with_name(&child_src, &child_dst)
+                .with_context(|| format!("archive file {}", child_src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively archive `src_dir` into `tar` under `dst_prefix` for explicit `cp`, refusing
+/// any symlink entries so a malicious tree cannot exfiltrate host files outside `src_dir`.
+fn append_dir_no_symlinks<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    dst_prefix: &Path,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(src_dir)
+        .with_context(|| format!("read directory {}", src_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("read entry in {}", src_dir.display()))?;
+        let file_name = entry.file_name();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect entry {}", entry.path().display()))?;
         if file_type.is_symlink() {
             bail!(
                 "refusing to upload symlink {} inside {}",
@@ -1073,7 +1362,7 @@ fn append_dir_no_symlinks<W: io::Write>(
         if file_type.is_dir() {
             tar.append_dir(&child_dst, &child_src)
                 .with_context(|| format!("archive dir {}", child_src.display()))?;
-            append_dir_no_symlinks(tar, &child_src, &child_dst, skip_generated_dirs)?;
+            append_dir_no_symlinks(tar, &child_src, &child_dst)?;
         } else if file_type.is_file() {
             tar.append_path_with_name(&child_src, &child_dst)
                 .with_context(|| format!("archive file {}", child_src.display()))?;
@@ -1119,9 +1408,30 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::read::GzDecoder;
+    use std::collections::BTreeSet;
+
+    fn extract_tar_gz_paths(bytes: &[u8]) -> BTreeSet<String> {
+        let mut archive = tar::Archive::new(GzDecoder::new(bytes));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
 
     #[test]
     fn parses_remote_specs_without_confusing_windows_drive_letters() {
@@ -1168,11 +1478,153 @@ mod tests {
     }
 
     #[test]
-    fn shell_quote_handles_safe_and_special_characters() {
+    fn shell_quote_and_render_env_exports_handle_sh_fish_and_powershell() {
         assert_eq!(
             shell_quote("http://127.0.0.1:4321"),
             "http://127.0.0.1:4321"
         );
         assert_eq!(shell_quote("tok'en with space"), "'tok'\\''en with space'");
+
+        let sh = render_env_exports(EnvShellArg::Sh, "http://127.0.0.1:4321", Some("tok'1"));
+        assert_eq!(
+            sh,
+            "export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:4321\nexport GUEST_SANDBOX_TOKEN='tok'\\''1'\n"
+        );
+
+        let fish = render_env_exports(EnvShellArg::Fish, "http://127.0.0.1:4321", Some("tok1"));
+        assert_eq!(
+            fish,
+            "set -gx GUEST_SANDBOX_ENDPOINT http://127.0.0.1:4321\nset -gx GUEST_SANDBOX_TOKEN tok1\n"
+        );
+
+        let ps = render_env_exports(
+            EnvShellArg::Powershell,
+            "http://127.0.0.1:4321",
+            Some("tok'1"),
+        );
+        assert_eq!(
+            ps,
+            "$env:GUEST_SANDBOX_ENDPOINT = 'http://127.0.0.1:4321'\n$env:GUEST_SANDBOX_TOKEN = 'tok''1'\n"
+        );
+    }
+
+    #[test]
+    fn ndjson_command_emitter_streams_stdout_stderr_and_exit_code() {
+        let mut emitter = NdjsonCommandEmitter::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        emitter.handle_line_to(r#"{"stream":"stdout","data":"hello "}"#, &mut out, &mut err);
+        emitter.handle_line_to(r#"{"stream":"stderr","data":"warn\n"}"#, &mut out, &mut err);
+        emitter.handle_line_to(
+            r#"{"stream":"stdout","data":"world\n"}"#,
+            &mut out,
+            &mut err,
+        );
+        emitter.handle_line_to(r#"{"command":{"exitCode":42}}"#, &mut out, &mut err);
+        assert_eq!(String::from_utf8(out).unwrap(), "hello world\n");
+        assert_eq!(String::from_utf8(err).unwrap(), "warn\n");
+        assert_eq!(emitter.finish().unwrap(), 42);
+    }
+
+    #[test]
+    fn ndjson_command_emitter_surfaces_stream_errors() {
+        let mut emitter = NdjsonCommandEmitter::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        emitter.handle_line_to(
+            r#"{"stream":"error","data":{"message":"sandbox timed out"}}"#,
+            &mut out,
+            &mut err,
+        );
+        let failure = emitter.finish().unwrap_err().to_string();
+        assert!(failure.contains("sandbox timed out"), "{failure}");
+    }
+
+    #[test]
+    fn workspace_copy_respects_gitignore_preserves_git_and_honors_no_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+        std::fs::write(root.join(".gitignore"), b"dist/\n*.log\n").unwrap();
+        std::fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(root.join("dist/bundle.js"), b"ignored").unwrap();
+        std::fs::write(root.join("debug.log"), b"ignored").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), b"skipped").unwrap();
+
+        let with_git = build_upload_tar_gz(
+            &root,
+            "/vercel/sandbox",
+            UploadWalkOptions {
+                workspace_copy: true,
+                include_git: true,
+            },
+        )
+        .unwrap();
+        let paths = extract_tar_gz_paths(&with_git);
+        assert!(paths.contains("vercel/sandbox/src/main.rs"), "{paths:?}");
+        assert!(paths.contains("vercel/sandbox/.gitignore"), "{paths:?}");
+        assert!(paths.contains("vercel/sandbox/.git/HEAD"), "{paths:?}");
+        assert!(
+            !paths.contains("vercel/sandbox/dist/bundle.js"),
+            "{paths:?}"
+        );
+        assert!(!paths.contains("vercel/sandbox/debug.log"), "{paths:?}");
+        assert!(
+            !paths.contains("vercel/sandbox/node_modules/pkg/index.js"),
+            "{paths:?}"
+        );
+
+        let without_git = build_upload_tar_gz(
+            &root,
+            "/vercel/sandbox",
+            UploadWalkOptions {
+                workspace_copy: true,
+                include_git: false,
+            },
+        )
+        .unwrap();
+        let paths_no_git = extract_tar_gz_paths(&without_git);
+        assert!(
+            paths_no_git.contains("vercel/sandbox/src/main.rs"),
+            "{paths_no_git:?}"
+        );
+        assert!(
+            !paths_no_git.iter().any(|p| p.contains(".git/")),
+            "{paths_no_git:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_copy_skips_out_of_tree_symlinks_without_aborting_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"top-secret").unwrap();
+
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), b"ok\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape-link.txt")).unwrap();
+
+        let archive = build_upload_tar_gz(
+            &root,
+            "/vercel/sandbox",
+            UploadWalkOptions {
+                workspace_copy: true,
+                include_git: true,
+            },
+        )
+        .unwrap();
+        let paths = extract_tar_gz_paths(&archive);
+        assert!(paths.contains("vercel/sandbox/keep.txt"), "{paths:?}");
+        assert!(
+            !paths.contains("vercel/sandbox/escape-link.txt"),
+            "{paths:?}"
+        );
     }
 }

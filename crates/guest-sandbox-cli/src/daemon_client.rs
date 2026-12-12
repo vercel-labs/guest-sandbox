@@ -22,13 +22,16 @@ use tokio::net::TcpStream;
 use zeroize::{Zeroize as _, Zeroizing};
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RUNTIME_CONFIG_BYTES: usize = 64 * 1024;
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_mins(1);
+const DAEMON_STARTING_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Common daemon connection flags shared across CLI lifecycle subcommands.
 #[derive(Args, Clone, Default)]
+#[command(next_help_heading = "Daemon Target")]
 pub(crate) struct DaemonTargetArgs {
     /// Daemon HTTP endpoint URL (e.g. `http://127.0.0.1:12345`).
     #[arg(long, env = "GUEST_SANDBOX_ENDPOINT", global = true)]
@@ -70,6 +73,24 @@ pub(crate) struct OwnerRecord {
     pub(crate) pid: Option<u32>,
     pub(crate) state: Option<String>,
     pub(crate) endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DaemonCapabilitiesVersion {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DaemonSandboxesList {
+    #[serde(default)]
+    sandboxes: Vec<DaemonSandboxStatusItem>,
+}
+
+#[derive(Deserialize)]
+struct DaemonSandboxStatusItem {
+    #[serde(default)]
+    status: String,
 }
 
 /// Validated loopback connection parameters for talking to `guest-sandbox-daemon`.
@@ -232,12 +253,21 @@ pub(crate) fn is_owner_lock_held(instance_dir: &Path) -> bool {
 }
 
 /// Verify that a recorded daemon in `instance_dir` is genuinely live and owned by this user:
-/// `owner.lock` must be held, `owner.json` must report `status == "running"` with a matching
+/// `owner.lock` must be held, `owner.json` must report `state == "running"` with a matching
 /// endpoint, and an authenticated `GET /capabilities` check must succeed.
 pub(crate) async fn verify_owned_daemon(
     instance_dir: &Path,
     token_override: Option<&str>,
 ) -> Option<DaemonConnection> {
+    verify_owned_daemon_with_version(instance_dir, token_override)
+        .await
+        .map(|(conn, _)| conn)
+}
+
+async fn verify_owned_daemon_with_version(
+    instance_dir: &Path,
+    token_override: Option<&str>,
+) -> Option<(DaemonConnection, Option<String>)> {
     if !is_owner_lock_held(instance_dir) {
         return None;
     }
@@ -252,29 +282,110 @@ pub(crate) async fn verify_owned_daemon(
             return None;
         }
     }
-    if is_daemon_authenticated_healthy(&conn).await {
-        Some(conn)
-    } else {
-        None
+    let version = probe_daemon_capabilities_version(&conn).await?;
+    Some((conn, version))
+}
+
+/// Probe `GET /capabilities` and return `Some(version)` when the daemon responds cleanly.
+async fn probe_daemon_capabilities_version(conn: &DaemonConnection) -> Option<Option<String>> {
+    let bytes = request_raw(conn, Method::GET, "/capabilities", None, None, &[])
+        .await
+        .ok()?;
+    let parsed: DaemonCapabilitiesVersion = serde_json::from_slice(&bytes).ok()?;
+    Some(parsed.version)
+}
+
+/// Count how many sandboxes on `conn` are currently running/pending (non-stopped).
+async fn count_running_sandboxes(conn: &DaemonConnection) -> Option<usize> {
+    let bytes = request_raw(conn, Method::GET, "/v2/sandboxes", None, None, &[])
+        .await
+        .ok()?;
+    let list: DaemonSandboxesList = serde_json::from_slice(&bytes).ok()?;
+    let active = list
+        .sandboxes
+        .iter()
+        .filter(|s| !matches!(s.status.as_str(), "stopped" | "failed"))
+        .count();
+    Some(active)
+}
+
+/// Wait for an already-starting default daemon (lock held, `state == "starting"`) to finish
+/// booting so concurrent CLI invocations do not spawn a second doomed daemon.
+async fn wait_for_starting_daemon(
+    instance_dir: &Path,
+) -> Option<(DaemonConnection, Option<String>)> {
+    let deadline = tokio::time::Instant::now() + DAEMON_STARTING_WAIT_TIMEOUT;
+    loop {
+        if !is_owner_lock_held(instance_dir) {
+            return None;
+        }
+        if let Some(found) = verify_owned_daemon_with_version(instance_dir, None).await {
+            return Some(found);
+        }
+        let state = read_owner_record(instance_dir).and_then(|o| o.state);
+        if state.as_deref() != Some("starting") {
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// Check whether an authenticated `GET /capabilities` request succeeds on `conn`.
-pub(crate) async fn is_daemon_authenticated_healthy(conn: &DaemonConnection) -> bool {
-    request_raw(conn, Method::GET, "/capabilities", None, None, &[])
-        .await
-        .is_ok()
+async fn check_version_and_maybe_reuse(
+    instance_dir: &Path,
+    conn: DaemonConnection,
+    daemon_version: Option<&str>,
+) -> Option<DaemonConnection> {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    if daemon_version == Some(cli_version) {
+        return Some(conn);
+    }
+    let reported = daemon_version.unwrap_or("unknown");
+    let running = count_running_sandboxes(&conn).await.unwrap_or(1);
+    if running == 0 {
+        eprintln!(
+            "guest-sandbox: restarting idle daemon (daemon v{reported} != CLI v{cli_version})"
+        );
+        if stop_default_daemon(instance_dir).await.is_ok() {
+            return None;
+        }
+    } else {
+        eprintln!(
+            "warning: running guest-sandbox-daemon is v{reported} while CLI is v{cli_version} ({running} active sandbox(es)); run `guest-sandbox daemon stop` when ready to upgrade"
+        );
+    }
+    Some(conn)
 }
 
 /// Reuse a healthy daemon in `instance_dir`, or spawn a detached `guest-sandbox-daemon`
 /// and wait for its `guest-sandbox-daemon-ready` line.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn ensure_default_daemon(
     instance_dir: &Path,
     offline: bool,
     in_memory: bool,
 ) -> anyhow::Result<DaemonConnection> {
-    if let Some(conn) = verify_owned_daemon(instance_dir, None).await {
-        return Ok(conn);
+    if let Some((conn, version)) = verify_owned_daemon_with_version(instance_dir, None).await {
+        if let Some(reused) =
+            check_version_and_maybe_reuse(instance_dir, conn, version.as_deref()).await
+        {
+            return Ok(reused);
+        }
+    } else if is_owner_lock_held(instance_dir)
+        && read_owner_record(instance_dir)
+            .and_then(|o| o.state)
+            .as_deref()
+            == Some("starting")
+    {
+        if let Some((conn, version)) = wait_for_starting_daemon(instance_dir).await {
+            if let Some(reused) =
+                check_version_and_maybe_reuse(instance_dir, conn, version.as_deref()).await
+            {
+                return Ok(reused);
+            }
+        }
     }
 
     let config_path = runtime_config_path(instance_dir);
@@ -292,9 +403,14 @@ pub(crate) async fn ensure_default_daemon(
         .and_then(|n| n.to_str())
         .map_or_else(|| "daemon.log".to_owned(), |n| format!("{n}.log"));
     let log_path = log_dir.join(log_name);
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_opts = std::fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        log_opts.mode(0o600);
+    }
+    let log_file = log_opts
         .open(&log_path)
         .with_context(|| format!("open daemon log {}", log_path.display()))?;
 
@@ -416,59 +532,77 @@ pub(crate) fn resolve_daemon_binary() -> PathBuf {
 
 /// Stop the default daemon running in `instance_dir` only after verifying `owner.lock`,
 /// `owner.json`, and an authenticated health check (preventing stale PID reuse hazards).
+///
+/// Prefers `POST /v1/local/shutdown` for clean cross-platform shutdown, falling back to
+/// `SIGTERM` on Unix or `taskkill` on Windows if the HTTP shutdown request fails.
 pub(crate) async fn stop_default_daemon(instance_dir: &Path) -> anyhow::Result<bool> {
-    if verify_owned_daemon(instance_dir, None).await.is_none() {
-        return Ok(false);
-    }
-    let Some(owner) = read_owner_record(instance_dir) else {
+    let Some(conn) = verify_owned_daemon(instance_dir, None).await else {
         return Ok(false);
     };
-    let Some(pid) = owner.pid else {
-        return Ok(false);
-    };
-    if pid <= 1 {
-        return Ok(false);
-    }
+    let owner = read_owner_record(instance_dir);
 
-    #[cfg(unix)]
-    {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            return Ok(false);
+    let graceful_ok = request_raw_with_timeout(
+        &conn,
+        Method::POST,
+        "/v1/local/shutdown",
+        None,
+        None,
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok();
+
+    if !graceful_ok {
+        let Some(pid) = owner.and_then(|o| o.pid).filter(|&p| p > 1) else {
+            bail!(
+                "failed to request graceful daemon shutdown for {}",
+                instance_dir.display()
+            );
         };
-        let Some(pid_handle) = rustix::process::Pid::from_raw(raw_pid) else {
-            return Ok(false);
-        };
-        match rustix::process::kill_process(pid_handle, rustix::process::Signal::TERM) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::SRCH) => return Ok(false),
-            Err(err) => {
-                return Err(std::io::Error::from(err))
-                    .with_context(|| format!("send SIGTERM to daemon pid {pid}"));
+        #[cfg(unix)]
+        {
+            let Ok(raw_pid) = i32::try_from(pid) else {
+                bail!("invalid daemon pid {pid}");
+            };
+            let Some(pid_handle) = rustix::process::Pid::from_raw(raw_pid) else {
+                bail!("invalid daemon pid {pid}");
+            };
+            match rustix::process::kill_process(pid_handle, rustix::process::Signal::TERM) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::SRCH) => return Ok(false),
+                Err(err) => {
+                    return Err(std::io::Error::from(err))
+                        .with_context(|| format!("send SIGTERM to daemon pid {pid}"));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let status = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .with_context(|| format!("stop daemon pid {pid} via taskkill"))?;
+            if !status.success() {
+                bail!("taskkill failed for daemon pid {pid}");
             }
         }
     }
-    #[cfg(windows)]
-    {
-        let status = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .with_context(|| format!("stop daemon pid {pid} via taskkill"))?;
-        if !status.success() {
-            return Ok(false);
-        }
-    }
 
-    // Wait briefly for the daemon to release `owner.lock` and shut down.
+    // Wait up to 10s for the daemon to release `owner.lock` and shut down.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         if !is_owner_lock_held(instance_dir) {
-            break;
+            return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(true)
+    bail!(
+        "timed out waiting for guest-sandbox-daemon in {} to stop and release owner.lock",
+        instance_dir.display()
+    )
 }
 
 /// Validate a single URL path segment (no slashes, traversals, or query characters).
@@ -518,22 +652,25 @@ pub(crate) async fn request_raw(
     .await
 }
 
-/// Send an HTTP request and return raw response bytes with an explicit request timeout.
-pub(crate) async fn request_raw_with_timeout(
+async fn connect_loopback_http1(
     conn: &DaemonConnection,
-    method: Method,
-    path: &str,
-    body: Option<Bytes>,
-    content_type: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    timeout: Duration,
-) -> anyhow::Result<Bytes> {
+) -> anyhow::Result<http1::SendRequest<Full<Bytes>>> {
     validate_loopback_authority(&conn.authority)?;
     let stream = tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, TcpStream::connect(&conn.authority))
         .await
         .with_context(|| format!("timed out connecting to daemon at {}", conn.authority))?
         .with_context(|| format!("connect to daemon at {}", conn.authority))?;
-    let (mut sender, connection) = tokio::time::timeout(
+    let peer = stream
+        .peer_addr()
+        .context("inspect daemon TCP peer address")?;
+    if !peer.ip().is_loopback() {
+        bail!(
+            "refusing non-loopback daemon connection to {} (resolved peer {})",
+            conn.authority,
+            peer.ip()
+        );
+    }
+    let (sender, connection) = tokio::time::timeout(
         DAEMON_CONNECT_TIMEOUT,
         http1::handshake(TokioIo::new(stream)),
     )
@@ -543,7 +680,17 @@ pub(crate) async fn request_raw_with_timeout(
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    Ok(sender)
+}
 
+fn build_daemon_request(
+    conn: &DaemonConnection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> anyhow::Result<Request<Full<Bytes>>> {
     let full_path = format!("{}{}", conn.base_path, path);
     let mut builder = Request::builder()
         .method(method)
@@ -559,9 +706,23 @@ pub(crate) async fn request_raw_with_timeout(
         builder = builder.header(*name, *value);
     }
     let body_bytes = body.unwrap_or_default();
-    let req = builder
+    builder
         .body(Full::new(body_bytes))
-        .context("build daemon HTTP request")?;
+        .context("build daemon HTTP request")
+}
+
+/// Send an HTTP request and return raw response bytes with an explicit request timeout.
+pub(crate) async fn request_raw_with_timeout(
+    conn: &DaemonConnection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<Bytes> {
+    let mut sender = connect_loopback_http1(conn).await?;
+    let req = build_daemon_request(conn, method, path, body, content_type, extra_headers)?;
 
     let (status, collected) = tokio::time::timeout(timeout, async {
         let resp = sender
@@ -590,6 +751,85 @@ pub(crate) async fn request_raw_with_timeout(
     }
 
     Ok(collected)
+}
+
+/// Send an HTTP request and stream newline-delimited JSON lines incrementally as body frames arrive.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_ndjson_stream<F>(
+    conn: &DaemonConnection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    mut on_line: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(&str) -> anyhow::Result<()>,
+{
+    let mut sender = connect_loopback_http1(conn).await?;
+    let req = build_daemon_request(conn, method, path, body, content_type, extra_headers)?;
+
+    tokio::time::timeout(timeout, async {
+        let resp = sender
+            .send_request(req)
+            .await
+            .context("send daemon HTTP request")?;
+        let status = resp.status();
+        let mut resp_body = resp.into_body();
+        if !status.is_success() {
+            let collected = Limited::new(resp_body, MAX_RESPONSE_BYTES)
+                .collect()
+                .await
+                .map_err(|err| anyhow::anyhow!("read daemon error response: {err}"))?
+                .to_bytes();
+            let detail = String::from_utf8_lossy(&collected);
+            if status == StatusCode::UNAUTHORIZED {
+                bail!("daemon rejected authorization (401 Unauthorized)");
+            }
+            bail!("daemon request failed with {status}: {detail}");
+        }
+
+        let mut line_buf: Vec<u8> = Vec::new();
+        while let Some(frame_res) = resp_body.frame().await {
+            let frame = frame_res.context("read daemon NDJSON response frame")?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let mut slice = data.as_ref();
+            while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let (part, remaining) = slice.split_at(nl);
+                if line_buf.len().saturating_add(part.len()) > MAX_NDJSON_LINE_BYTES {
+                    bail!("daemon NDJSON line exceeded {MAX_NDJSON_LINE_BYTES} bytes");
+                }
+                line_buf.extend_from_slice(part);
+                let line = String::from_utf8_lossy(&line_buf);
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    on_line(trimmed)?;
+                }
+                line_buf.clear();
+                slice = &remaining[1..];
+            }
+            if !slice.is_empty() {
+                if line_buf.len().saturating_add(slice.len()) > MAX_NDJSON_LINE_BYTES {
+                    bail!("daemon NDJSON line exceeded {MAX_NDJSON_LINE_BYTES} bytes");
+                }
+                line_buf.extend_from_slice(slice);
+            }
+        }
+        if !line_buf.is_empty() {
+            let line = String::from_utf8_lossy(&line_buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                on_line(trimmed)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .context("daemon HTTP request timed out")?
 }
 
 fn read_runtime_config_secure(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
@@ -687,4 +927,124 @@ fn parse_http_endpoint(raw: &str) -> anyhow::Result<(String, String)> {
     }
     validate_loopback_authority(&authority)?;
     Ok((authority, base_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_path_segments_and_non_loopback_endpoints() {
+        assert!(validate_path_segment("../evil", "sandbox_id").is_err());
+        assert!(validate_path_segment("a/b", "grant_id").is_err());
+        assert!(validate_path_segment("a?b", "grant_id").is_err());
+        assert!(validate_path_segment("a%2eb", "grant_id").is_err());
+        assert!(validate_path_segment("", "sandbox_id").is_err());
+        assert!(validate_path_segment("valid_id-1.0", "grant_id").is_ok());
+        assert!(parse_http_endpoint("https://127.0.0.1:8080").is_err());
+        assert!(parse_http_endpoint("http://user@127.0.0.1:8080").is_err());
+        assert!(parse_http_endpoint("http://example.com:8080").is_err());
+        assert!(parse_http_endpoint("http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn resolves_explicit_connection_from_runtime_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("runtime.json");
+        let payload = br#"{"endpoint":"http://127.0.0.1:4567","token":"tok-123"}"#;
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let mut f = guest_sandbox_win32::create_file_owner_only(&cfg_path).unwrap();
+            f.write_all(payload).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(&cfg_path, payload).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+        }
+
+        let conn = resolve_explicit_connection(None, None, Some(&cfg_path)).unwrap();
+        assert_eq!(conn.authority, "127.0.0.1:4567");
+        assert_eq!(conn.base_path, "");
+        assert_eq!(conn.token.as_deref().map(String::as_str), Some("tok-123"));
+        assert!(!format!("{conn:?}").contains("tok-123"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(resolve_explicit_connection(None, None, Some(&cfg_path)).is_err());
+            let link_path = dir.path().join("runtime-link.json");
+            std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
+            assert!(resolve_explicit_connection(None, None, Some(&link_path)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn request_ndjson_stream_delivers_lines_incrementally_before_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let chunk1 = "{\"stream\":\"stdout\",\"data\":\"line1\\n\"}\n";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n{:x}\r\n{}\r\n",
+                chunk1.len(),
+                chunk1
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // Wait until the client callback proves it already received chunk 1 before sending chunk 2!
+            let _ = first_seen_rx.await;
+            let chunk2 = "{\"command\":{\"exitCode\":0}}\n";
+            let tail = format!("{:x}\r\n{}\r\n0\r\n\r\n", chunk2.len(), chunk2);
+            sock.write_all(tail.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let conn = DaemonConnection {
+            authority: addr.to_string(),
+            base_path: String::new(),
+            token: None,
+        };
+        let mut lines = Vec::new();
+        let mut signal = Some(first_seen_tx);
+        request_ndjson_stream(
+            &conn,
+            Method::POST,
+            "/v2/sandboxes/sessions/s1/cmd",
+            Some(Bytes::from_static(b"{}")),
+            Some("application/json"),
+            &[],
+            Duration::from_secs(5),
+            |line| {
+                lines.push(line.to_owned());
+                if lines.len() == 1 {
+                    if let Some(tx) = signal.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("line1"));
+        assert!(lines[1].contains("exitCode"));
+    }
 }

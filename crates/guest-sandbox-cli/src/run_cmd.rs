@@ -1,13 +1,15 @@
 //! High-level `guest-sandbox run` command and built-in SCB v0.1 credential presets (RFC 0015 Phase 1).
 
 use crate::{
-    daemon_client::{request_json, request_raw, resolve_or_start_daemon, DaemonTargetArgs},
+    daemon_client::{
+        request_json, request_ndjson_stream, request_raw, resolve_or_start_daemon, DaemonTargetArgs,
+    },
     pty_client::{
         attach_interactive_tty, ensure_stdio_is_tty, validate_interactive_flags, PtyAttachOptions,
     },
     sandbox_cmd::{
-        build_create_payload_from_parts, build_network_policy_json, emit_ndjson_command_output,
-        parse_env_pairs, resolve_session_cwd, upload_workspace_copy, CreateOptions,
+        build_create_payload_from_parts, build_network_policy_json, parse_env_pairs,
+        resolve_session_cwd, upload_workspace_copy, CreateOptions, NdjsonCommandEmitter,
         NetworkPolicyArg, SdkCreateSandboxResponse,
     },
 };
@@ -33,6 +35,7 @@ const MAX_GRANT_TTL_SECS: u64 = 30 * 24 * 3600;
 pub(crate) struct GrantPreset {
     pub(crate) id: &'static str,
     pub(crate) default_env_var: &'static str,
+    pub(crate) fallback_env_var: Option<&'static str>,
     pub(crate) guest_env_var: &'static str,
     pub(crate) host: &'static str,
     pub(crate) placement: GrantPlacement,
@@ -48,6 +51,7 @@ pub(crate) const GRANT_PRESETS: &[GrantPreset] = &[
     GrantPreset {
         id: "ai-gateway",
         default_env_var: "AI_GATEWAY_API_KEY",
+        fallback_env_var: None,
         guest_env_var: "AI_GATEWAY_API_KEY",
         host: "ai-gateway.vercel.sh",
         placement: GrantPlacement::BearerAuth,
@@ -55,6 +59,7 @@ pub(crate) const GRANT_PRESETS: &[GrantPreset] = &[
     GrantPreset {
         id: "anthropic",
         default_env_var: "ANTHROPIC_API_KEY",
+        fallback_env_var: None,
         guest_env_var: "ANTHROPIC_API_KEY",
         host: "api.anthropic.com",
         placement: GrantPlacement::Header("x-api-key"),
@@ -62,6 +67,7 @@ pub(crate) const GRANT_PRESETS: &[GrantPreset] = &[
     GrantPreset {
         id: "openai",
         default_env_var: "OPENAI_API_KEY",
+        fallback_env_var: None,
         guest_env_var: "OPENAI_API_KEY",
         host: "api.openai.com",
         placement: GrantPlacement::BearerAuth,
@@ -69,6 +75,7 @@ pub(crate) const GRANT_PRESETS: &[GrantPreset] = &[
     GrantPreset {
         id: "github",
         default_env_var: "GH_TOKEN",
+        fallback_env_var: Some("GITHUB_TOKEN"),
         guest_env_var: "GH_TOKEN",
         host: "api.github.com",
         placement: GrantPlacement::BearerAuth,
@@ -114,6 +121,9 @@ pub(crate) struct RunArgs {
     /// Copy a local file or directory into the sandbox's working directory before running.
     #[arg(long = "copy", value_name = "PATH")]
     pub(crate) copy: Option<PathBuf>,
+    /// Exclude `.git` when copying a local directory with `--copy` (`.git` is preserved by default).
+    #[arg(long = "no-git")]
+    pub(crate) no_git: bool,
     /// Working directory inside the sandbox.
     #[arg(long)]
     pub(crate) cwd: Option<String>,
@@ -130,13 +140,13 @@ pub(crate) struct RunArgs {
     /// Allowed egress domains (repeatable; implies `allow-list` if `--network-policy` is omitted).
     #[arg(long = "allowed-domain")]
     pub(crate) allowed_domains: Vec<String>,
-    /// Keep stdin open for interactive PTY mode (requires `-t` / `--tty`).
+    /// Keep stdin open for interactive PTY mode.
     #[arg(short = 'i', long = "interactive")]
     pub(crate) interactive: bool,
-    /// Allocate a pseudo-TTY for interactive mode (requires `-i` / `--interactive`).
+    /// Allocate a pseudo-TTY for interactive mode.
     #[arg(short = 't', long = "tty")]
     pub(crate) tty: bool,
-    /// Command and arguments to execute inside the sandbox (optional with `-it`, which launches a login shell).
+    /// Command and arguments to execute inside the sandbox (optional with `-i` / `-it`, which launches a login shell).
     #[arg(last = true)]
     pub(crate) command: Vec<String>,
 }
@@ -146,6 +156,7 @@ pub(crate) struct RunArgs {
 pub(crate) struct ParsedGrantSpec {
     pub(crate) preset: GrantPreset,
     pub(crate) secret_uri: String,
+    pub(crate) explicit_source: bool,
 }
 
 pub(crate) fn parse_grant_spec(raw: &str) -> anyhow::Result<ParsedGrantSpec> {
@@ -160,7 +171,7 @@ pub(crate) fn parse_grant_spec(raw: &str) -> anyhow::Result<ParsedGrantSpec> {
             valid.join(", ")
         );
     };
-    let secret_uri = match explicit_uri {
+    let (secret_uri, explicit_source) = match explicit_uri {
         Some(uri) => {
             if let Some(var) = uri.strip_prefix("env://") {
                 if var.trim().is_empty() {
@@ -177,11 +188,15 @@ pub(crate) fn parse_grant_spec(raw: &str) -> anyhow::Result<ParsedGrantSpec> {
             } else {
                 bail!("invalid --grant source {uri:?} for {name}: expected an env:// or op:// URI");
             }
-            uri.to_owned()
+            (uri.to_owned(), true)
         }
-        None => format!("env://{}", preset.default_env_var),
+        None => (format!("env://{}", preset.default_env_var), false),
     };
-    Ok(ParsedGrantSpec { preset, secret_uri })
+    Ok(ParsedGrantSpec {
+        preset,
+        secret_uri,
+        explicit_source,
+    })
 }
 
 /// Compile parsed `--grant` presets into SCB v0.1 authoring grant JSON values.
@@ -221,18 +236,30 @@ where
             GrantPlacement::Header(name) => json!({ "kind": "header", "name": name }),
         };
         let secret_json = if let Some(var) = spec.secret_uri.strip_prefix("env://") {
-            let val = Zeroizing::new(lookup_env(var).with_context(|| {
+            let resolved = lookup_env(var).filter(|v| !v.is_empty()).or_else(|| {
+                if spec.explicit_source {
+                    None
+                } else {
+                    spec.preset
+                        .fallback_env_var
+                        .and_then(&mut lookup_env)
+                        .filter(|v| !v.is_empty())
+                }
+            });
+            let val = Zeroizing::new(resolved.with_context(|| {
+                if !spec.explicit_source {
+                    if let Some(fallback) = spec.preset.fallback_env_var {
+                        return format!(
+                            "--grant {} requires non-empty environment variable {var} (or {fallback}) to be set",
+                            spec.preset.id
+                        );
+                    }
+                }
                 format!(
-                    "--grant {} requires environment variable {var} to be set",
+                    "--grant {} requires non-empty environment variable {var} to be set",
                     spec.preset.id
                 )
             })?);
-            if val.is_empty() {
-                bail!(
-                    "--grant {} requires non-empty environment variable {var}",
-                    spec.preset.id
-                );
-            }
             json!({ "kind": "inline", "value": val.as_str() })
         } else {
             json!({ "kind": "ref", "uri": spec.secret_uri })
@@ -288,41 +315,37 @@ fn load_custom_grants_file(path: &Path) -> anyhow::Result<Vec<Value>> {
         .with_context(|| format!("--grants-file {} must contain a JSON array", path.display()))
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<i32> {
-    let interactive_pty =
-        validate_interactive_flags(args.interactive, args.tty, &args.command, "run")?;
-    if interactive_pty {
-        ensure_stdio_is_tty("run")?;
-    }
-
-    let conn = resolve_or_start_daemon(&args.target, offline).await?;
-
-    let parsed_grants: Vec<ParsedGrantSpec> = args
-        .grants
+pub(crate) fn compile_cli_grants_and_domains(
+    grants: &[String],
+    grants_file: Option<&Path>,
+    timeout_secs: Option<u64>,
+    network_policy: Option<NetworkPolicyArg>,
+    explicit_allowed_domains: &[String],
+) -> anyhow::Result<(Vec<Value>, Vec<String>)> {
+    let parsed_grants: Vec<ParsedGrantSpec> = grants
         .iter()
         .map(|s| parse_grant_spec(s))
         .collect::<anyhow::Result<_>>()?;
 
     let mut all_grants = build_preset_authoring_grants(
         &parsed_grants,
-        args.timeout_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS),
+        timeout_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS),
     )?;
-    if let Some(grants_file) = &args.grants_file {
-        all_grants.extend(load_custom_grants_file(grants_file)?);
+    if let Some(path) = grants_file {
+        all_grants.extend(load_custom_grants_file(path)?);
     }
 
     // Merge grant target hosts (from both --grant presets and --grants-file) into
     // allowed_domains when network_policy is None or AllowList.
     let mut allowed_domains: Vec<String> = Vec::new();
     let mut seen_domains: BTreeSet<String> = BTreeSet::new();
-    for d in &args.allowed_domains {
+    for d in explicit_allowed_domains {
         if seen_domains.insert(d.clone()) {
             allowed_domains.push(d.clone());
         }
     }
     if !matches!(
-        args.network_policy,
+        network_policy,
         Some(NetworkPolicyArg::AllowAll | NetworkPolicyArg::DenyAll)
     ) {
         for grant in &all_grants {
@@ -341,6 +364,26 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
             }
         }
     }
+    Ok((all_grants, allowed_domains))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<i32> {
+    let interactive_pty =
+        validate_interactive_flags(args.interactive, args.tty, &args.command, "run")?;
+    if interactive_pty {
+        ensure_stdio_is_tty("run")?;
+    }
+
+    let conn = resolve_or_start_daemon(&args.target, offline).await?;
+
+    let (all_grants, allowed_domains) = compile_cli_grants_and_domains(
+        &args.grants,
+        args.grants_file.as_deref(),
+        args.timeout_secs,
+        args.network_policy,
+        &args.allowed_domains,
+    )?;
 
     let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
     let env = parse_env_pairs(&args.env)?;
@@ -465,7 +508,7 @@ async fn setup_sandbox_grants_and_workspace(
             Some(cwd) => cwd.clone(),
             None => resolve_session_cwd(conn, session_id).await,
         };
-        upload_workspace_copy(conn, session_id, copy_src, &target_dir).await?;
+        upload_workspace_copy(conn, session_id, copy_src, &target_dir, !args.no_git).await?;
         return Ok(Some(target_dir));
     }
     Ok(None)
@@ -503,7 +546,8 @@ async fn execute_in_sandbox(
         |secs| Duration::from_secs(secs.saturating_add(60)),
     );
     let cmd_path = format!("/v2/sandboxes/sessions/{session_id}/cmd");
-    let raw = crate::daemon_client::request_raw_with_timeout(
+    let mut emitter = NdjsonCommandEmitter::new();
+    request_ndjson_stream(
         conn,
         Method::POST,
         &cmd_path,
@@ -511,10 +555,14 @@ async fn execute_in_sandbox(
         Some("application/json"),
         &[],
         transport_timeout,
+        |line| {
+            emitter.handle_line(line);
+            Ok(())
+        },
     )
     .await?;
 
-    emit_ndjson_command_output(&raw)
+    emitter.finish()
 }
 
 #[cfg(test)]
@@ -577,6 +625,28 @@ mod tests {
         assert_eq!(
             grants[1]["bindings"]["token"]["secret"]["uri"],
             "op://Private/Anthropic/key"
+        );
+    }
+
+    #[test]
+    fn github_preset_falls_back_to_github_token_when_gh_token_unset() {
+        let spec = parse_grant_spec("github").unwrap();
+        let grants = build_preset_authoring_grants_with_env(&[spec], 600, |var| {
+            (var == "GITHUB_TOKEN").then(|| "ghp_fallback_123".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            grants[0]["bindings"]["token"]["secret"]["value"],
+            "ghp_fallback_123"
+        );
+
+        // Explicit override must NOT silently fall back to GITHUB_TOKEN.
+        let explicit = parse_grant_spec("github=env://CUSTOM_GH").unwrap();
+        assert!(
+            build_preset_authoring_grants_with_env(&[explicit], 600, |var| {
+                (var == "GITHUB_TOKEN").then(|| "ghp_fallback_123".to_owned())
+            })
+            .is_err()
         );
     }
 }

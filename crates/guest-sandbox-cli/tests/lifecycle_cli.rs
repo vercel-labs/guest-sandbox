@@ -129,11 +129,38 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         serde_json::from_str(&assert_ok(&status_out, "daemon status")).expect("status json");
     assert_eq!(status_json["running"], true);
 
-    // 3. `env --runtime-config ...`
-    let env_out = run_cli(&["env", "--runtime-config", &runtime_cfg], &base_env);
-    let env_stdout = assert_ok(&env_out, "env");
+    // 3. `env --runtime-config ...` (plus `--shell fish` and `--shell powershell`)
+    let env_out = run_cli(
+        &["env", "--runtime-config", &runtime_cfg, "--shell", "sh"],
+        &base_env,
+    );
+    let env_stdout = assert_ok(&env_out, "env sh");
     assert!(env_stdout.contains("export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:"));
     assert!(env_stdout.contains("export GUEST_SANDBOX_TOKEN="));
+
+    let env_fish = assert_ok(
+        &run_cli(
+            &["env", "--runtime-config", &runtime_cfg, "--shell", "fish"],
+            &base_env,
+        ),
+        "env fish",
+    );
+    assert!(env_fish.contains("set -gx GUEST_SANDBOX_ENDPOINT http://127.0.0.1:"));
+
+    let env_ps = assert_ok(
+        &run_cli(
+            &[
+                "env",
+                "--runtime-config",
+                &runtime_cfg,
+                "--shell",
+                "powershell",
+            ],
+            &base_env,
+        ),
+        "env powershell",
+    );
+    assert!(env_ps.contains("$env:GUEST_SANDBOX_ENDPOINT = 'http://127.0.0.1:"));
 
     // 4. `create --name demo --persistent -p 3000 --json`
     let create_out = run_cli(
@@ -219,42 +246,45 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         "unexpected exec output: {exec_stdout:?}"
     );
 
-    // 8. `snapshot` + `snapshots ls` + `snapshots rm`
+    // 8. `snapshot create` + `snapshot ls` + `snapshot rm`
     let snap_out = run_cli(
-        &["snapshot", "--runtime-config", &runtime_cfg, "demo"],
-        &base_env,
-    );
-    let snap_id = assert_ok(&snap_out, "snapshot").trim().to_owned();
-    assert!(!snap_id.is_empty());
-
-    let snaps_ls = run_cli(
-        &["snapshots", "--runtime-config", &runtime_cfg, "--json"],
-        &base_env,
-    );
-    let snaps_json: Value =
-        serde_json::from_str(&assert_ok(&snaps_ls, "snapshots ls")).expect("snapshots json");
-    assert_eq!(snaps_json["snapshots"].as_array().unwrap().len(), 1);
-
-    let snaps_human = assert_ok(
-        &run_cli(&["snapshots", "--runtime-config", &runtime_cfg], &base_env),
-        "snapshots ls human",
-    );
-    assert!(
-        !snaps_human.contains(" - \n") && snaps_human.contains(&snap_id),
-        "expected snapshot ID and sourceSessionId in human `snapshots` output, got:\n{snaps_human}"
-    );
-
-    let snap_rm = run_cli(
         &[
-            "snapshots",
+            "snapshot",
             "--runtime-config",
             &runtime_cfg,
-            "rm",
-            &snap_id,
+            "create",
+            "demo",
         ],
         &base_env,
     );
-    assert_ok(&snap_rm, "snapshots rm");
+    let snap_id = assert_ok(&snap_out, "snapshot create").trim().to_owned();
+    assert!(!snap_id.is_empty());
+
+    let snaps_ls = run_cli(
+        &["snapshot", "--runtime-config", &runtime_cfg, "ls", "--json"],
+        &base_env,
+    );
+    let snaps_json: Value =
+        serde_json::from_str(&assert_ok(&snaps_ls, "snapshot ls")).expect("snapshot ls json");
+    assert_eq!(snaps_json["snapshots"].as_array().unwrap().len(), 1);
+
+    let snaps_human = assert_ok(
+        &run_cli(
+            &["snapshot", "--runtime-config", &runtime_cfg, "ls"],
+            &base_env,
+        ),
+        "snapshot ls human",
+    );
+    assert!(
+        !snaps_human.contains(" - \n") && snaps_human.contains(&snap_id),
+        "expected snapshot ID and sourceSessionId in human `snapshot ls` output, got:\n{snaps_human}"
+    );
+
+    let snap_rm = run_cli(
+        &["snapshot", "--runtime-config", &runtime_cfg, "rm", &snap_id],
+        &base_env,
+    );
+    assert_ok(&snap_rm, "snapshot rm");
 
     // 9. `run --copy <dir> -e FOO=bar` (skips node_modules, passes command env, cleans itself up)
     let work_dir = tmp.path().join("project");
@@ -315,23 +345,23 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
 }
 
 #[test]
-fn interactive_pty_cli_fails_fast_on_partial_flags_and_non_tty_stdio() {
-    // `-i` without `-t` fails fast before touching any daemon.
+fn interactive_pty_cli_accepts_i_or_t_and_fails_fast_on_non_tty_stdio() {
+    // `-i` alone activates interactive PTY mode and fails fast on non-TTY stdio.
     let only_i = run_cli(&["run", "-i", "--", "sh"], &[]);
     assert!(!only_i.status.success());
     let stderr = String::from_utf8_lossy(&only_i.stderr);
     assert!(
-        stderr.contains("-it"),
-        "expected -it pairing error, got: {stderr}"
+        stderr.contains("TTY"),
+        "expected TTY error for run -i, got: {stderr}"
     );
 
-    // `-t` without `-i` fails fast on exec as well.
+    // `-t` alone activates interactive PTY mode on exec and fails fast on non-TTY stdio.
     let only_t = run_cli(&["exec", "demo", "-t", "--", "sh"], &[]);
     assert!(!only_t.status.success());
     let stderr = String::from_utf8_lossy(&only_t.stderr);
     assert!(
-        stderr.contains("-it"),
-        "expected -it pairing error, got: {stderr}"
+        stderr.contains("TTY"),
+        "expected TTY error for exec -t, got: {stderr}"
     );
 
     // Non-interactive `run` without a command fails fast.

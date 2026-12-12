@@ -26,7 +26,7 @@ use axum::{
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
@@ -1317,7 +1317,8 @@ pub fn api_router(state: DaemonState) -> Router {
     pty_ws::add_routes(scb::add_routes(sandbox_sdk::add_routes(
         Router::new()
             .route("/health", get(health))
-            .route("/capabilities", get(capabilities)),
+            .route("/capabilities", get(capabilities))
+            .route("/v1/local/shutdown", post(local_shutdown)),
     )))
     .with_state(state)
 }
@@ -1353,6 +1354,11 @@ struct HealthResponse {
 
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { ok: true })
+}
+
+async fn local_shutdown(State(state): State<DaemonState>) -> StatusCode {
+    state.shutdown_token.cancel();
+    StatusCode::ACCEPTED
 }
 
 async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, DaemonError> {
@@ -1401,9 +1407,11 @@ where
         .into_future();
     tokio::pin!(server);
     tokio::pin!(shutdown);
+    let shutdown_token = state.shutdown_token.clone();
     let completed = tokio::select! {
         result = &mut server => Some(result),
         () = &mut shutdown => None,
+        () = shutdown_token.cancelled() => None,
     };
 
     state.close_mutation_admission();
@@ -3344,5 +3352,35 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("owned by the current user"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn local_shutdown_endpoint_requires_auth_and_triggers_graceful_shutdown() {
+        use axum::body::Body;
+        use tower::ServiceExt as _;
+
+        let state = DaemonState::new(guest_sandbox_core::InMemorySandboxProvider::default());
+        let app = router(state.clone(), "secret-token".to_string());
+
+        // Missing auth -> 401 Unauthorized, shutdown token not cancelled.
+        let unauth_req = Request::builder()
+            .method("POST")
+            .uri("/v1/local/shutdown")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.shutdown_token.is_cancelled());
+
+        // Authenticated -> 202 Accepted, shutdown token cancelled.
+        let auth_req = Request::builder()
+            .method("POST")
+            .uri("/v1/local/shutdown")
+            .header(header::AUTHORIZATION, "Bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let auth_resp = app.oneshot(auth_req).await.unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::ACCEPTED);
+        assert!(state.shutdown_token.is_cancelled());
     }
 }

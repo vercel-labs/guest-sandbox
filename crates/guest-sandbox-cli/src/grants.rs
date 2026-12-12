@@ -1,54 +1,29 @@
-//! `guest-sandbox grants` CLI subcommands (`set`, `list`, `revoke`).
+//! `guest-sandbox grants` CLI subcommands (`set`, `ls`/`list`, `revoke`).
 
+use crate::daemon_client::{
+    request_json, resolve_or_start_daemon, validate_path_segment, DaemonConnection,
+    DaemonTargetArgs,
+};
 use anyhow::{bail, Context};
 use bytes::Bytes;
 use clap::{Args, Subcommand};
-use http::{header, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use http::Method;
 use serde_json::Value;
 use std::{
     fmt,
     io::Read as _,
-    net::IpAddr,
     path::{Path, PathBuf},
-    time::Duration,
 };
-use tokio::net::TcpStream;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 const MAX_GRANTS_INPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RUNTIME_CONFIG_BYTES: usize = 64 * 1024;
-const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
-#[derive(Args)]
+#[derive(Args, Debug)]
 pub(crate) struct GrantsArgs {
-    /// Daemon HTTP endpoint URL (e.g. `http://127.0.0.1:12345`).
-    #[arg(long, env = "GUEST_SANDBOX_ENDPOINT", global = true)]
-    pub(crate) endpoint: Option<String>,
-    /// Daemon bearer token.
-    #[arg(long, env = "GUEST_SANDBOX_TOKEN", global = true)]
-    pub(crate) token: Option<String>,
-    /// Path to daemon `runtime.json` supplying `endpoint` and `token`.
-    #[arg(long, env = "GUEST_SANDBOX_RUNTIME_CONFIG", global = true)]
-    pub(crate) runtime_config: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) target: DaemonTargetArgs,
     #[command(subcommand)]
     pub(crate) command: GrantsCommand,
-}
-
-impl fmt::Debug for GrantsArgs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GrantsArgs")
-            .field("endpoint", &self.endpoint)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("runtime_config", &self.runtime_config)
-            .field("command", &self.command)
-            .finish()
-    }
 }
 
 #[derive(Subcommand)]
@@ -65,7 +40,8 @@ pub(crate) enum GrantsCommand {
         grants: Option<String>,
     },
     /// List active secret-free grant summaries for a sandbox.
-    List {
+    #[command(alias = "list")]
+    Ls {
         /// Sandbox ID or name.
         sandbox_id: String,
     },
@@ -91,8 +67,8 @@ impl fmt::Debug for GrantsCommand {
                 .field("file", file)
                 .field("grants", &grants.as_ref().map(|_| "<redacted>"))
                 .finish(),
-            Self::List { sandbox_id } => f
-                .debug_struct("List")
+            Self::Ls { sandbox_id } => f
+                .debug_struct("Ls")
                 .field("sandbox_id", sandbox_id)
                 .finish(),
             Self::Revoke {
@@ -107,43 +83,8 @@ impl fmt::Debug for GrantsCommand {
     }
 }
 
-#[derive(Deserialize)]
-struct RuntimeConfigFile {
-    endpoint: Option<String>,
-    token: Option<String>,
-}
-
-impl Drop for RuntimeConfigFile {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.as_mut() {
-            token.zeroize();
-        }
-    }
-}
-
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct DaemonConnection {
-    pub(crate) authority: String,
-    pub(crate) base_path: String,
-    pub(crate) token: Option<Zeroizing<String>>,
-}
-
-impl fmt::Debug for DaemonConnection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DaemonConnection")
-            .field("authority", &self.authority)
-            .field("base_path", &self.base_path)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
-pub(crate) async fn run(args: GrantsArgs) -> anyhow::Result<()> {
-    let conn = resolve_connection(
-        args.endpoint.as_deref(),
-        args.token.as_deref(),
-        args.runtime_config.as_deref(),
-    )?;
+pub(crate) async fn run(args: GrantsArgs, offline: bool) -> anyhow::Result<()> {
+    let conn = resolve_or_start_daemon(&args.target, offline).await?;
     let response = execute_grants_command(&conn, &args.command).await?;
     println!("{}", serde_json::to_string_pretty(&response)?);
     Ok(())
@@ -167,12 +108,12 @@ pub(crate) async fn execute_grants_command(
                 bail!("grants payload must be a JSON array");
             }
             let path = format!("/v1/local/sandboxes/{sandbox_id}/grants");
-            daemon_request(conn, Method::PUT, &path, Some(Bytes::from(raw.to_vec()))).await
+            request_json(conn, Method::PUT, &path, Some(Bytes::from(raw.to_vec()))).await
         }
-        GrantsCommand::List { sandbox_id } => {
+        GrantsCommand::Ls { sandbox_id } => {
             validate_path_segment(sandbox_id, "sandbox_id")?;
             let path = format!("/v1/local/sandboxes/{sandbox_id}/grants");
-            daemon_request(conn, Method::GET, &path, None).await
+            request_json(conn, Method::GET, &path, None).await
         }
         GrantsCommand::Revoke {
             sandbox_id,
@@ -181,174 +122,9 @@ pub(crate) async fn execute_grants_command(
             validate_path_segment(sandbox_id, "sandbox_id")?;
             validate_path_segment(grant_id, "grant_id")?;
             let path = format!("/v1/local/sandboxes/{sandbox_id}/grants/{grant_id}");
-            daemon_request(conn, Method::DELETE, &path, None).await
+            request_json(conn, Method::DELETE, &path, None).await
         }
     }
-}
-
-pub(crate) fn resolve_connection(
-    endpoint: Option<&str>,
-    token: Option<&str>,
-    runtime_config: Option<&Path>,
-) -> anyhow::Result<DaemonConnection> {
-    let mut from_file = match runtime_config {
-        Some(path) => {
-            let bytes = read_runtime_config_secure(path)?;
-            let cfg: RuntimeConfigFile = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse daemon runtime config {}", path.display()))?;
-            Some(cfg)
-        }
-        None => None,
-    };
-
-    let endpoint = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            from_file
-                .as_ref()
-                .and_then(|cfg| cfg.endpoint.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .context(
-            "daemon endpoint is required: pass --endpoint, --runtime-config, or set GUEST_SANDBOX_ENDPOINT",
-        )?;
-
-    let token = token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| Zeroizing::new(s.to_owned()))
-        .or_else(|| {
-            from_file
-                .as_mut()
-                .and_then(|cfg| cfg.token.take())
-                .map(|mut t| {
-                    let trimmed = Zeroizing::new(t.trim().to_owned());
-                    t.zeroize();
-                    trimmed
-                })
-                .filter(|s| !s.is_empty())
-        });
-
-    let (authority, base_path) = parse_http_endpoint(&endpoint)?;
-    Ok(DaemonConnection {
-        authority,
-        base_path,
-        token,
-    })
-}
-
-fn read_runtime_config_secure(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .with_context(|| format!("open daemon runtime config {}", path.display()))?;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("stat daemon runtime config {}", path.display()))?;
-        if !meta.is_file() {
-            bail!(
-                "daemon runtime config {} must be a regular file",
-                path.display()
-            );
-        }
-        if (meta.mode() & 0o077) != 0 {
-            bail!(
-                "daemon runtime config {} has overly permissive mode {:o} (group/world access disallowed)",
-                path.display(),
-                meta.mode() & 0o777
-            );
-        }
-        let expected_uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != expected_uid {
-            bail!(
-                "daemon runtime config {} is owned by uid {}, expected {}",
-                path.display(),
-                meta.uid(),
-                expected_uid
-            );
-        }
-        file
-    };
-    #[cfg(windows)]
-    let file = guest_sandbox_win32::open_file_verified_owner_only(path)
-        .with_context(|| format!("open daemon runtime config {}", path.display()))?;
-    #[cfg(not(any(unix, windows)))]
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("open daemon runtime config {}", path.display()))?;
-
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take((MAX_RUNTIME_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read daemon runtime config {}", path.display()))?;
-    if bytes.len() > MAX_RUNTIME_CONFIG_BYTES {
-        bail!(
-            "daemon runtime config {} exceeds {MAX_RUNTIME_CONFIG_BYTES} bytes",
-            path.display()
-        );
-    }
-    Ok(bytes)
-}
-
-fn validate_loopback_authority(authority: &str) -> anyhow::Result<()> {
-    let parsed: http::uri::Authority = authority
-        .parse()
-        .with_context(|| format!("invalid daemon authority {authority:?}"))?;
-    let host = parsed.host();
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
-        || unbracketed
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !is_loopback {
-        bail!("daemon endpoint host must be loopback (got {host:?})");
-    }
-    Ok(())
-}
-
-fn parse_http_endpoint(raw: &str) -> anyhow::Result<(String, String)> {
-    let Some(rest) = raw.strip_prefix("http://") else {
-        bail!("daemon endpoint must use http:// (got {raw:?})");
-    };
-    if rest.is_empty() || rest.contains('@') || rest.contains(['?', '#']) {
-        bail!("malformed daemon endpoint {raw:?}");
-    }
-    let (authority, base_path) = match rest.find('/') {
-        Some(idx) => {
-            let (auth, path) = rest.split_at(idx);
-            (auth.to_owned(), path.trim_end_matches('/').to_owned())
-        }
-        None => (rest.to_owned(), String::new()),
-    };
-    if authority.is_empty() {
-        bail!("daemon endpoint missing host: {raw:?}");
-    }
-    validate_loopback_authority(&authority)?;
-    Ok((authority, base_path))
-}
-
-fn validate_path_segment(value: &str, label: &str) -> anyhow::Result<()> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
-    {
-        bail!("invalid {label}: {value:?}");
-    }
-    Ok(())
 }
 
 fn load_grants_json_bytes(
@@ -387,76 +163,6 @@ fn load_grants_json_bytes(
     Ok(bytes)
 }
 
-async fn daemon_request(
-    conn: &DaemonConnection,
-    method: Method,
-    path: &str,
-    body: Option<Bytes>,
-) -> anyhow::Result<Value> {
-    validate_loopback_authority(&conn.authority)?;
-    let stream = tokio::time::timeout(DAEMON_CONNECT_TIMEOUT, TcpStream::connect(&conn.authority))
-        .await
-        .with_context(|| format!("timed out connecting to daemon at {}", conn.authority))?
-        .with_context(|| format!("connect to daemon at {}", conn.authority))?;
-    let (mut sender, connection) = tokio::time::timeout(
-        DAEMON_CONNECT_TIMEOUT,
-        http1::handshake(TokioIo::new(stream)),
-    )
-    .await
-    .context("daemon HTTP/1.1 handshake timed out")?
-    .context("daemon HTTP/1.1 handshake")?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-
-    let full_path = format!("{}{}", conn.base_path, path);
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(&full_path)
-        .header(header::HOST, &conn.authority);
-    if let Some(token) = &conn.token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {}", token.as_str()));
-    }
-    let body_bytes = if let Some(payload) = body {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-        payload
-    } else {
-        Bytes::new()
-    };
-    let req = builder
-        .body(Full::new(body_bytes))
-        .context("build daemon HTTP request")?;
-
-    let collected = tokio::time::timeout(DAEMON_REQUEST_TIMEOUT, async {
-        let resp = sender
-            .send_request(req)
-            .await
-            .context("send daemon HTTP request")?;
-        let status = resp.status();
-        let collected = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("read daemon HTTP response (max {MAX_RESPONSE_BYTES} bytes): {err}")
-            })?
-            .to_bytes();
-        Ok::<_, anyhow::Error>((status, collected))
-    })
-    .await
-    .context("daemon HTTP request timed out")??;
-    let (status, collected) = collected;
-
-    if !status.is_success() {
-        let detail = String::from_utf8_lossy(&collected);
-        if status == StatusCode::UNAUTHORIZED {
-            bail!("daemon rejected authorization (401 Unauthorized)");
-        }
-        bail!("daemon request failed with {status}: {detail}");
-    }
-
-    serde_json::from_slice(&collected).context("parse daemon JSON response")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_grants_set_list_and_revoke_cli_args() {
+    fn parses_grants_set_ls_list_alias_and_revoke_cli_args() {
         let set_file = TestCli::try_parse_from([
             "guest-sandbox",
             "grants",
@@ -490,8 +196,11 @@ mod tests {
         .unwrap();
         match set_file.cmd {
             TestRoot::Grants(args) => {
-                assert_eq!(args.endpoint.as_deref(), Some("http://127.0.0.1:9999"));
-                assert_eq!(args.token.as_deref(), Some("secret-tok"));
+                assert_eq!(
+                    args.target.endpoint.as_deref(),
+                    Some("http://127.0.0.1:9999")
+                );
+                assert_eq!(args.target.token.as_deref(), Some("secret-tok"));
                 assert!(matches!(
                     args.command,
                     GrantsCommand::Set {
@@ -503,25 +212,27 @@ mod tests {
             }
         }
 
-        let list = TestCli::try_parse_from([
-            "guest-sandbox",
-            "grants",
-            "list",
-            "sbx-1",
-            "--runtime-config",
-            "/tmp/runtime.json",
-        ])
-        .unwrap();
-        match list.cmd {
-            TestRoot::Grants(args) => {
-                assert_eq!(
-                    args.runtime_config.as_deref(),
-                    Some(Path::new("/tmp/runtime.json"))
-                );
-                assert!(matches!(
-                    args.command,
-                    GrantsCommand::List { ref sandbox_id } if sandbox_id == "sbx-1"
-                ));
+        for sub in ["ls", "list"] {
+            let list = TestCli::try_parse_from([
+                "guest-sandbox",
+                "grants",
+                sub,
+                "sbx-1",
+                "--runtime-config",
+                "/tmp/runtime.json",
+            ])
+            .unwrap();
+            match list.cmd {
+                TestRoot::Grants(args) => {
+                    assert_eq!(
+                        args.target.runtime_config.as_deref(),
+                        Some(Path::new("/tmp/runtime.json"))
+                    );
+                    assert!(matches!(
+                        args.command,
+                        GrantsCommand::Ls { ref sandbox_id } if sandbox_id == "sbx-1"
+                    ));
+                }
             }
         }
 
@@ -545,59 +256,6 @@ mod tests {
                 ..
             }) if sandbox_id == "sbx-1" && grant_id == "gr-1"
         ));
-    }
-
-    #[test]
-    fn rejects_invalid_path_segments_and_non_http_endpoints() {
-        assert!(validate_path_segment("../evil", "sandbox_id").is_err());
-        assert!(validate_path_segment("a/b", "grant_id").is_err());
-        assert!(validate_path_segment("a?b", "grant_id").is_err());
-        assert!(validate_path_segment("a%2eb", "grant_id").is_err());
-        assert!(validate_path_segment("", "sandbox_id").is_err());
-        assert!(validate_path_segment("valid_id-1.0", "grant_id").is_ok());
-        assert!(parse_http_endpoint("https://127.0.0.1:8080").is_err());
-        assert!(parse_http_endpoint("http://user@127.0.0.1:8080").is_err());
-        assert!(parse_http_endpoint("http://example.com:8080").is_err());
-        assert!(parse_http_endpoint("http://[::1]:8080").is_ok());
-    }
-
-    #[test]
-    fn resolves_connection_from_runtime_config_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("runtime.json");
-        let payload = br#"{"endpoint":"http://127.0.0.1:4567","token":"tok-123"}"#;
-        #[cfg(windows)]
-        {
-            use std::io::Write as _;
-            let mut f = guest_sandbox_win32::create_file_owner_only(&cfg_path).unwrap();
-            f.write_all(payload).unwrap();
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::write(&cfg_path, payload).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))
-                    .unwrap();
-            }
-        }
-
-        let conn = resolve_connection(None, None, Some(&cfg_path)).unwrap();
-        assert_eq!(conn.authority, "127.0.0.1:4567");
-        assert_eq!(conn.base_path, "");
-        assert_eq!(conn.token.as_deref().map(String::as_str), Some("tok-123"));
-        assert!(!format!("{conn:?}").contains("tok-123"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(resolve_connection(None, None, Some(&cfg_path)).is_err());
-            let link_path = dir.path().join("runtime-link.json");
-            std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
-            assert!(resolve_connection(None, None, Some(&link_path)).is_err());
-        }
     }
 
     #[tokio::test]
@@ -657,7 +315,7 @@ mod tests {
 
         let list_res = execute_grants_command(
             &conn,
-            &GrantsCommand::List {
+            &GrantsCommand::Ls {
                 sandbox_id: "sbx-1".to_string(),
             },
         )
@@ -716,41 +374,5 @@ mod tests {
         .await
         .unwrap_err();
         assert!(non_array.to_string().contains("JSON array"));
-    }
-
-    #[tokio::test]
-    async fn daemon_request_enforces_limited_response_size_cap() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let oversized = "x".repeat(MAX_RESPONSE_BYTES + 128);
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                oversized.len()
-            );
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.write_all(oversized.as_bytes()).await;
-        });
-
-        let conn = DaemonConnection {
-            authority: addr.to_string(),
-            base_path: String::new(),
-            token: None,
-        };
-        let err = execute_grants_command(
-            &conn,
-            &GrantsCommand::List {
-                sandbox_id: "sbx-1".to_string(),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("read daemon HTTP response"));
     }
 }
