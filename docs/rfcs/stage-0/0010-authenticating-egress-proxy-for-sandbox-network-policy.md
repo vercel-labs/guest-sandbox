@@ -1,5 +1,8 @@
 # RFC 0010: Authenticating Egress Proxy for Sandbox Network Policy
 
+- **Status:** Superseded by [RFC 0012: Credential Binding for Sandbox Egress](../stage-2/0012-credential-binding-for-sandbox-egress.md)
+- **Notes:** The Stage A (SNI/Host) and Stage B (selective TLS interception) host-owned `guest-sandbox-net` architecture established here remains the active egress substrate. Credential injection and request-matching transforms are now specified and implemented under [RFC 0012](../stage-2/0012-credential-binding-for-sandbox-egress.md) and the [Sandbox Credential Binding (SCB v0.1)](https://sandbox-credential-binding.labs.vercel.dev) specification (`crates/guest-sandbox-scb`).
+
 ## Summary
 
 `guest-sandbox` honors the `@vercel/sandbox` network-policy surface by routing
