@@ -449,8 +449,11 @@ const fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-const fn is_non_public_reserved(ip: IpAddr) -> bool {
-    match ip {
+/// Reports whether `ip` (after unmapping IPv4-mapped IPv6) falls in a non-public,
+/// reserved, loopback, link-local, documentation, transition, or multicast address range.
+#[must_use]
+pub const fn is_non_public_reserved(ip: IpAddr) -> bool {
+    match unmap_ip(ip) {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             v4.is_private()
@@ -462,6 +465,16 @@ const fn is_non_public_reserved(ip: IpAddr) -> bool {
                 || oct[0] == 0
                 || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                // RFC 5737 TEST-NET-1 (192.0.2.0/24)
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+                // RFC 7526 6to4 relay anycast (192.88.99.0/24)
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99)
+                // RFC 2544 benchmarking / internal service VIPs (198.18.0.0/15)
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+                // RFC 5737 TEST-NET-2 (198.51.100.0/24)
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                // RFC 5737 TEST-NET-3 (203.0.113.0/24)
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
                 || oct[0] >= 240
         }
         IpAddr::V6(v6) => {
@@ -471,18 +484,31 @@ const fn is_non_public_reserved(ip: IpAddr) -> bool {
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unique_local()
+                // Link-local fe80::/10
                 || (seg[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10 (RFC 3879)
+                || (seg[0] & 0xffc0) == 0xfec0
+                // IPv4-compatible / ::/96
                 || (u >> 32) == 0
+                // NAT64 well-known 64:ff9b::/96
                 || (seg[0] == 0x0064
                     && seg[1] == 0xff9b
                     && seg[2] == 0
                     && seg[3] == 0
                     && seg[4] == 0
                     && seg[5] == 0)
+                // NAT64 local-use 64:ff9b:1::/48
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                // Discard-only 100::/64
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
-                || (seg[0] == 0x2001 && seg[1] == 0)
+                // IETF protocol assignments 2001::/23
+                || (seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0)
+                // Documentation 2001:db8::/32 (RFC 3849)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // 6to4 2002::/16
                 || seg[0] == 0x2002
+                // Documentation 3fff::/20 (RFC 9637)
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
         }
     }
 }
@@ -600,5 +626,44 @@ mod tests {
             policy.check_host("evil.example.test").unwrap_err().code,
             ErrorCode::EndpointDenied
         );
+    }
+
+    #[test]
+    fn non_public_reserved_blocks_test_nets_6to4_docs_and_site_local() {
+        let policy = DialPolicy::allow_all_public();
+        for blocked in [
+            "192.0.2.1",
+            "198.51.100.42",
+            "203.0.113.9",
+            "192.88.99.1",
+            "198.18.0.1",
+            "2001:db8::1",
+            "3fff::1",
+            "3fff:0fff::1",
+            "fec0::1",
+            "feff::1",
+            "2001:01ff::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_non_public_reserved(ip),
+                "expected {blocked} to be non-public reserved"
+            );
+            assert_eq!(
+                policy.check_ip(ip).unwrap_err().code,
+                ErrorCode::EndpointDenied,
+                "expected {blocked} to be denied by allow_all_public"
+            );
+        }
+
+        // Adjacent globally routable addresses remain permitted.
+        for allowed in ["93.184.216.34", "2606:4700:4700::1111", "3fff:1000::1"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_non_public_reserved(ip),
+                "expected {allowed} to be public"
+            );
+            assert!(policy.check_ip(ip).is_ok());
+        }
     }
 }

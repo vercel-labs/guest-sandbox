@@ -1,7 +1,7 @@
 //! Stage B TLS MITM proxy loop, local `.internal` service relay,
 //! hybrid `GrantStore` bridge, and pure-SCB `ScbProxy::serve_intercepted_tls` path.
 
-use crate::egress::classify::{extract_hostname, extract_uri_scheme, Classification};
+use crate::egress::classify::{extract_uri_scheme, Classification};
 use crate::egress::connections::DialContext;
 use crate::egress::passthrough::{
     boxed_stream, detect_request_body_mode, detect_response_body_mode, header_first_ci,
@@ -22,6 +22,7 @@ use guest_sandbox_scb::{evaluate_request, EvalOutcome, ProxyRequest, RequestHead
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -139,7 +140,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_mitm_tls<S>(
-    authority: &crate::egress::ca::EgressAuthority,
+    authority: &Arc<crate::egress::ca::EgressAuthority>,
     guest: S,
     prefix: Vec<u8>,
     plan: &Plan,
@@ -177,7 +178,7 @@ where
         ));
     }
 
-    let server_cfg = authority.server_config_for_host(&plan.host)?;
+    let server_cfg = authority.server_config_for_host_async(&plan.host).await?;
     let hs_fut = tokio::time::timeout(handshake_timeout, start.into_stream(server_cfg));
     let tls_stream = tokio::select! {
         biased;
@@ -576,7 +577,14 @@ async fn check_mitm_policy_and_target<W: AsyncWrite + Unpin>(
         )));
     }
 
-    if verify_request_host(&req.host_headers, req.uri_authority.as_deref(), &plan.host).is_err() {
+    if verify_request_host(
+        &req.host_headers,
+        req.uri_authority.as_deref(),
+        &plan.host,
+        plan.port,
+    )
+    .is_err()
+    {
         let _ = write_rejection(guest_wr, StatusCode::FORBIDDEN).await;
         return Err(RequestPolicyVerdict::RejectedErr(NetError::InvalidInput(
             "egress: request host does not match the approved host".to_string(),
@@ -974,7 +982,9 @@ where
     }
 
     let resp_body_mode =
-        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers);
+        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers).map_err(
+            |()| NetError::Backend("egress: malformed upstream response framing".to_string()),
+        )?;
     let close_guest = !guest_keep_alive || matches!(resp_body_mode, BodyMode::UntilEof);
 
     let mut resp_headers = parsed_resp.headers;
@@ -1269,6 +1279,9 @@ fn parse_mitm_request(raw: &[u8]) -> Result<ParsedMitmRequest, ()> {
         if !valid_token(name) {
             return Err(());
         }
+        if raw_val.bytes().any(is_forbidden_header_ctl) {
+            return Err(());
+        }
         let val = raw_val.trim().to_owned();
         if name.eq_ignore_ascii_case("host") {
             host_headers.push(val.clone());
@@ -1383,26 +1396,90 @@ fn split_target_path_query(raw_target: &str) -> (&str, &str) {
     }
 }
 
+/// Reports whether `byte` is a forbidden ASCII control character in an HTTP field value
+/// per RFC 9110 §5.5 (allows HTAB `0x09`; rejects `0x00..=0x08`, `0x0a..=0x1f`, and `0x7f`).
+const fn is_forbidden_header_ctl(byte: u8) -> bool {
+    matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
+}
+
+/// Parses an HTTP authority (`host` or `host:port` / `[ipv6]:port`) per RFC 9110 §7.2,
+/// rejecting empty or out-of-range ports (such as `host:` or `host:99999`).
+fn parse_authority_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host.to_owned(), None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port = parse_valid_port(port_str)?;
+        return Some((host.to_owned(), Some(port)));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        let port = parse_valid_port(port_str)?;
+        return Some((host.to_owned(), Some(port)));
+    }
+    Some((authority.to_owned(), None))
+}
+
+fn parse_valid_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
+}
+
 fn verify_request_host(
     host_headers: &[String],
     uri_authority: Option<&str>,
     approved: &str,
+    approved_port: u16,
 ) -> Result<(), ()> {
     if host_headers.len() != 1 {
         return Err(());
     }
-    let Some(extracted) = extract_hostname(&host_headers[0]) else {
+    let Some((extracted, host_port)) = parse_authority_host_port(&host_headers[0]) else {
         return Err(());
     };
     if normalize_host_name(&extracted) != approved {
         return Err(());
     }
+    if let Some(port) = host_port {
+        if port != approved_port {
+            return Err(());
+        }
+    }
     if let Some(auth) = uri_authority {
-        let Some(auth_host) = extract_hostname(auth) else {
+        let Some((auth_host, auth_port)) = parse_authority_host_port(auth) else {
             return Err(());
         };
         if normalize_host_name(&auth_host) != approved {
             return Err(());
+        }
+        if let Some(port) = auth_port {
+            if port != approved_port {
+                return Err(());
+            }
+        }
+        if let (Some(hp), Some(ap)) = (host_port, auth_port) {
+            if hp != ap {
+                return Err(());
+            }
         }
     }
     Ok(())
@@ -2416,5 +2493,85 @@ mod tests {
         assert!(!head_str.contains("must-not-send-after-narrow"));
         let _ = proxy_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn parse_mitm_request_rejects_forbidden_header_ctl_bytes_and_allows_htab() {
+        // Forbidden ASCII CTL bytes (0x01, 0x0b, 0x1f, 0x7f) must be rejected.
+        for ctl in [0x01u8, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
+            let mut raw = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Test: a".to_vec();
+            raw.push(ctl);
+            raw.extend_from_slice(b"b\r\n\r\n");
+            assert!(
+                parse_mitm_request(&raw).is_err(),
+                "CTL byte {ctl:#04x} in header value must be rejected"
+            );
+        }
+
+        // HTAB (0x09) is permitted per RFC 9110 §5.5.
+        let valid_htab = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Test: a\tb\r\n\r\n";
+        let parsed = parse_mitm_request(valid_htab).expect("HTAB in header value must be allowed");
+        assert!(parsed
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Test" && v == "a\tb"));
+    }
+
+    #[test]
+    fn verify_request_host_checks_port_agreement_and_rejects_invalid_ports() {
+        // Valid: matching host with no port or matching explicit port.
+        assert!(verify_request_host(
+            &["api.example.com".to_string()],
+            None,
+            "api.example.com",
+            443
+        )
+        .is_ok());
+        assert!(verify_request_host(
+            &["api.example.com:443".to_string()],
+            None,
+            "api.example.com",
+            443
+        )
+        .is_ok());
+        assert!(verify_request_host(
+            &["api.example.com:8443".to_string()],
+            Some("api.example.com:8443"),
+            "api.example.com",
+            8443
+        )
+        .is_ok());
+
+        // Rejected: empty port, out-of-range port, port 0, non-numeric port, mismatched port.
+        for bad_host in [
+            "api.example.com:",
+            "api.example.com:99999",
+            "api.example.com:0",
+            "api.example.com:abc",
+            "api.example.com:8443",
+        ] {
+            assert!(
+                verify_request_host(&[bad_host.to_string()], None, "api.example.com", 443).is_err(),
+                "Host '{bad_host}' must be rejected for approved port 443"
+            );
+        }
+
+        // Rejected: URI authority port disagrees with approved port or is invalid.
+        for bad_auth in [
+            "api.example.com:",
+            "api.example.com:99999",
+            "api.example.com:8443",
+        ] {
+            assert!(
+                verify_request_host(
+                    &["api.example.com".to_string()],
+                    Some(bad_auth),
+                    "api.example.com",
+                    443
+                )
+                .is_err(),
+                "URI authority '{bad_auth}' must be rejected for approved port 443"
+            );
+        }
     }
 }

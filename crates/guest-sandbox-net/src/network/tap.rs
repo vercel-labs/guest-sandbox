@@ -87,14 +87,7 @@ impl FilteredEndpoint {
                     || dst == Ipv4Addr::BROADCAST
                     || ip.next_header() == IpProtocol::Tcp
             }
-            EthernetProtocol::Ipv6 => {
-                let payload = eth.payload();
-                if self.policies.has_subnet_deny() && !self.allows_ipv6_subnets(payload) {
-                    return false;
-                }
-                !self.policies.is_restrictive()
-            }
-            EthernetProtocol::Unknown(_) => !self.policies.is_restrictive(),
+            EthernetProtocol::Ipv6 | EthernetProtocol::Unknown(_) => false,
         }
     }
 
@@ -237,8 +230,20 @@ impl TapDevice {
     }
 
     /// Enqueues one inbound Ethernet frame for `smoltcp::Interface` to consume.
+    ///
+    /// Drops excess frames when the RX queue has reached [`MAX_TAP_RX_QUEUE`] so
+    /// outbound TX backpressure cannot grow host memory unboundedly.
     pub fn push_rx(&mut self, frame: Vec<u8>) {
+        if self.rx_queue.len() >= MAX_TAP_RX_QUEUE {
+            return;
+        }
         self.rx_queue.push_back(frame);
+    }
+
+    /// Returns the number of queued inbound frames waiting for `smoltcp::Interface`.
+    #[must_use]
+    pub fn rx_len(&self) -> usize {
+        self.rx_queue.len()
     }
 
     /// Pops the next outbound Ethernet frame emitted by `smoltcp::Interface`.
@@ -280,6 +285,8 @@ impl TxToken for TapTxToken<'_> {
     }
 }
 
+/// Maximum number of inbound Ethernet frames buffered in [`TapDevice`].
+pub const MAX_TAP_RX_QUEUE: usize = 1024;
 const MAX_TAP_TX_QUEUE: usize = 1024;
 
 impl Device for TapDevice {
@@ -459,5 +466,54 @@ mod tests {
         assert!(ep
             .try_build_icmp_echo_reply(&icmp_echo_frame(guest_mac, guest_ip, HOST_IP))
             .is_none());
+    }
+
+    #[test]
+    fn filtered_endpoint_drops_ipv6_and_unknown_ethertypes_even_under_allow_all() {
+        let policies = Arc::new(PolicyStore::new());
+        policies
+            .apply(PolicySnapshot {
+                revision: 1,
+                mode: PolicyMode::AllowAll,
+                ..PolicySnapshot::default()
+            })
+            .unwrap();
+        let ep = FilteredEndpoint::new(policies, None);
+        let guest_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        let mut ipv6_frame = vec![0u8; 14 + 40];
+        {
+            let mut eth = EthernetFrame::new_unchecked(&mut ipv6_frame);
+            eth.set_src_addr(EthernetAddress(guest_mac));
+            eth.set_dst_addr(EthernetAddress(GATEWAY_MAC));
+            eth.set_ethertype(EthernetProtocol::Ipv6);
+            let p = eth.payload_mut();
+            p[0] = 0x60;
+            p[6] = 58;
+            p[7] = 64;
+            p[8..24].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+            p[24..40].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        }
+        assert!(!ep.allows_ethernet_frame(&ipv6_frame));
+
+        let mut unknown_frame = vec![0u8; 60];
+        {
+            let mut eth = EthernetFrame::new_unchecked(&mut unknown_frame);
+            eth.set_src_addr(EthernetAddress(guest_mac));
+            eth.set_dst_addr(EthernetAddress(GATEWAY_MAC));
+            eth.set_ethertype(EthernetProtocol::Unknown(0x88cc));
+        }
+        assert!(!ep.allows_ethernet_frame(&unknown_frame));
+    }
+
+    #[test]
+    fn tap_device_push_rx_enforces_queue_cap() {
+        let mut dev = TapDevice::new();
+        for _ in 0..MAX_TAP_RX_QUEUE {
+            dev.push_rx(vec![0u8; 60]);
+        }
+        assert_eq!(dev.rx_len(), MAX_TAP_RX_QUEUE);
+        dev.push_rx(vec![1u8; 60]);
+        assert_eq!(dev.rx_len(), MAX_TAP_RX_QUEUE);
     }
 }

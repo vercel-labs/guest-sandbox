@@ -4,80 +4,24 @@ use crate::egress::connections::{ConnectionRegistry, DialContext};
 use crate::egress::{DIAL_TIMEOUT, UPSTREAM_HANDSHAKE_TIMEOUT};
 use crate::error::{NetError, NetResult};
 use crate::policy::{
-    is_reserved_service_host, is_service_vip, unmap_ip, IpPrefix, PolicyMode, PolicySnapshot,
-    PolicyStore,
+    is_reserved_service_host, is_service_vip, unmap_ip, PolicyMode, PolicySnapshot, PolicyStore,
 };
 use guest_sandbox_scb::proxy::BoxedAsyncStream;
-use guest_sandbox_scb::{DialPolicy, ErrorCode, ScbError, UpstreamDialer};
+use guest_sandbox_scb::{is_non_public_reserved, DialPolicy, ErrorCode, ScbError, UpstreamDialer};
 use rustls::pki_types::ServerName;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{lookup_host, TcpStream};
 use tokio_rustls::TlsConnector;
 
-static NON_PUBLIC_PREFIXES: LazyLock<Vec<IpPrefix>> = LazyLock::new(|| {
-    [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.0.2.0/24",
-        "192.88.99.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-        "::/96",
-        "64:ff9b::/96",
-        "64:ff9b:1::/48",
-        "100::/64",
-        "2001::/23",
-        "2001:db8::/32",
-        "2002::/16",
-        "3fff::/20",
-        "fc00::/7",
-        "fe80::/10",
-        "ff00::/8",
-    ]
-    .into_iter()
-    .map(|raw| IpPrefix::parse(raw).expect("valid static non-public prefix"))
-    .collect()
-});
-
 /// Reports whether `addr` is a globally routable public IP address, excluding private,
 /// local, metadata, transition, multicast, broadcast, and reserved ranges.
 #[must_use]
-pub fn public_address(addr: IpAddr) -> bool {
-    let addr = unmap_ip(addr);
-    if !is_global_unicast(addr) {
-        return false;
-    }
-    !NON_PUBLIC_PREFIXES
-        .iter()
-        .any(|prefix| prefix.contains(addr))
-}
-
-const fn is_global_unicast(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(v4) => {
-            !v4.is_unspecified()
-                && !v4.is_loopback()
-                && !v4.is_multicast()
-                && !v4.is_broadcast()
-                && !v4.is_link_local()
-        }
-        IpAddr::V6(v6) => {
-            !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() && !is_v6_link_local(v6)
-        }
-    }
+pub const fn public_address(addr: IpAddr) -> bool {
+    !is_non_public_reserved(addr)
 }
 
 const fn is_v6_link_local(v6: Ipv6Addr) -> bool {
@@ -221,16 +165,16 @@ impl NetUpstreamDialer {
         self
     }
 
-    /// Resolves and validates the target [`SocketAddr`] for `host:port` under `revision` and
+    /// Resolves and validates all target [`SocketAddr`]s for `host:port` under `revision` and
     /// optional `admitted` IP, cancelling immediately if `dial_ctx` is revoked.
-    pub async fn resolve_validated_addr(
+    pub async fn resolve_validated_addrs(
         &self,
         revision: u64,
         host: &str,
         port: u16,
         admitted: Option<IpAddr>,
         dial_ctx: &mut DialContext,
-    ) -> Result<SocketAddr, ScbError> {
+    ) -> Result<Vec<SocketAddr>, ScbError> {
         if dial_ctx.is_cancelled() {
             return Err(ScbError::new(
                 ErrorCode::UpstreamFailed,
@@ -261,7 +205,7 @@ impl NetUpstreamDialer {
 
         if let Ok(ip) = host.parse::<IpAddr>() {
             self.validate_ip(&snapshot, admitted, ip)?;
-            return Ok(SocketAddr::new(unmap_ip(ip), port));
+            return Ok(vec![SocketAddr::new(unmap_ip(ip), port)]);
         }
 
         if is_reserved_service_host(host) {
@@ -303,11 +247,34 @@ impl NetUpstreamDialer {
                 "policy revision expired or changed during DNS resolution",
             ));
         }
+        let mut validated = Vec::with_capacity(resolved.len());
         for addr in &resolved {
             self.validate_ip(&post_snapshot, admitted, addr.ip())?;
+            validated.push(SocketAddr::new(unmap_ip(addr.ip()), port));
         }
 
-        Ok(SocketAddr::new(unmap_ip(resolved[0].ip()), port))
+        Ok(validated)
+    }
+
+    /// Resolves and validates the first target [`SocketAddr`] for `host:port` under `revision` and
+    /// optional `admitted` IP, cancelling immediately if `dial_ctx` is revoked.
+    pub async fn resolve_validated_addr(
+        &self,
+        revision: u64,
+        host: &str,
+        port: u16,
+        admitted: Option<IpAddr>,
+        dial_ctx: &mut DialContext,
+    ) -> Result<SocketAddr, ScbError> {
+        let addrs = self
+            .resolve_validated_addrs(revision, host, port, admitted, dial_ctx)
+            .await?;
+        addrs.into_iter().next().ok_or_else(|| {
+            ScbError::new(
+                ErrorCode::UpstreamFailed,
+                "upstream DNS lookup returned no addresses",
+            )
+        })
     }
 
     /// Validates a single resolved IP against both [`DialPolicy::check_ip`] (unless explicitly
@@ -347,24 +314,11 @@ impl NetUpstreamDialer {
         is_tls: bool,
     ) -> Result<BoxedAsyncStream, ScbError> {
         let mut dial_ctx = self.connections.dial_context(revision);
-        let target = self
-            .resolve_validated_addr(revision, host, port, admitted, &mut dial_ctx)
+        let targets = self
+            .resolve_validated_addrs(revision, host, port, admitted, &mut dial_ctx)
             .await?;
 
-        let connect_fut = tokio::time::timeout(self.dial_timeout, TcpStream::connect(target));
-        let tcp = tokio::select! {
-            biased;
-            () = dial_ctx.cancelled() => {
-                return Err(ScbError::new(
-                    ErrorCode::UpstreamFailed,
-                    "upstream TCP dial cancelled by policy revision change",
-                ));
-            }
-            res = connect_fut => {
-                res.map_err(|_| ScbError::new(ErrorCode::UpstreamFailed, "upstream TCP dial timed out"))?
-                    .map_err(|_| ScbError::new(ErrorCode::UpstreamFailed, "upstream TCP dial failed"))?
-            }
-        };
+        let tcp = connect_first_reachable(&targets, self.dial_timeout, &mut dial_ctx).await?;
 
         if !is_tls {
             return Ok(Box::new(tcp) as BoxedAsyncStream);
@@ -458,6 +412,42 @@ pub fn is_link_local_or_broadcast(addr: IpAddr) -> bool {
     }
 }
 
+async fn connect_first_reachable(
+    targets: &[SocketAddr],
+    dial_timeout: Duration,
+    dial_ctx: &mut DialContext,
+) -> Result<TcpStream, ScbError> {
+    let mut timed_out = false;
+    for &target in targets {
+        let connect_fut = tokio::time::timeout(dial_timeout, TcpStream::connect(target));
+        tokio::select! {
+            biased;
+            () = dial_ctx.cancelled() => {
+                return Err(ScbError::new(
+                    ErrorCode::UpstreamFailed,
+                    "upstream TCP dial cancelled by policy revision change",
+                ));
+            }
+            res = connect_fut => match res {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(_)) => {}
+                Err(_) => timed_out = true,
+            },
+        }
+    }
+    if timed_out {
+        Err(ScbError::new(
+            ErrorCode::UpstreamFailed,
+            "upstream TCP dial timed out",
+        ))
+    } else {
+        Err(ScbError::new(
+            ErrorCode::UpstreamFailed,
+            "upstream TCP dial failed",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +526,47 @@ mod tests {
             .err()
             .expect("non-allowlisted host must be denied");
         assert_eq!(err.code, ErrorCode::EndpointDenied);
+    }
+
+    #[test]
+    fn public_address_rejects_site_local_and_test_nets() {
+        for addr in [
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "192.88.99.1",
+            "2001:db8::1",
+            "3fff::1",
+            "fec0::1",
+        ] {
+            assert!(
+                !public_address(addr.parse().unwrap()),
+                "expected {addr} to be non-public"
+            );
+        }
+        assert!(public_address("93.184.216.34".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn connect_first_reachable_falls_back_past_unreachable_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+
+        // Find an immediately-closed ephemeral port on loopback to put ahead of `live_addr`.
+        let closed_addr = {
+            let tmp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap()
+        };
+
+        let conns = ConnectionRegistry::new();
+        let mut dial_ctx = conns.dial_context(0);
+        let stream = connect_first_reachable(
+            &[closed_addr, live_addr],
+            Duration::from_secs(2),
+            &mut dial_ctx,
+        )
+        .await
+        .expect("should fall back to second reachable address");
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 /// Synchronous cancellation/close hook registered with [`ConnectionRegistry`] or
 /// `ServiceConnections`.
@@ -25,6 +25,7 @@ impl FlowCloser for WatchCloser {
 struct RetireBarrier {
     done: Mutex<bool>,
     cv: Condvar,
+    notify: Notify,
 }
 
 impl RetireBarrier {
@@ -32,6 +33,7 @@ impl RetireBarrier {
         Arc::new(Self {
             done: Mutex::new(false),
             cv: Condvar::new(),
+            notify: Notify::new(),
         })
     }
 
@@ -42,6 +44,7 @@ impl RetireBarrier {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = true;
         self.cv.notify_all();
+        self.notify.notify_waiters();
     }
 
     fn wait(&self) {
@@ -54,6 +57,22 @@ impl RetireBarrier {
                 .cv
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    async fn wait_async(&self) {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let guard = self
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard {
+                    return;
+                }
+            }
+            notified.await;
         }
     }
 }
@@ -158,6 +177,65 @@ impl ConnectionRegistry {
             closer.close();
         }
         drop(guard_barrier);
+    }
+
+    /// Async variant of [`Self::revoke`] that awaits any in-progress retirement barrier
+    /// using [`tokio::sync::Notify`] instead of blocking a Tokio worker thread on a
+    /// [`std::sync::Condvar`].
+    pub async fn revoke_async(&self, revision: u64) {
+        enum RevokeAction {
+            WaitExisting(Option<Arc<RetireBarrier>>),
+            Retire {
+                items: HashMap<u64, Arc<dyn FlowCloser>>,
+                prev: Option<Arc<RetireBarrier>>,
+                guard_barrier: BarrierGuard,
+            },
+        }
+
+        let action = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed || revision <= state.revision {
+                RevokeAction::WaitExisting(state.retiring.clone())
+            } else {
+                let _ = state.revoked_tx.send(true);
+                let (new_tx, _) = watch::channel(false);
+                state.revoked_tx = new_tx;
+                let items = std::mem::take(&mut state.items);
+                state.revision = revision;
+                state.blocked = false;
+                let barrier = RetireBarrier::new();
+                let prev = state.retiring.replace(barrier.clone());
+                RevokeAction::Retire {
+                    items,
+                    prev,
+                    guard_barrier: BarrierGuard(barrier),
+                }
+            }
+        };
+
+        match action {
+            RevokeAction::WaitExisting(wait) => {
+                if let Some(barrier) = wait {
+                    barrier.wait_async().await;
+                }
+            }
+            RevokeAction::Retire {
+                items,
+                prev,
+                guard_barrier,
+            } => {
+                if let Some(prev_barrier) = prev {
+                    prev_barrier.wait_async().await;
+                }
+                for closer in items.into_values() {
+                    closer.close();
+                }
+                drop(guard_barrier);
+            }
+        }
     }
 
     /// Retires `revision` without allowing late dials to register. Only a strictly newer
@@ -393,6 +471,51 @@ mod tests {
         }
         t1.join().unwrap();
         t2.join().unwrap();
+        assert!(done2.load(Ordering::SeqCst));
+        assert!(reg.add_cancel_for_revision(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn revoke_async_waits_for_in_progress_close_without_blocking() {
+        let reg = Arc::new(ConnectionRegistry::new());
+        reg.revoke(1);
+
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let closer = Arc::new(BlockingCloser {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let _guard = reg.add_for_revision(1, closer).unwrap();
+
+        let reg1 = Arc::clone(&reg);
+        let t1 = std::thread::spawn(move || reg1.revoke(2));
+
+        {
+            let mut g = started.0.lock().unwrap();
+            while !*g {
+                g = started.1.wait(g).unwrap();
+            }
+        }
+
+        let reg2 = Arc::clone(&reg);
+        let done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2_flag = Arc::clone(&done2);
+        let task2 = tokio::spawn(async move {
+            reg2.revoke_async(2).await;
+            done2_flag.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!done2.load(Ordering::SeqCst));
+
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        t1.join().unwrap();
+        task2.await.unwrap();
         assert!(done2.load(Ordering::SeqCst));
         assert!(reg.add_cancel_for_revision(1).is_none());
     }

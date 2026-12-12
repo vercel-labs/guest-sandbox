@@ -254,7 +254,7 @@ impl PolicyResolver {
             ));
         }
 
-        self.connections.revoke(current.revision);
+        self.connections.revoke_async(current.revision).await;
         let mut dial_ctx = self.connections.dial_context(current.revision);
         let lookup_fut = tokio::time::timeout(self.dial_timeout, self.host_lookup.lookup_ip(host));
         let addresses = tokio::select! {
@@ -310,7 +310,7 @@ impl PolicyResolver {
                 "DNS query type is not allowed".to_string(),
             ));
         }
-        self.connections.revoke(current.revision);
+        self.connections.revoke_async(current.revision).await;
         let mut dial_ctx = self.connections.dial_context(current.revision);
         let lookup_fut = tokio::time::timeout(
             self.dial_timeout,

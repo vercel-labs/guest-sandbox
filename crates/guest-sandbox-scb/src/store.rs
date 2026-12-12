@@ -55,6 +55,12 @@ pub struct StoreDiff {
     pub retire_grant_ids: Vec<String>,
 }
 
+/// Maximum number of retained tombstones per category (`revoked` and `expired`).
+///
+/// Oldest entries are evicted FIFO once the cap is reached so long-lived sandboxes
+/// with frequent token rotation cannot grow tombstone memory unboundedly.
+pub const MAX_TOMBSTONES: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub(crate) struct TombstoneEntry {
     pub placeholder: Placeholder,
@@ -735,6 +741,10 @@ fn record_single_tombstone(
         }
         existing.declared_query_params.extend(query_params);
     } else {
+        if target.len() >= MAX_TOMBSTONES {
+            let overflow = target.len() + 1 - MAX_TOMBSTONES;
+            target.drain(..overflow);
+        }
         target.push(TombstoneEntry {
             placeholder: ph,
             endpoints: grant.profile.endpoints.clone(),
@@ -993,5 +1003,89 @@ mod tests {
             .commit_refresh_if_unrevoked(refresh_rgen, &[wide])
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn tombstones_are_capped_with_fifo_eviction() {
+        let clock = Arc::new(FakeClock::new(1_700_000_000));
+        let store = GrantStore::with_clock(clock.clone());
+
+        let total = MAX_TOMBSTONES + 25;
+        for i in 0..total {
+            let ph = format!("scb_ph_v1_rev_{i:020}");
+            let g = json!({
+                "spec_version": "0.1",
+                "grant_id": format!("gr-rev-{i}"),
+                "expires_at": null,
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "api",
+                    "credentials": [{ "id": "t", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }],
+                    "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                },
+                "bindings": {
+                    "t": {
+                        "placeholder": ph,
+                        "secret": { "kind": "inline", "value": "secret-val" }
+                    }
+                }
+            });
+            store.set_grants_json(&[g]).unwrap();
+            assert!(store.revoke_grant(&format!("gr-rev-{i}")));
+        }
+
+        let snap = store.snapshot_for_eval();
+        assert_eq!(snap.revoked_tombstones.len(), MAX_TOMBSTONES);
+        // Oldest entries (0..25) were evicted; newest entry is retained.
+        assert!(!snap
+            .revoked_tombstones
+            .iter()
+            .any(|t| t.placeholder.ct_eq("scb_ph_v1_rev_00000000000000000000")));
+        let newest = format!("scb_ph_v1_rev_{:020}", total - 1);
+        assert!(snap
+            .revoked_tombstones
+            .iter()
+            .any(|t| t.placeholder.ct_eq(&newest)));
+
+        // Also verify expired tombstones enforce the same cap.
+        for i in 0..total {
+            let ph = format!("scb_ph_v1_exp_{i:020}");
+            let exp_ts = clock.now() + Duration::seconds(10);
+            let g = json!({
+                "spec_version": "0.1",
+                "grant_id": format!("gr-exp-{i}"),
+                "expires_at": exp_ts.format(&Rfc3339).unwrap(),
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "api",
+                    "credentials": [{ "id": "t", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }],
+                    "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                },
+                "bindings": {
+                    "t": {
+                        "placeholder": ph,
+                        "secret": { "kind": "inline", "value": "secret-val" }
+                    }
+                }
+            });
+            store.set_grants_json(&[g]).unwrap();
+            clock.advance(20);
+            let evicted = store.retire_expired(clock.now());
+            assert_eq!(evicted, vec![format!("gr-exp-{i}")]);
+        }
+
+        let snap2 = store.snapshot_for_eval();
+        assert_eq!(snap2.expired_tombstones.len(), MAX_TOMBSTONES);
+        assert!(!snap2
+            .expired_tombstones
+            .iter()
+            .any(|t| t.placeholder.ct_eq("scb_ph_v1_exp_00000000000000000000")));
+        let newest_exp = format!("scb_ph_v1_exp_{:020}", total - 1);
+        assert!(snap2
+            .expired_tombstones
+            .iter()
+            .any(|t| t.placeholder.ct_eq(&newest_exp)));
     }
 }

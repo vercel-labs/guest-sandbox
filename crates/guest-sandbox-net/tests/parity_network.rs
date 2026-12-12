@@ -2728,8 +2728,13 @@ fn test_filtered_endpoint_subnet_deny_allows_and_drops_packets() {
     assert!(!endpoint.allows_ethernet_frame(&make_ipv4_frame(Ipv4Addr::new(10, 2, 3, 4))));
     assert!(endpoint.allows_ethernet_frame(&make_ipv4_frame(Ipv4Addr::new(198, 51, 100, 10))));
     assert!(endpoint.allows_ethernet_frame(&make_ipv4_frame(GATEWAY_IP)));
+    // IPv6 EtherType frames are always dropped at L2 because smoltcp::Interface only handles IPv4/ARP.
     assert!(!endpoint.allows_ethernet_frame(&make_ipv6_frame("fd12::1".parse().expect("fd12"))));
-    assert!(endpoint.allows_ethernet_frame(&make_ipv6_frame("2001:db8::1".parse().expect("2001"))));
+    assert!(!endpoint.allows_ethernet_frame(&make_ipv6_frame("2001:db8::1".parse().expect("2001"))));
+    assert!(!endpoint.allows_ipv6_subnets(&make_ipv6_frame("fd12::1".parse().expect("fd12"))[14..]));
+    assert!(
+        endpoint.allows_ipv6_subnets(&make_ipv6_frame("2001:db8::1".parse().expect("2001"))[14..])
+    );
 }
 
 #[test]
