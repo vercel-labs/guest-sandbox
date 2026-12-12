@@ -5,6 +5,7 @@ use clap::Args;
 use guest_sandbox_core::runtime::{
     default_images_dir, default_runtime_dir, default_sandboxes_dir, DEFAULT_BASE_IMAGE_FILENAME,
 };
+use guest_sandbox_core::SandboxFeature;
 #[cfg(target_os = "linux")]
 use guest_sandbox_linux::{KvmStatus, ReflinkStatus};
 use guest_sandbox_oci::{
@@ -76,6 +77,9 @@ pub(crate) struct DoctorReport {
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) provider: String,
+    pub(crate) provider_features: Vec<SandboxFeature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vmm_version: Option<String>,
     pub(crate) ready: bool,
     pub(crate) virtualization: VirtualizationCheck,
     pub(crate) storage: StorageCheck,
@@ -264,16 +268,79 @@ pub(crate) fn collect_report(data_dir: &Path) -> DoctorReport {
         "aarch64" => "arm64",
         other => other,
     };
+    let provider_features =
+        collect_provider_features(virtualization.save_restore_supported.unwrap_or(false));
+    let vmm_version = probe_local_vmm_version();
 
     DoctorReport {
         os: std::env::consts::OS.to_string(),
         arch: arch.to_string(),
         provider,
+        provider_features,
+        vmm_version,
         ready,
         virtualization,
         storage,
         runtime_artifacts,
         remediation,
+    }
+}
+
+fn collect_provider_features(process_persistence: bool) -> Vec<SandboxFeature> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = process_persistence;
+        return Vec::new();
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let mut features = vec![
+            SandboxFeature::Commands,
+            SandboxFeature::Files,
+            SandboxFeature::Routes,
+            SandboxFeature::TimeoutExtension,
+            SandboxFeature::Snapshots,
+            SandboxFeature::NetworkPolicy,
+            SandboxFeature::UserlandSpawning,
+            SandboxFeature::InteractivePty,
+            SandboxFeature::ServiceRegistration,
+        ];
+        if process_persistence {
+            features.push(SandboxFeature::ProcessPersistence);
+        }
+        features
+    }
+}
+
+fn probe_local_vmm_version() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::env::var_os(guest_sandbox_core::runtime::ENV_VMM_BINARY)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let cached = guest_sandbox_linux::default_vmm_binary_path();
+                cached.is_file().then_some(cached)
+            })?;
+        guest_sandbox_linux::probe_firecracker_version(&path).ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let path = std::env::var_os(guest_sandbox_core::runtime::ENV_VMM_BINARY)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let cached =
+                    default_runtime_dir().join(guest_sandbox_windows::DEFAULT_VMM_BINARY_FILENAME);
+                cached.is_file().then_some(cached)
+            })?;
+        guest_sandbox_windows::probe_openvmm_version(&path).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
     }
 }
 
@@ -510,6 +577,8 @@ mod tests {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
             provider: "kvm-firecracker".to_string(),
+            provider_features: vec![SandboxFeature::Commands, SandboxFeature::InteractivePty],
+            vmm_version: Some("1.11.0".to_string()),
             ready: false,
             virtualization: VirtualizationCheck {
                 status: "fail".to_string(),
@@ -555,6 +624,8 @@ mod tests {
         let json = serde_json::to_string(&not_ready).unwrap();
         assert!(json.contains("\"ready\":false"), "{json}");
         assert!(json.contains("\"kvm-firecracker\""), "{json}");
+        assert!(json.contains("\"providerFeatures\""), "{json}");
+        assert!(json.contains("\"vmmVersion\":\"1.11.0\""), "{json}");
     }
 
     #[test]
@@ -563,6 +634,8 @@ mod tests {
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
             provider: "whp-openvmm".to_string(),
+            provider_features: vec![SandboxFeature::Commands, SandboxFeature::InteractivePty],
+            vmm_version: None,
             ready: false,
             virtualization: VirtualizationCheck {
                 status: "fail".to_string(),

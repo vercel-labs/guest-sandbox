@@ -3,18 +3,14 @@
 mod daemon_client;
 mod doctor;
 mod grants;
-mod image_bundle;
 mod pty_client;
 mod run_cmd;
-mod runtime_image;
 mod sandbox_cmd;
 
 use anyhow::{bail, Context};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::{Parser, Subcommand, ValueEnum};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use guest_sandbox_core::runtime::default_sandboxes_dir;
 #[cfg(any(target_os = "macos", test))]
 use guest_sandbox_core::runtime::DEFAULT_VZ_RUNNER_FILENAME;
 use guest_sandbox_core::runtime::{
@@ -24,15 +20,14 @@ use guest_sandbox_core::runtime::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use guest_sandbox_core::runtime::{default_base_image_path, default_initrd_filename};
+use guest_sandbox_core::SandboxArchitecture;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use guest_sandbox_core::{
     CommandStatus, CommandWait, CreateCommandRequest, CreateSandboxRequest, FileWrite,
-    ReadFileRequest, SandboxProvider, WriteFilesRequest,
+    ReadFileRequest, SandboxId, SandboxProvider, WriteFilesRequest,
 };
-use guest_sandbox_core::{SandboxArchitecture, SandboxId, SandboxInfo, SandboxStatus};
 #[cfg(target_os = "linux")]
 use guest_sandbox_linux::{
-    check_linux_host_readiness, probe_firecracker_version,
     unpack_oci_layers as linux_unpack_oci_layers, LinuxConfig, LinuxImageResolver, LinuxProvider,
     UnpackOciRequest as LinuxUnpackOciRequest, DEFAULT_VMM_BINARY_FILENAME,
 };
@@ -47,18 +42,15 @@ use guest_sandbox_vz::{
 };
 #[cfg(target_os = "windows")]
 use guest_sandbox_windows::{
-    check_windows_host_readiness, default_short_socket_root_dir, probe_openvmm_version,
-    unpack_oci_layers as windows_unpack_oci_layers, UnpackOciRequest as WindowsUnpackOciRequest,
-    WindowsConfig, WindowsImageResolver, WindowsProvider, DEFAULT_VMM_BINARY_FILENAME,
+    default_short_socket_root_dir, unpack_oci_layers as windows_unpack_oci_layers,
+    UnpackOciRequest as WindowsUnpackOciRequest, WindowsConfig, WindowsImageResolver,
+    WindowsProvider, DEFAULT_VMM_BINARY_FILENAME,
 };
-use std::{
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug, Parser)]
-#[command(name = "guest-sandbox")]
-#[command(about = "Manage local sandboxes and pure-OCI ext4 images")]
+#[command(name = "guest-sandbox", version)]
+#[command(about = "Run commands, coding agents, and local microVMs safely in isolated sandboxes")]
 struct Args {
     /// Disable automatic GHCR runtime/image downloads; require pre-cached or explicit files.
     #[arg(long, global = true, env = "GUEST_SANDBOX_OFFLINE")]
@@ -69,47 +61,13 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Print CLI and contract health.
-    Health,
-    /// Check host virtualization, storage, and runtime cache readiness (macOS, Linux, and Windows).
-    Doctor(doctor::DoctorArgs),
-    /// Query host virtualization capabilities (`Virtualization.framework` on macOS, KVM Firecracker on Linux, WHP `OpenVMM` on Windows).
-    Capabilities {
-        /// Optional explicit path to the `guest-sandbox-vz` Swift runner binary (macOS).
-        #[arg(long, env = ENV_VZ_RUNNER)]
-        vz_runner: Option<PathBuf>,
-        /// Optional explicit path to the VMM binary (Firecracker on Linux, `OpenVMM` on Windows).
-        #[arg(long, env = ENV_VMM_BINARY)]
-        vmm_binary: Option<PathBuf>,
-    },
-    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`).
-    Runtime {
-        #[command(subcommand)]
-        command: RuntimeCommand,
-    },
-    /// Unpack or validate pure-OCI ext4 root filesystem images.
-    Image {
-        #[command(subcommand)]
-        command: ImageCommand,
-    },
-    /// Package or install verified pure-OCI ext4 runtime disk bundles.
-    RuntimeImage {
-        #[command(subcommand)]
-        command: runtime_image::Command,
-    },
-    /// Manage per-sandbox credential-binding grants on a running daemon.
-    Grants(grants::GrantsArgs),
-    /// Manage the per-user default `guest-sandbox-daemon` (`start`, `status`, `stop`).
-    Daemon(sandbox_cmd::DaemonArgs),
-    /// Print shell `export` lines for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.
-    Env(sandbox_cmd::EnvArgs),
     /// Create a sandbox, optionally copy a workspace and bind SCB credentials, and run a command.
     Run(run_cmd::RunArgs),
     /// Create a new sandbox on the local daemon.
     Create(sandbox_cmd::CreateArgs),
     /// List sandboxes on the local daemon.
-    #[command(alias = "ls")]
-    List(sandbox_cmd::ListArgs),
+    #[command(alias = "list")]
+    Ls(sandbox_cmd::ListArgs),
     /// Execute a command in an existing sandbox.
     Exec(sandbox_cmd::ExecArgs),
     /// Open an interactive PTY shell inside an existing running sandbox.
@@ -120,10 +78,26 @@ enum Command {
     Rm(sandbox_cmd::SandboxIdArgs),
     /// Copy files between the host and a sandbox (`<local>` <-> `<sandbox>:<path>`).
     Cp(sandbox_cmd::CpArgs),
-    /// Create a snapshot of an existing sandbox.
-    Snapshot(sandbox_cmd::SnapshotCreateArgs),
-    /// List or delete sandbox snapshots.
-    Snapshots(sandbox_cmd::SnapshotsArgs),
+    /// Create, list, or delete sandbox snapshots (`create`, `ls`, `rm`).
+    Snapshot(sandbox_cmd::SnapshotArgs),
+    /// Manage per-sandbox credential-binding grants on a running daemon.
+    Grants(grants::GrantsArgs),
+    /// Manage the per-user default `guest-sandbox-daemon` (`start`, `status`, `stop`).
+    Daemon(sandbox_cmd::DaemonArgs),
+    /// Print shell environment exports for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.
+    Env(sandbox_cmd::EnvArgs),
+    /// Check host virtualization, storage, capabilities, and runtime cache readiness.
+    Doctor(doctor::DoctorArgs),
+    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`).
+    Runtime {
+        #[command(subcommand)]
+        command: RuntimeCommand,
+    },
+    /// Pull, list, remove, unpack, or validate pure-OCI ext4 root filesystem images.
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -263,41 +237,6 @@ async fn main() -> anyhow::Result<()> {
     let offline = args.offline;
 
     match args.command {
-        Command::Health => {
-            let now = unix_time_ms();
-            let info = SandboxInfo {
-                id: SandboxId::new(),
-                status: SandboxStatus::Created,
-                architecture: SandboxArchitecture::Arm64,
-                image: None,
-                default_cwd: None,
-                routes: Vec::new(),
-                name: None,
-                persistent: false,
-                persist_processes: false,
-                labels: std::collections::BTreeMap::new(),
-                resources: guest_sandbox_core::SandboxResources::default(),
-                created_at_unix_ms: now,
-                expires_at_unix_ms: None,
-                timeout_ms: None,
-                status_updated_at_unix_ms: 0,
-                network_policy: None,
-            };
-            println!("{}", serde_json::to_string_pretty(&info)?);
-        }
-        Command::Doctor(doctor_args) => doctor::run(&doctor_args)?,
-        Command::Capabilities {
-            vz_runner,
-            vmm_binary,
-        } => {
-            run_capabilities_command(vz_runner, vmm_binary, offline).await?;
-        }
-        Command::Runtime { command } => run_runtime_command(command, offline).await?,
-        Command::Image { command } => run_image_command(command, offline).await?,
-        Command::RuntimeImage { command } => runtime_image::run(command)?,
-        Command::Grants(grants_args) => grants::run(grants_args).await?,
-        Command::Daemon(daemon_args) => sandbox_cmd::run_daemon(daemon_args, offline).await?,
-        Command::Env(env_args) => sandbox_cmd::run_env(env_args, offline).await?,
         Command::Run(run_args) => {
             let code = run_cmd::run_command(run_args, offline).await?;
             if code != 0 {
@@ -305,7 +244,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Create(create_args) => sandbox_cmd::run_create(create_args, offline).await?,
-        Command::List(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
+        Command::Ls(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
         Command::Exec(exec_args) => {
             let code = sandbox_cmd::run_exec(exec_args, offline).await?;
             if code != 0 {
@@ -321,137 +260,16 @@ async fn main() -> anyhow::Result<()> {
         Command::Stop(stop_args) => sandbox_cmd::run_stop(stop_args, offline).await?,
         Command::Rm(rm_args) => sandbox_cmd::run_rm(rm_args, offline).await?,
         Command::Cp(cp_args) => sandbox_cmd::run_cp(cp_args, offline).await?,
-        Command::Snapshot(snap_args) => {
-            sandbox_cmd::run_snapshot_create(snap_args, offline).await?;
-        }
-        Command::Snapshots(snaps_args) => sandbox_cmd::run_snapshots(snaps_args, offline).await?,
+        Command::Snapshot(snap_args) => sandbox_cmd::run_snapshot(snap_args, offline).await?,
+        Command::Grants(grants_args) => grants::run(grants_args, offline).await?,
+        Command::Daemon(daemon_args) => sandbox_cmd::run_daemon(daemon_args, offline).await?,
+        Command::Env(env_args) => sandbox_cmd::run_env(env_args, offline).await?,
+        Command::Doctor(doctor_args) => doctor::run(&doctor_args)?,
+        Command::Runtime { command } => run_runtime_command(command, offline).await?,
+        Command::Image { command } => run_image_command(command, offline).await?,
     }
 
     Ok(())
-}
-
-#[allow(clippy::too_many_lines)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    allow(clippy::unused_async)
-)]
-async fn run_capabilities_command(
-    vz_runner: Option<PathBuf>,
-    vmm_binary: Option<PathBuf>,
-    offline: bool,
-) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = vmm_binary;
-        let runner = resolve_or_pull_runtime_file(
-            vz_runner,
-            DEFAULT_VZ_RUNNER_FILENAME,
-            "--vz-runner",
-            RuntimeComponent::VzRunner,
-            offline,
-        )
-        .await?;
-        let caps =
-            query_vz_capabilities(&runner).map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        println!("{}", serde_json::to_string_pretty(&caps)?);
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = vz_runner;
-        let doctor_report = check_linux_host_readiness(&default_sandboxes_dir());
-        let vmm_path = if let Ok(path) = resolve_or_pull_runtime_file(
-            vmm_binary,
-            DEFAULT_VMM_BINARY_FILENAME,
-            "--vmm-binary",
-            RuntimeComponent::Firecracker,
-            offline,
-        )
-        .await
-        {
-            Some(path)
-        } else {
-            let cached = guest_sandbox_linux::default_vmm_binary_path();
-            cached.is_file().then_some(cached)
-        };
-        let firecracker_version = vmm_path
-            .as_deref()
-            .and_then(|p| probe_firecracker_version(p).ok());
-        let provider = LinuxProvider::new(LinuxConfig::default());
-        let caps = provider
-            .capabilities()
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "provider": caps.provider,
-                "architectures": caps.architectures,
-                "features": caps.features,
-                "kvm": doctor_report.kvm_status,
-                "reflink": doctor_report.reflink_status,
-                "isWsl": doctor_report.is_wsl,
-                "vmmBinary": vmm_path,
-                "firecrackerVersion": firecracker_version,
-            }))?
-        );
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = vz_runner;
-        let doctor_report = check_windows_host_readiness(&default_sandboxes_dir());
-        let vmm_path = if let Ok(path) = resolve_or_pull_runtime_file(
-            vmm_binary,
-            DEFAULT_VMM_BINARY_FILENAME,
-            "--vmm-binary",
-            RuntimeComponent::Openvmm,
-            offline,
-        )
-        .await
-        {
-            Some(path)
-        } else {
-            cli_runtime_installer()
-                .ok()
-                .and_then(|installer| installer.status().ok())
-                .and_then(|statuses| {
-                    statuses
-                        .into_iter()
-                        .find(|s| s.component == RuntimeComponent::Openvmm && s.path.is_file())
-                        .map(|s| s.path)
-                })
-        };
-        let openvmm_version = vmm_path
-            .as_deref()
-            .and_then(|p| probe_openvmm_version(p).ok());
-        let provider = WindowsProvider::new(WindowsConfig::default());
-        let caps = provider
-            .capabilities()
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "provider": caps.provider,
-                "architectures": caps.architectures,
-                "features": caps.features,
-                "whp": doctor_report.whp_status,
-                "storage": doctor_report.storage_status,
-                "vmmBinary": vmm_path,
-                "openvmmVersion": openvmm_version,
-            }))?
-        );
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (vz_runner, vmm_binary, offline);
-        bail!(
-            "guest-sandbox capabilities is supported on macOS, Linux, and Windows (current OS: {})",
-            std::env::consts::OS
-        );
-    }
 }
 
 async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::Result<()> {
@@ -1489,22 +1307,13 @@ async fn run_sandbox_smoke_probes<P: SandboxProvider>(
     Ok(())
 }
 
-fn unix_time_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_image_unpack_and_check_and_capabilities_cli_args() {
+    #[allow(clippy::too_many_lines)]
+    fn parses_distilled_cli_args_and_rejects_retired_commands() {
         let unpack = Args::try_parse_from([
             "guest-sandbox",
             "image",
@@ -1566,9 +1375,6 @@ mod tests {
             }
         ));
 
-        let caps = Args::try_parse_from(["guest-sandbox", "capabilities"]).unwrap();
-        assert!(matches!(caps.command, Command::Capabilities { .. }));
-
         let runtime_pull = Args::try_parse_from([
             "guest-sandbox",
             "runtime",
@@ -1597,8 +1403,64 @@ mod tests {
             }
         ));
 
-        // Retired `vfkit` subcommand must fail to parse.
+        // Primary `ls` and alias `list` both parse to `Command::Ls`.
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "ls"])
+                .unwrap()
+                .command,
+            Command::Ls(_)
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "list"])
+                .unwrap()
+                .command,
+            Command::Ls(_)
+        ));
+
+        // Unified `snapshot` subcommands (`create`, `ls`/`list`, `rm`).
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "snapshot", "create", "demo"])
+                .unwrap()
+                .command,
+            Command::Snapshot(sandbox_cmd::SnapshotArgs {
+                command: sandbox_cmd::SnapshotCommand::Create { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "snapshot", "ls"])
+                .unwrap()
+                .command,
+            Command::Snapshot(sandbox_cmd::SnapshotArgs {
+                command: sandbox_cmd::SnapshotCommand::Ls { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "snapshot", "list"])
+                .unwrap()
+                .command,
+            Command::Snapshot(sandbox_cmd::SnapshotArgs {
+                command: sandbox_cmd::SnapshotCommand::Ls { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["guest-sandbox", "snapshot", "rm", "snap-1"])
+                .unwrap()
+                .command,
+            Command::Snapshot(sandbox_cmd::SnapshotArgs {
+                command: sandbox_cmd::SnapshotCommand::Rm { .. },
+                ..
+            })
+        ));
+
+        // Retired subcommands must fail to parse.
         assert!(Args::try_parse_from(["guest-sandbox", "vfkit", "image", "check"]).is_err());
+        assert!(Args::try_parse_from(["guest-sandbox", "health"]).is_err());
+        assert!(Args::try_parse_from(["guest-sandbox", "capabilities"]).is_err());
+        assert!(Args::try_parse_from(["guest-sandbox", "runtime-image", "verify"]).is_err());
+        assert!(Args::try_parse_from(["guest-sandbox", "snapshots"]).is_err());
 
         let grants_set =
             Args::try_parse_from(["guest-sandbox", "grants", "set", "box-1", "--grants", "[]"])
@@ -1645,21 +1507,6 @@ mod tests {
                 json: true,
                 data_dir: Some(ref dir),
             }) if dir == std::path::Path::new("/tmp/sbx")
-        ));
-
-        let caps = Args::try_parse_from([
-            "guest-sandbox",
-            "capabilities",
-            "--vmm-binary",
-            "/usr/local/bin/firecracker",
-        ])
-        .unwrap();
-        assert!(matches!(
-            caps.command,
-            Command::Capabilities {
-                vmm_binary: Some(ref p),
-                ..
-            } if p == std::path::Path::new("/usr/local/bin/firecracker")
         ));
 
         let unpack = Args::try_parse_from([

@@ -54,7 +54,7 @@ guest-sandbox run \
 
 What happens under the hood:
 
-1. **Isolated microVM**: `guest-sandbox` boots a fresh Linux microVM on your host hypervisor (Apple Virtualization on macOS, Firecracker KVM on Linux, OpenVMM on Windows) and copies `.` into `/vercel/sandbox` (refusing symlinks so an untrusted directory tree can't read outside the path you selected).
+1. **Isolated microVM**: `guest-sandbox` boots a fresh Linux microVM on your host hypervisor (Apple Virtualization on macOS, Firecracker KVM on Linux, OpenVMM on Windows) and copies `.` into `/vercel/sandbox` using `.gitignore`-aware traversal (preserving `.git` by default so `git diff` works inside the VM, with `--no-git` to opt out, and safely skipping symlinks so an untrusted directory tree can't read outside the workspace).
 2. **Placeholder only inside the VM**: `--grant ai-gateway` reads `AI_GATEWAY_API_KEY` on the host, mints a fresh opaque placeholder (`scb_ph_v1_...`), injects that placeholder into the guest's `AI_GATEWAY_API_KEY`, and allows `ai-gateway.vercel.sh` in the VM's network policy.
 3. **Scoped substitution at egress**: When the agent calls `https://ai-gateway.vercel.sh`, the host egress proxy verifies TLS SNI against HTTP `Host`, checks the placeholder and grant TTL, and swaps in your real key only on the wire.
 4. **Clean teardown**: Unnamed `guest-sandbox run` sandboxes are ephemeral and removed when the command exits.
@@ -89,7 +89,7 @@ If a prompt injection or malicious `postinstall` script dumps `/proc/self/enviro
       title: "github",
       meta: "api.github.com · Authorization: Bearer",
       description:
-        "Reads GH_TOKEN on the host and injects a placeholder into guest GH_TOKEN.",
+        "Reads GH_TOKEN (or falls back to GITHUB_TOKEN) on the host and injects a placeholder into guest GH_TOKEN.",
     },
   ]}
 />

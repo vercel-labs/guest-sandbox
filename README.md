@@ -71,11 +71,12 @@ credentials never live inside guest VMs.
   `/capabilities`, `/v3/sandboxes`, and `/v2/sandboxes` (including sessions,
   commands, logs, filesystem read/write/mkdir, snapshots, network policy,
   credential-binding grants, and services) across macOS and Linux.
-- `crates/guest-sandbox-cli`: Command-line tooling for host diagnostics
-  (`guest-sandbox doctor`), querying provider capabilities, pulling pinned
-  runtime artifacts, pulling/unpacking OCI images into pure ext4 disks,
-  validating ext4 images, managing standalone runtime disk bundles, and managing
-  daemon grants.
+- `crates/guest-sandbox-cli`: Command-line tooling for running and managing
+  local sandboxes (`run`, `create`, `ls`, `exec`, `connect`, `cp`, `snapshot`,
+  `stop`, `rm`), interactive PTY sessions, host diagnostics and capabilities
+  (`guest-sandbox doctor`), pulling pinned runtime artifacts, pulling/unpacking
+  OCI images into pure ext4 disks, validating ext4 images, and managing daemon
+  grants.
 
 ### Virtualization Runner & Client
 
@@ -118,7 +119,7 @@ You can also pre-populate or inspect the runtime cache and arbitrary OCI images:
 ```sh
 cargo run -p guest-sandbox-cli -- runtime pull
 cargo run -p guest-sandbox-cli -- runtime status
-cargo run -p guest-sandbox-cli -- capabilities
+cargo run -p guest-sandbox-cli -- doctor --json
 cargo run -p guest-sandbox-cli -- image pull alpine:3.21
 cargo run -p guest-sandbox-cli -- image ls
 cargo run -p guest-sandbox-cli -- image rm alpine:3.21
@@ -155,15 +156,6 @@ cargo run -p guest-sandbox-daemon -- \
 
 On WSL2, keep `--instance-dir` and `~/.cache/guest-sandbox` on the native Linux
 `ext4` filesystem (not `/mnt/c`).
-
-### Package a runtime disk bundle from a pure ext4 image
-
-```sh
-cargo run -p guest-sandbox-cli -- runtime-image build \
-  --from-ext4 ~/.cache/guest-sandbox/images/default.ext4 \
-  --dockerfile /path/to/Dockerfile \
-  --output /path/to/bundle
-```
 
 ### Use the TypeScript client
 
