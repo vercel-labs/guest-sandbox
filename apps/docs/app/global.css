@@ -9,6 +9,10 @@
 #nd-docs-layout {
   padding-inline: clamp(24px, 3vw, 56px);
 }
+/* Align Geistdocs 28px step counter circle with 32px h2 line-height. */
+.prose .fd-step:has(> h2:first-child)::before {
+  top: 2px;
+}
 /* Keep inline code identifiers intact on one line, and strip noisy pill boxes inside tables. */
 article :not(pre) > code,
 main :not(pre) > code {
