@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "kernel": {
-    "reference": "ghcr.io/vercel-labs/guest-sandbox/kernel@sha256:33601ee2a78680ba9e1a475ef9e58757030a3f89ee86d82b5ed553bc9fed7691",
-    "build_key": "kata-4.4.0-linux-6.18.62-4ef987ac618752fc",
+    "reference": "ghcr.io/vercel-labs/guest-sandbox/kernel@sha256:76bb2dd06ea10b53c86338086be3368237c7db70cd532ecc4219b5baa9ce3e05",
+    "build_key": "kata-4.4.0-linux-6.18.62-e2254af5b2776601",
     "arches": {
       "arm64": {
         "vmlinux_zst": {
@@ -14,8 +14,8 @@
         },
         "initrd_gz": {
           "file": "initrd-arm64.cpio.gz",
-          "sha256": "a1e7968d792162dfebdc8aaf4d00c242aa509ab95b31724ca272f2b14d74fadd",
-          "size": 2622243
+          "sha256": "cf6b45c47f8b4dcdab27882c90cb2c5ee2a445f5138a4a617430fb5a310f40ae",
+          "size": 2651960
         }
       },
       "x86_64": {
@@ -28,8 +28,8 @@
         },
         "initrd_gz": {
           "file": "initrd-x86_64.cpio.gz",
-          "sha256": "bfadc99808e9b09d76554718a810ac302b90e6b40be7c12f6f98ec7525be3ce3",
-          "size": 2645222
+          "sha256": "c9672218955c7363355feb1033ff25dd4ecb94805104aa01e6a2b688e5147503",
+          "size": 2673470
         }
       }
     }
