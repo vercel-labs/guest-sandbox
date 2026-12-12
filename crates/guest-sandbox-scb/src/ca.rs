@@ -424,7 +424,57 @@ impl CertAuthority {
     ) -> Result<Arc<rustls::ServerConfig>, ScbError> {
         let key_host = normalize_host(host);
         let certified = self.leaf_certified_key(&key_host)?;
+        self.build_server_config(certified)
+    }
 
+    /// Async variant of [`Self::server_config_for_host`] that serves cache hits inline
+    /// and offloads synchronous ECDSA leaf signing on cache miss to
+    /// [`tokio::task::spawn_blocking`] so Tokio worker threads are never blocked.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::UpstreamFailed`] if leaf minting, task execution, or TLS setup fails.
+    pub async fn server_config_for_host_async(
+        self: &Arc<Self>,
+        host: &str,
+    ) -> Result<Arc<rustls::ServerConfig>, ScbError> {
+        let key_host = normalize_host(host);
+        let now = OffsetDateTime::now_utc();
+        if now >= self.ca_not_after {
+            return Err(ScbError::new(
+                ErrorCode::UpstreamFailed,
+                "sandbox egress CA certificate has expired",
+            ));
+        }
+
+        // Fast path: cache hit without spawning a blocking task.
+        let cached = {
+            let mut cache = self
+                .leaf_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.get_valid(&key_host, now)
+        };
+        let certified = if let Some(cert) = cached {
+            cert
+        } else {
+            let ca = Arc::clone(self);
+            let mint_host = key_host;
+            tokio::task::spawn_blocking(move || ca.leaf_certified_key(&mint_host))
+                .await
+                .map_err(|err| {
+                    ScbError::new(
+                        ErrorCode::UpstreamFailed,
+                        format!("leaf certificate minting task failed: {err}"),
+                    )
+                })??
+        };
+        self.build_server_config(certified)
+    }
+
+    fn build_server_config(
+        &self,
+        certified: Arc<CertifiedKey>,
+    ) -> Result<Arc<rustls::ServerConfig>, ScbError> {
         let mut cfg = rustls::ServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|err| {
@@ -448,16 +498,18 @@ impl CertAuthority {
             ));
         }
 
-        // Hold the cache mutex across single-flight minting so concurrent SNI bursts for
-        // identical hosts reuse one signed leaf and cache size stays strictly bounded at 256.
-        let mut cache = self
-            .leaf_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = cache.get_valid(normalized_host, now) {
-            return Ok(existing);
+        {
+            let mut cache = self
+                .leaf_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = cache.get_valid(normalized_host, now) {
+                return Ok(existing);
+            }
         }
 
+        // Sign outside `leaf_cache` so concurrent TLS handshakes on Tokio worker threads
+        // never block waiting on the cache mutex while ECDSA signing runs.
         let not_before = now - TimeDuration::minutes(5);
         let not_after = (now + TimeDuration::hours(LEAF_TTL_HOURS)).min(self.ca_not_after);
 
@@ -487,6 +539,13 @@ impl CertAuthority {
             vec![leaf_cert.der().clone(), self.ca_cert_der.clone()],
             Arc::clone(&self.leaf_signing_key),
         ));
+        let mut cache = self
+            .leaf_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get_valid(normalized_host, now) {
+            return Ok(existing);
+        }
         cache.insert(normalized_host.to_owned(), certified.clone(), not_after);
         Ok(certified)
     }
@@ -664,5 +723,18 @@ mod tests {
         }
         let cache = ca.leaf_cache.lock().unwrap();
         assert!(cache.entries.len() <= MAX_LEAF_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn server_config_for_host_async_serves_miss_and_hit() {
+        let ca = Arc::new(CertAuthority::generate().unwrap());
+        assert!(ca
+            .server_config_for_host_async("async.example.test")
+            .await
+            .is_ok());
+        assert!(ca
+            .server_config_for_host_async("ASYNC.EXAMPLE.TEST")
+            .await
+            .is_ok());
     }
 }

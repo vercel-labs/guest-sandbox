@@ -443,7 +443,8 @@ pub(crate) async fn run_reactor<T: FrameTap>(
             &udp_reply_tx,
             &reactor_notify,
             now_std,
-        );
+        )
+        .await;
         let tcp_changed = service_tcp_sockets(
             &backend,
             &dns_server,
@@ -804,7 +805,7 @@ const fn is_valid_guest_source_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn service_forwarded_udp(
+async fn service_forwarded_udp(
     backend: &NetBackend,
     sockets: &mut SocketSet<'_>,
     udp_listeners: &mut HashMap<(Ipv4Addr, u16), UdpListenerEntry>,
@@ -818,14 +819,20 @@ fn service_forwarded_udp(
         let Some(listener) = udp_listeners.get_mut(&key) else {
             continue;
         };
-        let sock = sockets.get_mut::<udp::Socket>(listener.handle);
-        while let Ok((payload, meta)) = sock.recv() {
+        let mut received = Vec::new();
+        {
+            let sock = sockets.get_mut::<udp::Socket>(listener.handle);
+            while let Ok((payload, meta)) = sock.recv() {
+                received.push((payload.to_vec(), meta));
+            }
+        }
+        for (data, meta) in received {
             listener.last_active = now;
             let current = backend.policies.current();
             if current.mode != PolicyMode::AllowAll || current.expired() {
                 continue;
             }
-            backend.connections.revoke(current.revision);
+            backend.connections.revoke_async(current.revision).await;
             let Some(target_ip) = allows_direct_target(&current, IpAddr::V4(key.0)) else {
                 continue;
             };
@@ -840,7 +847,6 @@ fn service_forwarded_udp(
                 dst_port: key.1,
             };
 
-            let data = payload.to_vec();
             let needs_new = udp_flows
                 .get(&tuple)
                 .is_none_or(|f| f.closed_flag.load(Ordering::Acquire));
@@ -1258,7 +1264,7 @@ pub(crate) async fn forward_tcp_impl<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let current = backend.policies.current();
-    backend.connections.revoke(current.revision);
+    backend.connections.revoke_async(current.revision).await;
     if current.expired() {
         return;
     }

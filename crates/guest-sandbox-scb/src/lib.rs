@@ -45,7 +45,7 @@ pub use authoring::{
 };
 pub use ca::CertAuthority;
 pub use connect::ConnectServer;
-pub use dial::{DialPolicy, IpCidr, PolicyAwareDialer};
+pub use dial::{is_non_public_reserved, DialPolicy, IpCidr, PolicyAwareDialer};
 pub use error::{ErrorBody, ErrorCode, ScbError};
 pub use eval::{evaluate_request, EvalOutcome, ProxyRequest, RequestHeader, UpstreamRewrite};
 pub use handoff::{
@@ -54,10 +54,9 @@ pub use handoff::{
 };
 pub use parse::{parse_resolved_grant, parse_resolved_grants};
 pub use path::{canonicalize_path, segment_glob_match};
-pub use proxy::{
-    GrantConnections, GrantLifecycleObserver, ProxyConfig, ScbProxy, TcpUpstreamDialer,
-    UpstreamDialer,
-};
+#[doc(hidden)]
+pub use proxy::TcpUpstreamDialer;
+pub use proxy::{GrantConnections, GrantLifecycleObserver, ProxyConfig, ScbProxy, UpstreamDialer};
 pub use sources::{
     EnvSecretSource, OnePasswordSecretSource, OpCommandOutput, OpCommandRunner,
     SystemOpCommandRunner, DEFAULT_OP_TIMEOUT,

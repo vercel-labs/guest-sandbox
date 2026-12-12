@@ -339,7 +339,9 @@ where
     W: AsyncWrite + Unpin,
 {
     let resp_body_mode =
-        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers);
+        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers).map_err(
+            |()| NetError::Backend("egress: malformed upstream response framing".to_string()),
+        )?;
     let mut resp_headers = parsed_resp.headers;
     strip_hop_by_hop_vec(&mut resp_headers, false);
     resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("connection"));
@@ -1004,40 +1006,60 @@ pub(crate) fn detect_response_body_mode(
     req_method: &str,
     status: u16,
     headers: &[(String, String)],
-) -> BodyMode {
+) -> Result<BodyMode, ()> {
     if req_method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&status)
         || status == 204
         || status == 304
     {
-        return BodyMode::None;
+        return Ok(BodyMode::None);
     }
-    let mut is_chunked = false;
+    let mut te_tokens: Vec<String> = Vec::new();
+    let mut saw_te = false;
     let mut content_length: Option<u64> = None;
     for (name, val) in headers {
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && val
-                .to_ascii_lowercase()
-                .split(',')
-                .any(|t| t.trim() == "chunked")
-        {
-            is_chunked = true;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            saw_te = true;
+            for tok in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                te_tokens.push(tok.to_ascii_lowercase());
+            }
         } else if name.eq_ignore_ascii_case("content-length") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(parsed) = trimmed.parse::<u64>() {
-                    content_length = Some(parsed);
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(());
                 }
+                let parsed = trimmed.parse::<u64>().map_err(|_| ())?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(());
+                    }
+                }
+                content_length = Some(parsed);
             }
         }
     }
-    if is_chunked {
-        BodyMode::Chunked
-    } else if let Some(len) = content_length {
-        BodyMode::ContentLength(len)
-    } else {
-        BodyMode::UntilEof
+    if saw_te {
+        // RFC 9112 §6.3: when Transfer-Encoding is present on a response it
+        // overrides Content-Length (and the proxy strips Content-Length before
+        // forwarding), but `chunked` must be the final transfer-coding token
+        // and appear at most once.
+        if te_tokens.is_empty() {
+            return Err(());
+        }
+        let chunked_count = te_tokens.iter().filter(|t| t.as_str() == "chunked").count();
+        if chunked_count > 1 {
+            return Err(());
+        }
+        if te_tokens.last().map(String::as_str) == Some("chunked") {
+            return Ok(BodyMode::Chunked);
+        }
+        return Err(());
     }
+    Ok(match content_length {
+        Some(len) => BodyMode::ContentLength(len),
+        None => BodyMode::UntilEof,
+    })
 }
 
 pub(crate) fn is_upgrade_header_pair(headers: &[(String, String)]) -> bool {
@@ -1343,5 +1365,68 @@ mod tests {
         let mut out = Vec::new();
         reader.stream_chunked_to(&mut out, false).await.unwrap();
         assert_eq!(out, b"5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n");
+    }
+
+    #[test]
+    fn detect_response_body_mode_rejects_conflicting_cl_and_non_final_chunked() {
+        // Conflicting Content-Length headers must fail closed.
+        let conflicting_cl = vec![
+            ("Content-Length".to_string(), "10".to_string()),
+            ("Content-Length".to_string(), "20".to_string()),
+        ];
+        assert!(detect_response_body_mode("GET", 200, &conflicting_cl).is_err());
+
+        // Comma-separated conflicting Content-Length values must fail closed.
+        let comma_conflicting_cl = vec![("Content-Length".to_string(), "10, 20".to_string())];
+        assert!(detect_response_body_mode("GET", 200, &comma_conflicting_cl).is_err());
+
+        // Identical duplicate Content-Length headers are accepted per RFC 9112 §6.3.
+        let identical_cl = vec![
+            ("Content-Length".to_string(), "42".to_string()),
+            ("Content-Length".to_string(), "42".to_string()),
+        ];
+        assert_eq!(
+            detect_response_body_mode("GET", 200, &identical_cl),
+            Ok(BodyMode::ContentLength(42))
+        );
+
+        // `chunked` must be the final Transfer-Encoding token (not followed by gzip, etc.).
+        let non_final_chunked =
+            vec![("Transfer-Encoding".to_string(), "chunked, gzip".to_string())];
+        assert!(detect_response_body_mode("GET", 200, &non_final_chunked).is_err());
+
+        // Multiple Transfer-Encoding headers where `chunked` is not final must fail closed.
+        let multi_non_final = vec![
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Transfer-Encoding".to_string(), "identity".to_string()),
+        ];
+        assert!(detect_response_body_mode("GET", 200, &multi_non_final).is_err());
+
+        // `gzip, chunked` has `chunked` as the final token and is accepted.
+        let final_chunked = vec![("Transfer-Encoding".to_string(), "gzip, chunked".to_string())];
+        assert_eq!(
+            detect_response_body_mode("GET", 200, &final_chunked),
+            Ok(BodyMode::Chunked)
+        );
+
+        // Per RFC 9112 §6.3, Transfer-Encoding: chunked overrides a single
+        // Content-Length on responses (the proxy strips Content-Length when forwarding).
+        let te_and_cl = vec![
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Content-Length".to_string(), "5".to_string()),
+        ];
+        assert_eq!(
+            detect_response_body_mode("GET", 200, &te_and_cl),
+            Ok(BodyMode::Chunked)
+        );
+
+        // Duplicate `chunked` tokens or empty Transfer-Encoding must fail closed.
+        let dup_chunked = vec![(
+            "Transfer-Encoding".to_string(),
+            "chunked, chunked".to_string(),
+        )];
+        assert!(detect_response_body_mode("GET", 200, &dup_chunked).is_err());
+        let empty_te = vec![("Transfer-Encoding".to_string(), "  ".to_string())];
+        assert!(detect_response_body_mode("GET", 200, &empty_te).is_err());
     }
 }

@@ -26,6 +26,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Notify;
 use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
@@ -59,6 +60,7 @@ pub struct LeafCert {
 struct InflightMint {
     done: Mutex<bool>,
     cv: Condvar,
+    notify: Notify,
 }
 
 impl InflightMint {
@@ -66,6 +68,7 @@ impl InflightMint {
         Arc::new(Self {
             done: Mutex::new(false),
             cv: Condvar::new(),
+            notify: Notify::new(),
         })
     }
 
@@ -82,6 +85,22 @@ impl InflightMint {
         }
     }
 
+    async fn wait_async(&self) {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let guard = self
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
     fn finish(&self) {
         let mut guard = self
             .done
@@ -89,6 +108,7 @@ impl InflightMint {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = true;
         self.cv.notify_all();
+        self.notify.notify_waiters();
     }
 }
 
@@ -478,9 +498,125 @@ impl EgressAuthority {
         }
     }
 
+    /// Async variant of [`Self::leaf`] that serves cache hits inline, awaits in-flight
+    /// single-flight mints with [`tokio::sync::Notify`], and offloads ECDSA P-256 leaf
+    /// signing to [`tokio::task::spawn_blocking`] so Tokio worker threads never block.
+    pub async fn leaf_async(self: &Arc<Self>, host: &str) -> NetResult<Arc<LeafCert>> {
+        self.leaf_at_async(host, OffsetDateTime::now_utc()).await
+    }
+
+    /// Async variant of [`Self::leaf_at`].
+    pub async fn leaf_at_async(
+        self: &Arc<Self>,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> NetResult<Arc<LeafCert>> {
+        enum LookupAction {
+            Hit(Arc<LeafCert>),
+            Wait(Arc<InflightMint>),
+            Mint(Arc<InflightMint>),
+        }
+
+        let host = normalize_leaf_host(host);
+        if host.is_empty() {
+            return Err(NetError::InvalidInput(
+                "egress: leaf host name is empty".to_string(),
+            ));
+        }
+
+        loop {
+            let action = {
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = cache.entries.get(&host).cloned() {
+                    if now < existing.not_after && now < self.ca_not_after {
+                        cache.touch(&host);
+                        LookupAction::Hit(existing)
+                    } else {
+                        cache.remove(&host);
+                        if let Some(waiter) = cache.inflight.get(&host).cloned() {
+                            LookupAction::Wait(waiter)
+                        } else {
+                            let flight = InflightMint::new();
+                            cache.inflight.insert(host.clone(), Arc::clone(&flight));
+                            LookupAction::Mint(flight)
+                        }
+                    }
+                } else if let Some(waiter) = cache.inflight.get(&host).cloned() {
+                    LookupAction::Wait(waiter)
+                } else {
+                    let flight = InflightMint::new();
+                    cache.inflight.insert(host.clone(), Arc::clone(&flight));
+                    LookupAction::Mint(flight)
+                }
+            };
+
+            let flight = match action {
+                LookupAction::Hit(existing) => return Ok(existing),
+                LookupAction::Wait(waiter) => {
+                    waiter.wait_async().await;
+                    continue;
+                }
+                LookupAction::Mint(flight) => flight,
+            };
+
+            // Detach the cache-update + inflight-cleanup into a task so cancelling the caller
+            // (e.g. guest TCP reset during TLS handshake) never leaves a stale `inflight` entry
+            // behind for waiters to spin on.
+            let authority = Arc::clone(self);
+            let mint_host = host.clone();
+            let mint_flight = Arc::clone(&flight);
+            let mint_task = tokio::spawn(async move {
+                let _guard = InflightGuard(mint_flight);
+                let sign_authority = Arc::clone(&authority);
+                let sign_host = mint_host.clone();
+                let minted =
+                    tokio::task::spawn_blocking(move || sign_authority.mint_leaf(&sign_host, now))
+                        .await
+                        .map_err(|err| {
+                            NetError::Backend(format!("egress: leaf mint task failed: {err}"))
+                        })?;
+
+                let mut cache = authority
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.inflight.remove(&mint_host);
+                match minted {
+                    Ok(leaf) => {
+                        let leaf = Arc::new(leaf);
+                        cache.evict_to_capacity(LEAF_CACHE_LIMIT);
+                        cache.entries.insert(mint_host.clone(), Arc::clone(&leaf));
+                        cache.touch(&mint_host);
+                        Ok(leaf)
+                    }
+                    Err(err) => Err(err),
+                }
+            });
+            return mint_task.await.map_err(|err| {
+                NetError::Backend(format!("egress: leaf mint task failed: {err}"))
+            })?;
+        }
+    }
+
     /// Builds a [`rustls::ServerConfig`] presenting a leaf certificate valid for `host`.
     pub fn server_config_for_host(&self, host: &str) -> NetResult<Arc<rustls::ServerConfig>> {
         let leaf = self.leaf(host)?;
+        self.build_server_config(&leaf)
+    }
+
+    /// Async variant of [`Self::server_config_for_host`] that never blocks Tokio workers.
+    pub async fn server_config_for_host_async(
+        self: &Arc<Self>,
+        host: &str,
+    ) -> NetResult<Arc<rustls::ServerConfig>> {
+        let leaf = self.leaf_async(host).await?;
+        self.build_server_config(&leaf)
+    }
+
+    fn build_server_config(&self, leaf: &LeafCert) -> NetResult<Arc<rustls::ServerConfig>> {
         let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_safe_default_protocol_versions()
             .map_err(|err| NetError::Backend(format!("TLS protocol setup failed: {err}")))?
@@ -1052,5 +1188,28 @@ mod tests {
         let sym = dir.path().join("link.pem");
         std::os::unix::fs::symlink(&keypair_path, &sym).unwrap();
         assert!(EgressAuthority::load_or_create_cert_authority(&sym).is_err());
+    }
+
+    #[tokio::test]
+    async fn leaf_async_coalesces_and_reuses_cache() {
+        let ca = Arc::new(EgressAuthority::generate().unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let ca = Arc::clone(&ca);
+            handles.push(tokio::spawn(async move {
+                ca.leaf_async("async.example.com").await.unwrap()
+            }));
+        }
+        let mut leaves = Vec::new();
+        for h in handles {
+            leaves.push(h.await.unwrap());
+        }
+        for leaf in &leaves[1..] {
+            assert!(Arc::ptr_eq(&leaves[0], leaf));
+        }
+        assert!(ca
+            .server_config_for_host_async("async.example.com")
+            .await
+            .is_ok());
     }
 }

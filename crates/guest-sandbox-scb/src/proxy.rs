@@ -50,8 +50,11 @@ pub trait UpstreamDialer: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<BoxedAsyncStream, ScbError>> + Send + 'a>>;
 }
 
-/// Default [`UpstreamDialer`] dialing TCP directly and negotiating TLS via `ring`
-/// against a caller-supplied [`rustls::RootCertStore`].
+/// Test-only [`UpstreamDialer`] dialing TCP directly and negotiating TLS via `ring`
+/// against a caller-supplied [`rustls::RootCertStore`], without SSRF or DNS-rebinding
+/// protection. Production callers must use [`crate::PolicyAwareDialer`] or a
+/// policy-enforcing custom [`UpstreamDialer`].
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct TcpUpstreamDialer {
     tls_config: Arc<rustls::ClientConfig>,
@@ -521,7 +524,7 @@ impl ScbProxy {
             )
         })?;
 
-        let server_cfg = self.ca.server_config_for_host(cert_host)?;
+        let server_cfg = self.ca.server_config_for_host_async(cert_host).await?;
         let tls_stream =
             tokio::time::timeout(self.config.handshake_timeout, start.into_stream(server_cfg))
                 .await

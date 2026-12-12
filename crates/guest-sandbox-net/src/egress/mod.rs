@@ -323,7 +323,7 @@ impl EgressProxy {
                 "egress: policy revision changed before the flow was admitted".to_string(),
             ));
         }
-        self.connections.revoke(plan.revision);
+        self.connections.revoke_async(plan.revision).await;
         match plan.step {
             Step::InterceptTls => intercept_tls(self, guest, classification, plan).await,
             Step::PassthroughTcp => execute_passthrough(self, guest, classification, plan).await,
