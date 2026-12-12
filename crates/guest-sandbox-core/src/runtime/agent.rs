@@ -588,6 +588,22 @@ pub trait SandboxAgent: Send + Sync {
         Ok(())
     }
 
+    /// Freeze the guest root filesystem (`FIFREEZE`) with a guest-side auto-thaw
+    /// watchdog (`timeout_ms`). Defaults to `Unsupported` for fake/in-memory agents
+    /// and older guest-agent binaries so callers can fall back to `sync_filesystem`.
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        let _ = (sandbox_id, timeout_ms);
+        Err(SandboxError::unsupported("freeze_filesystem").into())
+    }
+
+    /// Thaw a previously frozen guest root filesystem (`FITHAW`), returning
+    /// `Ok(true)` if the filesystem was still frozen at thaw time or `Ok(false)`
+    /// if the guest auto-thaw watchdog had already fired.
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        let _ = sandbox_id;
+        Err(SandboxError::unsupported("thaw_filesystem").into())
+    }
+
     /// Set the guest wall clock (`CLOCK_REALTIME`) to host UTC (for example after VM restore).
     fn set_clock(
         &self,
@@ -1318,6 +1334,26 @@ impl SandboxAgent for ProtocolAgent {
 
         match response {
             AgentResponse::SyncOk => Ok(()),
+            AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
+            response => Err(unexpected_agent_response(&response).into()),
+        }
+    }
+
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        let response = self.send(sandbox_id, AgentRequest::FreezeFilesystem { timeout_ms })?;
+
+        match response {
+            AgentResponse::FreezeFilesystemOk => Ok(()),
+            AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
+            response => Err(unexpected_agent_response(&response).into()),
+        }
+    }
+
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        let response = self.send(sandbox_id, AgentRequest::ThawFilesystem)?;
+
+        match response {
+            AgentResponse::ThawFilesystemOk { still_frozen } => Ok(still_frozen),
             AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
             response => Err(unexpected_agent_response(&response).into()),
         }
@@ -2372,6 +2408,8 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::Ping => "Ping",
         AgentRequest::Sync => "Sync",
         AgentRequest::SetClock { .. } => "SetClock",
+        AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
+        AgentRequest::ThawFilesystem => "ThawFilesystem",
     }
 }
 

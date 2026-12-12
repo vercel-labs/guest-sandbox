@@ -2354,3 +2354,189 @@ async fn managed_fork_stages_disk_atomically_defaults_deny_all_and_cleans_stagin
     let _ = provider.delete_sandbox(source.id).await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+struct FreezeRecordingAgent {
+    inner: InMemoryAgent,
+    freeze_calls: std::sync::atomic::AtomicUsize,
+    thaw_calls: std::sync::atomic::AtomicUsize,
+    still_frozen_on_thaw: std::sync::atomic::AtomicBool,
+}
+
+impl FreezeRecordingAgent {
+    fn new(still_frozen_on_thaw: bool) -> Self {
+        Self {
+            inner: InMemoryAgent::default(),
+            freeze_calls: std::sync::atomic::AtomicUsize::new(0),
+            thaw_calls: std::sync::atomic::AtomicUsize::new(0),
+            still_frozen_on_thaw: std::sync::atomic::AtomicBool::new(still_frozen_on_thaw),
+        }
+    }
+}
+
+impl SandboxAgent for FreezeRecordingAgent {
+    fn register(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.register(sandbox_id)
+    }
+
+    fn unregister(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.unregister(sandbox_id)
+    }
+
+    fn create_command(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateCommandRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner.create_command(sandbox_id, request, now_unix_ms)
+    }
+
+    fn get_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        wait: CommandWait,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .get_command(sandbox_id, command_id, wait, now_unix_ms)
+    }
+
+    fn cancel_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .cancel_command(sandbox_id, command_id, now_unix_ms)
+    }
+
+    fn write_files(
+        &self,
+        sandbox_id: SandboxId,
+        request: WriteFilesRequest,
+    ) -> AgentResult<WriteFilesResponse> {
+        self.inner.write_files(sandbox_id, request)
+    }
+
+    fn read_file(
+        &self,
+        sandbox_id: SandboxId,
+        request: ReadFileRequest,
+    ) -> AgentResult<ReadFileResponse> {
+        self.inner.read_file(sandbox_id, request)
+    }
+
+    fn create_snapshot(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateSnapshotRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<SnapshotInfo> {
+        self.inner.create_snapshot(sandbox_id, request, now_unix_ms)
+    }
+
+    fn freeze_filesystem(&self, _sandbox_id: SandboxId, _timeout_ms: u64) -> AgentResult<()> {
+        self.freeze_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn thaw_filesystem(&self, _sandbox_id: SandboxId) -> AgentResult<bool> {
+        self.thaw_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.still_frozen_on_thaw.load(Ordering::SeqCst))
+    }
+
+    fn probe_health(&self, sandbox_id: SandboxId) -> AgentHealth {
+        self.inner.probe_health(sandbox_id)
+    }
+}
+
+#[tokio::test]
+async fn fork_and_snapshot_freeze_thaw_and_fail_closed_when_watchdog_expires() {
+    let config = disk_root_config();
+    let root = config.root_dir.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let base_img = root.join("base.ext4");
+    std::fs::write(&base_img, b"base-disk-bytes").unwrap();
+    let config = RuntimeConfig {
+        base_image_path: base_img,
+        ..config
+    };
+
+    let agent = Arc::new(FreezeRecordingAgent::new(true));
+    let provider = disk_backed_parts(
+        config,
+        Arc::new(FakeProcess::default()),
+        Arc::new(FakeNetwork::default()),
+        agent.clone(),
+    );
+    provider.recover_persisted().unwrap();
+
+    let source = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("freeze-src".to_string()),
+            persistent: true,
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    std::fs::write(
+        root.join(source.id.to_string()).join("disk.img"),
+        b"source-disk-bytes",
+    )
+    .unwrap();
+
+    // 1. Healthy freeze -> clone -> thaw (still_frozen = true) succeeds for both fork and snapshot.
+    let forked = provider
+        .fork_sandbox(
+            source.id,
+            crate::ForkSandboxRequest {
+                name: Some("freeze-fork-ok".to_string()),
+                ..crate::ForkSandboxRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent.freeze_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(agent.thaw_calls.load(Ordering::SeqCst), 1);
+    let snap = provider
+        .create_snapshot(source.id, CreateSnapshotRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(agent.freeze_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(agent.thaw_calls.load(Ordering::SeqCst), 2);
+
+    // 2. When watchdog expires before clone completes (still_frozen = false), both fork and
+    //    snapshot fail closed and clean up their staged/committed disk artifacts.
+    agent.still_frozen_on_thaw.store(false, Ordering::SeqCst);
+    let fork_err = provider
+        .fork_sandbox(
+            source.id,
+            crate::ForkSandboxRequest {
+                name: Some("freeze-fork-expired".to_string()),
+                ..crate::ForkSandboxRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(fork_err.to_string().contains("auto-thawed"), "{fork_err}");
+    assert!(
+        provider
+            .resolve_sandbox_id("freeze-fork-expired")
+            .await
+            .is_err(),
+        "failed fork must not remain registered"
+    );
+
+    let snap_err = provider
+        .create_snapshot(source.id, CreateSnapshotRequest::default())
+        .await
+        .unwrap_err();
+    assert!(snap_err.to_string().contains("auto-thawed"), "{snap_err}");
+
+    let _ = provider.delete_snapshot(snap.id).await;
+    let _ = provider.delete_sandbox(forked.id).await;
+    let _ = provider.delete_sandbox(source.id).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

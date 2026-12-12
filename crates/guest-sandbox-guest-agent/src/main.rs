@@ -173,12 +173,97 @@ enum RunCommandReservation {
     Reserved(OwnedMutexGuard<CommandExecution>),
 }
 
+/// Default auto-thaw watchdog timeout for `FreezeFilesystem` (10 seconds).
+const DEFAULT_FREEZE_TIMEOUT_MS: u64 = 10_000;
+/// Maximum allowed auto-thaw watchdog timeout for `FreezeFilesystem` (30 seconds).
+const MAX_FREEZE_TIMEOUT_MS: u64 = 30_000;
+/// Minimum allowed auto-thaw watchdog timeout for `FreezeFilesystem` (100 ms).
+const MIN_FREEZE_TIMEOUT_MS: u64 = 100;
+
+/// Linux `FIFREEZE` (`_IOWR('X', 119, int)`) and `FITHAW` (`_IOWR('X', 120, int)`).
+#[cfg(target_os = "linux")]
+const LINUX_FIFREEZE: libc::c_ulong = 0xC004_5877;
+#[cfg(target_os = "linux")]
+const LINUX_FITHAW: libc::c_ulong = 0xC004_5878;
+
+#[derive(Default)]
+struct FreezeState {
+    frozen: bool,
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    root_fd: Option<std::fs::File>,
+}
+
+impl FreezeState {
+    fn freeze_root(&mut self, timeout_ms: u64) -> Result<u64, String> {
+        if self.frozen {
+            return Err("root filesystem is already frozen".to_string());
+        }
+        let _ = timeout_ms;
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open("/")
+                .map_err(|error| format!("open / for FIFREEZE: {error}"))?;
+            let mut arg: libc::c_int = 0;
+            // SAFETY: `file` is a valid open directory fd for `/` and `LINUX_FIFREEZE`
+            // takes a pointer to a `c_int` argument (ignored by kernel).
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), LINUX_FIFREEZE as _, &raw mut arg) };
+            if rc == -1 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!("FIFREEZE on / failed: {error}"));
+            }
+            self.root_fd = Some(file);
+        }
+        self.frozen = true;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(self.generation)
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn thaw_root(&mut self) -> Result<bool, String> {
+        if !self.frozen {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            use std::os::fd::AsRawFd;
+            let file = match self.root_fd.take() {
+                Some(file) => file,
+                None => std::fs::File::open("/")
+                    .map_err(|error| format!("open / for FITHAW: {error}"))?,
+            };
+            let mut arg: libc::c_int = 0;
+            // SAFETY: `file` is a valid open directory fd for `/` and `LINUX_FITHAW`
+            // takes a pointer to a `c_int` argument (ignored by kernel).
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), LINUX_FITHAW as _, &raw mut arg) };
+            if rc == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINVAL) {
+                    self.root_fd = Some(file);
+                    return Err(format!("FITHAW on / failed: {error}"));
+                }
+            }
+        }
+        self.frozen = false;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(true)
+    }
+
+    fn watchdog_thaw(&mut self, expected_generation: u64) {
+        if self.frozen && self.generation == expected_generation {
+            let _ = self.thaw_root();
+        }
+    }
+}
+
 type Commands = Arc<RwLock<HashMap<String, CommandRecord>>>;
 
 #[derive(Clone)]
 struct AgentRuntime {
     commands: Commands,
     identity: AgentIdentity,
+    freeze: Arc<std::sync::Mutex<FreezeState>>,
 }
 
 fn should_run_as_sandbox_user() -> bool {
@@ -1204,6 +1289,59 @@ fn handle_sync() -> AgentResponse {
     AgentResponse::SyncOk
 }
 
+fn handle_freeze_filesystem(runtime: &AgentRuntime, timeout_ms: u64) -> AgentResponse {
+    let effective_ms = if timeout_ms == 0 {
+        DEFAULT_FREEZE_TIMEOUT_MS
+    } else {
+        timeout_ms.clamp(MIN_FREEZE_TIMEOUT_MS, MAX_FREEZE_TIMEOUT_MS)
+    };
+    let generation = {
+        let Ok(mut state) = runtime.freeze.lock() else {
+            return AgentResponse::Error {
+                code: None,
+                message: "freeze state lock poisoned".to_string(),
+            };
+        };
+        match state.freeze_root(effective_ms) {
+            Ok(generation) => generation,
+            Err(message) => {
+                return AgentResponse::Error {
+                    code: None,
+                    message,
+                };
+            }
+        }
+    };
+
+    // Spawn an independent auto-thaw watchdog so a host crash can never leave
+    // the guest root filesystem wedged in FIFREEZE.
+    let freeze = Arc::clone(&runtime.freeze);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
+        if let Ok(mut state) = freeze.lock() {
+            state.watchdog_thaw(generation);
+        }
+    });
+
+    AgentResponse::FreezeFilesystemOk
+}
+
+fn handle_thaw_filesystem(runtime: &AgentRuntime) -> AgentResponse {
+    let Ok(mut state) = runtime.freeze.lock() else {
+        return AgentResponse::Error {
+            code: None,
+            message: "freeze state lock poisoned".to_string(),
+        };
+    };
+    match state.thaw_root() {
+        Ok(still_frozen) => AgentResponse::ThawFilesystemOk { still_frozen },
+        Err(message) => AgentResponse::Error {
+            code: None,
+            message,
+        },
+    }
+}
+
 fn handle_set_clock(seconds: i64, nanos: u32) -> AgentResponse {
     if seconds < 0 || nanos >= 1_000_000_000 {
         return AgentResponse::Error {
@@ -1388,6 +1526,10 @@ where
                 unix_sec,
                 unix_nsec,
             } => handle_set_clock(unix_sec, unix_nsec),
+            AgentRequest::FreezeFilesystem { timeout_ms } => {
+                handle_freeze_filesystem(&runtime, timeout_ms)
+            }
+            AgentRequest::ThawFilesystem => handle_thaw_filesystem(&runtime),
         };
 
         if write_frame(&mut writer, &response).await.is_err() {
@@ -1410,6 +1552,8 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::Sync => "Sync",
         AgentRequest::ReadFile { .. } => "ReadFile",
         AgentRequest::SetClock { .. } => "SetClock",
+        AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
+        AgentRequest::ThawFilesystem => "ThawFilesystem",
     }
 }
 
@@ -1483,6 +1627,7 @@ async fn async_main() -> Result<()> {
             started_at_unix_ms,
             protocol_version: AGENT_PROTOCOL_VERSION,
         },
+        freeze: Arc::new(std::sync::Mutex::new(FreezeState::default())),
     };
     run_vsock_listener(runtime).await
 }
@@ -1562,6 +1707,7 @@ mod tests {
                 started_at_unix_ms: 42,
                 protocol_version: AGENT_PROTOCOL_VERSION,
             },
+            freeze: Arc::new(std::sync::Mutex::new(FreezeState::default())),
         };
         let (client, server) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -2719,7 +2865,80 @@ mod tests {
                 started_at_unix_ms: 42,
                 protocol_version: AGENT_PROTOCOL_VERSION,
             },
+            freeze: Arc::new(std::sync::Mutex::new(FreezeState::default())),
         }
+    }
+
+    #[tokio::test]
+    async fn freeze_and_thaw_tracks_watchdog_expiry_over_session() {
+        let runtime = test_runtime();
+
+        // 1. Freeze and thaw before watchdog fires -> still_frozen == true.
+        let (client1, server1) = tokio::io::duplex(64 * 1024);
+        let rt1 = runtime.clone();
+        let srv1 = tokio::spawn(async move {
+            handle_connection(server1, rt1).await;
+        });
+        {
+            let (mut reader, mut writer) = tokio::io::split(client1);
+            write_frame(
+                &mut writer,
+                &AgentRequest::FreezeFilesystem { timeout_ms: 5_000 },
+            )
+            .await
+            .unwrap();
+            let resp: AgentResponse = read_frame(&mut reader).await.unwrap();
+            assert_eq!(resp, AgentResponse::FreezeFilesystemOk);
+
+            write_frame(&mut writer, &AgentRequest::ThawFilesystem)
+                .await
+                .unwrap();
+            let resp: AgentResponse = read_frame(&mut reader).await.unwrap();
+            assert_eq!(resp, AgentResponse::ThawFilesystemOk { still_frozen: true });
+        }
+        srv1.await.unwrap();
+
+        // 2. Freeze with minimum watchdog (100ms), wait past expiry, thaw on a new
+        //    connection -> still_frozen == false.
+        let (client2, server2) = tokio::io::duplex(64 * 1024);
+        let rt2 = runtime.clone();
+        let srv2 = tokio::spawn(async move {
+            handle_connection(server2, rt2).await;
+        });
+        {
+            let (mut reader, mut writer) = tokio::io::split(client2);
+            write_frame(
+                &mut writer,
+                &AgentRequest::FreezeFilesystem { timeout_ms: 100 },
+            )
+            .await
+            .unwrap();
+            let resp: AgentResponse = read_frame(&mut reader).await.unwrap();
+            assert_eq!(resp, AgentResponse::FreezeFilesystemOk);
+        }
+        srv2.await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let (client3, server3) = tokio::io::duplex(64 * 1024);
+        let rt3 = runtime.clone();
+        let srv3 = tokio::spawn(async move {
+            handle_connection(server3, rt3).await;
+        });
+        {
+            let (mut reader, mut writer) = tokio::io::split(client3);
+            write_frame(&mut writer, &AgentRequest::ThawFilesystem)
+                .await
+                .unwrap();
+            let resp: AgentResponse = read_frame(&mut reader).await.unwrap();
+            assert_eq!(
+                resp,
+                AgentResponse::ThawFilesystemOk {
+                    still_frozen: false
+                }
+            );
+        }
+        srv3.await.unwrap();
     }
 
     /// Wrapper emulating Firecracker's vsock UDS mux, which ignores write-only

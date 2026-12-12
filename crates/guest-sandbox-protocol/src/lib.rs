@@ -143,6 +143,14 @@ pub enum AgentRequest {
         /// Sub-second nanoseconds (`0..1_000_000_000`).
         unix_nsec: u32,
     },
+    /// Freeze the guest root filesystem (`FIFREEZE`) for crash-consistent host cloning,
+    /// armed with a guest-side auto-thaw watchdog (`timeout_ms`).
+    FreezeFilesystem {
+        /// Auto-thaw watchdog deadline in milliseconds (clamped by the guest agent).
+        timeout_ms: u64,
+    },
+    /// Thaw a previously frozen guest root filesystem (`FITHAW`).
+    ThawFilesystem,
 }
 
 /// File write entry transported over the guest-agent protocol.
@@ -216,6 +224,14 @@ pub enum AgentResponse {
     },
     /// Guest wall clock was updated.
     SetClockOk,
+    /// Guest root filesystem is frozen and armed with an auto-thaw watchdog.
+    FreezeFilesystemOk,
+    /// Guest root filesystem thaw completed.
+    ThawFilesystemOk {
+        /// `true` if the filesystem was still frozen when the host's thaw RPC arrived;
+        /// `false` if the guest's auto-thaw watchdog had already fired (caller must fail closed).
+        still_frozen: bool,
+    },
     /// Guest-agent operation failed.
     Error {
         /// Stable error code for host-side classification.
