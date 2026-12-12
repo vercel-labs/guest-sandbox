@@ -316,15 +316,29 @@ impl ManagedSandboxProvider {
         clone_op: impl FnOnce() -> SandboxResult<T>,
         rollback_on_thaw_failure: impl FnOnce(&T),
     ) -> SandboxResult<T> {
-        let frozen = self
+        let frozen = match self
             .agent
             .freeze_filesystem(sandbox_id, FREEZE_WATCHDOG_TIMEOUT_MS)
-            .is_ok();
-        if !frozen {
-            // Older guest-agent binaries (predating `FreezeFilesystem`), in-memory/fake
-            // agents, or guests where `FIFREEZE` is unavailable fall back to `Sync`.
-            let _ = self.sync_filesystem_bounded(sandbox_id);
-        }
+        {
+            Ok(()) => true,
+            // Only fall back to `Sync` when the agent explicitly reports `Unsupported`
+            // (older guest-agent protocol version < 5 or in-memory/fake backend).
+            // Transport/control errors (e.g., lost reply after guest accepted freeze)
+            // must fail closed rather than cloning an ambiguously frozen disk.
+            Err(AgentOperationError::Operation(SandboxError::Unsupported { .. })) => {
+                let _ = self.sync_filesystem_bounded(sandbox_id);
+                false
+            }
+            Err(AgentOperationError::Operation(error)) => return Err(error),
+            Err(AgentOperationError::Control(error)) => {
+                // Best-effort thaw in case the guest accepted the freeze before the
+                // response was lost, then fail closed.
+                let _ = self.agent.thaw_filesystem(sandbox_id);
+                return Err(SandboxError::provider(format!(
+                    "failed freezing guest filesystem before disk clone: {error}"
+                )));
+            }
+        };
 
         let clone_result = clone_op();
         if !frozen {

@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use guest_sandbox_protocol::{read_frame, write_frame};
 use guest_sandbox_protocol::{
     AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest, AgentResponse,
-    BROKER_TRUST_PROTOCOL_VERSION,
+    BROKER_TRUST_PROTOCOL_VERSION, FREEZE_FILESYSTEM_PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -835,6 +835,22 @@ impl SandboxAgent for DefaultAgent {
         }
     }
 
+    fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.freeze_filesystem(sandbox_id, timeout_ms)
+        } else {
+            self.in_memory.freeze_filesystem(sandbox_id, timeout_ms)
+        }
+    }
+
+    fn thaw_filesystem(&self, sandbox_id: SandboxId) -> AgentResult<bool> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.thaw_filesystem(sandbox_id)
+        } else {
+            self.in_memory.thaw_filesystem(sandbox_id)
+        }
+    }
+
     fn set_clock(
         &self,
         sandbox_id: SandboxId,
@@ -1340,6 +1356,13 @@ impl SandboxAgent for ProtocolAgent {
     }
 
     fn freeze_filesystem(&self, sandbox_id: SandboxId, timeout_ms: u64) -> AgentResult<()> {
+        let identity = self.client(sandbox_id)?.socket.expected_identity()?;
+        let supports_freeze = identity.is_some_and(|identity| {
+            identity.protocol_version >= FREEZE_FILESYSTEM_PROTOCOL_VERSION
+        });
+        if !supports_freeze {
+            return Err(SandboxError::unsupported("freeze_filesystem").into());
+        }
         let response = self.send(sandbox_id, AgentRequest::FreezeFilesystem { timeout_ms })?;
 
         match response {

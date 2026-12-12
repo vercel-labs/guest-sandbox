@@ -41,10 +41,15 @@ pub const MAX_FRAME_SIZE_BYTES: u32 = 16 * 1024 * 1024;
 /// `RunCommand.timeout_ms`, `ReadFile`, and the file error codes.
 /// Version 4 combines persistent file/control operations with public trust bootstrap
 /// and explicit output-loss reporting. It does not alias either prior v2 schema.
-pub const AGENT_PROTOCOL_VERSION: u16 = 4;
+/// Version 5 adds `FreezeFilesystem` / `ThawFilesystem` (`FIFREEZE`/`FITHAW`)
+/// guest root quiescence with an auto-thaw watchdog for live disk forks and snapshots.
+pub const AGENT_PROTOCOL_VERSION: u16 = 5;
 
 /// Minimum version supporting the combined privileged public-trust contract.
 pub const BROKER_TRUST_PROTOCOL_VERSION: u16 = 4;
+
+/// Minimum version supporting `FreezeFilesystem` / `ThawFilesystem` quiescence.
+pub const FREEZE_FILESYSTEM_PROTOCOL_VERSION: u16 = 5;
 
 mod base64_serde {
     use base64::{engine::general_purpose::STANDARD, Engine};

@@ -181,16 +181,16 @@ const MAX_FREEZE_TIMEOUT_MS: u64 = 30_000;
 const MIN_FREEZE_TIMEOUT_MS: u64 = 100;
 
 /// Linux `FIFREEZE` (`_IOWR('X', 119, int)`) and `FITHAW` (`_IOWR('X', 120, int)`).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 const LINUX_FIFREEZE: libc::c_ulong = 0xC004_5877;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 const LINUX_FITHAW: libc::c_ulong = 0xC004_5878;
 
 #[derive(Default)]
 struct FreezeState {
     frozen: bool,
     generation: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     root_fd: Option<std::fs::File>,
 }
 
@@ -1313,15 +1313,27 @@ fn handle_freeze_filesystem(runtime: &AgentRuntime, timeout_ms: u64) -> AgentRes
         }
     };
 
-    // Spawn an independent auto-thaw watchdog so a host crash can never leave
-    // the guest root filesystem wedged in FIFREEZE.
+    // Spawn a dedicated OS thread (not a Tokio worker task) for the auto-thaw
+    // watchdog so a blocked synchronous filesystem operation on Tokio's worker
+    // threads can never prevent `FITHAW` from firing.
     let freeze = Arc::clone(&runtime.freeze);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(effective_ms)).await;
-        if let Ok(mut state) = freeze.lock() {
-            state.watchdog_thaw(generation);
+    if let Err(error) = std::thread::Builder::new()
+        .name("fs-freeze-watchdog".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(effective_ms));
+            if let Ok(mut state) = freeze.lock() {
+                state.watchdog_thaw(generation);
+            }
+        })
+    {
+        if let Ok(mut state) = runtime.freeze.lock() {
+            let _ = state.thaw_root();
         }
-    });
+        return AgentResponse::Error {
+            code: None,
+            message: format!("failed spawning fs-freeze watchdog thread: {error}"),
+        };
+    }
 
     AgentResponse::FreezeFilesystemOk
 }
