@@ -685,6 +685,7 @@ impl ScbProxy {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     async fn handle_http_request(
         &self,
         conn_id: u64,
@@ -773,8 +774,30 @@ impl ScbProxy {
             }
         }
 
+        let mut up_cancel_rx = cancel_rx.clone();
         tokio::spawn(async move {
-            let _ = up_conn.await;
+            let cancel_fut = async {
+                loop {
+                    if *up_cancel_rx.borrow() {
+                        return;
+                    }
+                    if up_cancel_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let expiry_fut = async {
+                if let Some(deadline) = expiry_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = up_conn => {}
+                () = cancel_fut => {}
+                () = expiry_fut => {}
+            }
         });
 
         match self
