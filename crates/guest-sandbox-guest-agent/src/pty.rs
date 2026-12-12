@@ -438,24 +438,54 @@ where
 
         let (mut vsock_read, mut vsock_write) = tokio::io::split(stream);
 
-        // Run PTY master -> vsock and vsock -> PTY master as two concurrent futures inside
-        // `tokio::select!` so a full kernel PTY input buffer cannot deadlock output draining.
+        // Run PTY master -> vsock and vsock -> PTY master concurrently while monitoring
+        // `child.wait()`. To ensure `write_pty_frame` is NEVER cancelled mid-frame when
+        // `child.wait()` wins, the `pty_to_host` future only terminates after its current
+        // `write_pty_frame` completes (signaled via `child_exited_rx`).
+        let (child_exited_tx, mut child_exited_rx) = tokio::sync::oneshot::channel::<()>();
+
         let pty_to_host = async {
             let mut read_buf = vec![0_u8; MAX_PTY_FRAME_PAYLOAD_BYTES.min(16 * 1024)];
             loop {
-                match read_pty_master(&master, &mut read_buf).await {
-                    Ok(0) => return false,
-                    Ok(n) => {
-                        let frame = PtyFrame::Data(read_buf[..n].to_vec());
-                        if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
-                            return true;
+                tokio::select! {
+                    biased;
+                    read_res = read_pty_master(&master, &mut read_buf) => {
+                        match read_res {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                let frame = PtyFrame::Data(read_buf[..n].to_vec());
+                                if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
+                                    return true;
+                                }
+                            }
+                            Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                                // Normal Linux slave EOF when last slave fd closes on child exit.
+                                return false;
+                            }
+                            Err(_) => return false,
                         }
                     }
-                    Err(err) if err.raw_os_error() == Some(libc::EIO) => {
-                        // Normal Linux slave EOF when last slave fd closes on child exit.
+                    _ = &mut child_exited_rx => {
+                        // Leader exited while a descendant may still hold `/dev/pts/N` open.
+                        // Briefly drain any remaining buffered output, then stop cleanly.
+                        let drain_deadline =
+                            tokio::time::Instant::now() + Duration::from_millis(50);
+                        while let Ok(Ok(n)) = tokio::time::timeout_at(
+                            drain_deadline,
+                            read_pty_master(&master, &mut read_buf),
+                        )
+                        .await
+                        {
+                            if n == 0 {
+                                break;
+                            }
+                            let frame = PtyFrame::Data(read_buf[..n].to_vec());
+                            if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
+                                return true;
+                            }
+                        }
                         return false;
                     }
-                    Err(_) => return false,
                 }
             }
         };
@@ -483,40 +513,37 @@ where
 
         let mut host_disconnected = false;
         let mut child_status: Option<io::Result<std::process::ExitStatus>> = None;
+        let mut child_exited_tx = Some(child_exited_tx);
 
-        // Monitor `child.wait()` alongside the PTY relay so if the leader exits while a
-        // HUP-ignoring descendant still holds `/dev/pts/N` open, we don't hang forever.
-        tokio::select! {
-            disc = pty_to_host => {
-                host_disconnected = disc;
-            }
-            disc = host_to_pty => {
-                host_disconnected = disc;
-            }
-            status = child.wait() => {
-                child_status = Some(status);
+        tokio::pin!(pty_to_host);
+        tokio::pin!(host_to_pty);
+        let mut pty_to_host_done = false;
+
+        loop {
+            tokio::select! {
+                disc = &mut pty_to_host, if !pty_to_host_done => {
+                    pty_to_host_done = true;
+                    host_disconnected = disc;
+                    break;
+                }
+                disc = &mut host_to_pty => {
+                    host_disconnected = disc;
+                    break;
+                }
+                status = child.wait(), if child_status.is_none() => {
+                    child_status = Some(status);
+                    if let Some(tx) = child_exited_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    // Keep looping so `pty_to_host` finishes any in-flight `write_pty_frame`
+                    // and brief drain before we emit `PtyFrame::Exit`.
+                }
             }
         }
 
+        drop(master);
+
         if let Some(status_res) = child_status {
-            // Leader exited while the relay was still active: drain any buffered PTY output
-            // briefly, then emit Exit and tear down any remaining cgroup descendants.
-            let mut drain_buf = vec![0_u8; MAX_PTY_FRAME_PAYLOAD_BYTES.min(16 * 1024)];
-            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-            while let Ok(Ok(n)) =
-                tokio::time::timeout_at(drain_deadline, read_pty_master(&master, &mut drain_buf))
-                    .await
-            {
-                if n == 0 {
-                    break;
-                }
-                let frame = PtyFrame::Data(drain_buf[..n].to_vec());
-                if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
-                    host_disconnected = true;
-                    break;
-                }
-            }
-            drop(master);
             if !host_disconnected {
                 let exit_code = match status_res {
                     Ok(status) => exit_status_code(status),
@@ -532,8 +559,6 @@ where
                 let _ = send_signal_to_group(pgid, libc::SIGKILL);
             }
         } else {
-            drop(master);
-
             if !host_disconnected {
                 // Monitor vsock for host disconnect even if the child closed stdio before exiting,
                 // ignoring benign late Data/Resize frames while waiting for the child to exit.
