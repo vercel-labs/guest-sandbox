@@ -38,21 +38,21 @@ On first run, `guest-sandbox` automatically starts a per-user background daemon 
 
 ## 2. Run a coding agent with host-side credential binding
 
-From your repository directory, pass `--copy .` to upload the workspace into `/vercel/sandbox` and `--grant` to bind your model provider's API key at the egress proxy:
+From your repository directory, pass `--copy .` to upload the workspace into `/vercel/sandbox` and `--grant` to bind your model provider's API key at the egress proxy. The examples below use [`fx`](https://fx.sh) (installed via `https://fx.sh/setup.sh`, or preinstalled in your custom `--image`):
 
 ```bash
 export AI_GATEWAY_API_KEY="vck_..."
 
-# Run an interactive coding agent session (unnamed `run -it --copy` keeps the sandbox on exit)
-guest-sandbox run -it \
-  --copy . \
-  --grant ai-gateway \
-  -- fx  # or another coding agent
+# Install fx once in a named sandbox (or pass a custom --image with fx preinstalled)
+guest-sandbox create --name dev --grant ai-gateway --allowed-domain fx.sh
+guest-sandbox exec dev -- sh -c 'curl -fsSL https://fx.sh/setup.sh | bash'
+guest-sandbox cp . dev:/vercel/sandbox
 
-# Or run a one-shot non-interactive task (ephemeral by default)
-guest-sandbox run \
-  --copy . \
-  --grant ai-gateway \
+# Attach an interactive coding agent session (inherits the sandbox's active grants)
+guest-sandbox connect dev -- fx  # or another coding agent
+
+# Or run a one-shot non-interactive task inside an image with fx preinstalled
+guest-sandbox run --image my-fx-image --copy . --grant ai-gateway \
   -- fx ask "summarize this repository and list any bugs"
 ```
 
@@ -104,6 +104,7 @@ You can override the secret source with `env://` or a 1Password reference (`op:/
 
 ```bash
 guest-sandbox run \
+  --image my-fx-image \
   --copy . \
   --grant anthropic=op://Private/Anthropic/api_key \
   -- fx ask "fix the failing tests"  # or another coding agent
@@ -114,7 +115,7 @@ guest-sandbox run \
 Pass `--name` to keep the sandbox alive across runs, inspect or copy files back out with `guest-sandbox cp`, and tear it down when you're done:
 
 ```bash
-guest-sandbox run --name refactor --copy . --grant ai-gateway \
+guest-sandbox run --name refactor --image my-fx-image --copy . --grant ai-gateway \
   -- fx ask "refactor src/parser.ts"  # or another coding agent
 
 # Inspect or copy a changed file back to the host
