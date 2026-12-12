@@ -2,6 +2,9 @@
 
 use crate::{
     daemon_client::{request_json, request_raw, resolve_or_start_daemon, DaemonTargetArgs},
+    pty_client::{
+        attach_interactive_tty, ensure_stdio_is_tty, validate_interactive_flags, PtyAttachOptions,
+    },
     sandbox_cmd::{
         build_create_payload_from_parts, build_network_policy_json, emit_ndjson_command_output,
         parse_env_pairs, resolve_session_cwd, upload_workspace_copy, CreateOptions,
@@ -74,6 +77,7 @@ pub(crate) const GRANT_PRESETS: &[GrantPreset] = &[
 
 /// `guest-sandbox run` arguments.
 #[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct RunArgs {
     #[command(flatten)]
     pub(crate) target: DaemonTargetArgs,
@@ -126,8 +130,14 @@ pub(crate) struct RunArgs {
     /// Allowed egress domains (repeatable; implies `allow-list` if `--network-policy` is omitted).
     #[arg(long = "allowed-domain")]
     pub(crate) allowed_domains: Vec<String>,
-    /// Command and arguments to execute inside the sandbox.
-    #[arg(required = true, last = true)]
+    /// Keep stdin open for interactive PTY mode (requires `-t` / `--tty`).
+    #[arg(short = 'i', long = "interactive")]
+    pub(crate) interactive: bool,
+    /// Allocate a pseudo-TTY for interactive mode (requires `-i` / `--interactive`).
+    #[arg(short = 't', long = "tty")]
+    pub(crate) tty: bool,
+    /// Command and arguments to execute inside the sandbox (optional with `-it`, which launches a login shell).
+    #[arg(last = true)]
     pub(crate) command: Vec<String>,
 }
 
@@ -278,7 +288,14 @@ fn load_custom_grants_file(path: &Path) -> anyhow::Result<Vec<Value>> {
         .with_context(|| format!("--grants-file {} must contain a JSON array", path.display()))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<i32> {
+    let interactive_pty =
+        validate_interactive_flags(args.interactive, args.tty, &args.command, "run")?;
+    if interactive_pty {
+        ensure_stdio_is_tty("run")?;
+    }
+
     let conn = resolve_or_start_daemon(&args.target, offline).await?;
 
     let parsed_grants: Vec<ParsedGrantSpec> = args
@@ -328,7 +345,10 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
     let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
     let env = parse_env_pairs(&args.env)?;
 
-    let auto_remove = args.rm || !(args.keep || args.name.is_some());
+    let default_keep_for_interactive_copy =
+        interactive_pty && args.copy.is_some() && args.name.is_none();
+    let auto_remove =
+        args.rm || !(args.keep || args.name.is_some() || default_keep_for_interactive_copy);
 
     // Note: `POST /v3/sandboxes` does not accept `env`; per-command env vars are
     // passed on `POST /v2/sandboxes/sessions/{id}/cmd` inside `execute_in_sandbox`.
@@ -358,9 +378,48 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
     let sandbox_name = created.sandbox.name;
     let session_id = created.sandbox.current_session_id;
 
-    let run_result = tokio::select! {
-        res = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env) => res,
-        _ = tokio::signal::ctrl_c() => Ok(130),
+    let mut copy_target_dir: Option<String> = None;
+    let run_result = if interactive_pty {
+        let setup_res = tokio::select! {
+            res = setup_sandbox_grants_and_workspace(&conn, &session_id, &all_grants, &args) => Some(res),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        match setup_res {
+            None => Ok(130),
+            Some(Err(err)) => Err(err),
+            Some(Ok(resolved_dir)) => {
+                copy_target_dir = resolved_dir;
+                if auto_remove {
+                    if let Some(ref target_dir) = copy_target_dir {
+                        eprintln!(
+                            "ephemeral sandbox: edits inside {target_dir} will be discarded on exit (pass --keep or --name to preserve)"
+                        );
+                    }
+                }
+                let (cmd, cmd_args) = match args.command.split_first() {
+                    Some((c, rest)) => (Some(c.clone()), rest.to_vec()),
+                    None => (None, Vec::new()),
+                };
+                attach_interactive_tty(
+                    &conn,
+                    &session_id,
+                    &PtyAttachOptions {
+                        cmd,
+                        args: cmd_args,
+                        cwd: args.cwd.clone(),
+                        env: env.clone(),
+                        term: None,
+                    },
+                    "run",
+                )
+                .await
+            }
+        }
+    } else {
+        tokio::select! {
+            res = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env) => res,
+            _ = tokio::signal::ctrl_c() => Ok(130),
+        }
     };
 
     if auto_remove {
@@ -376,20 +435,23 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
         .await;
         let del_path = format!("/v2/sandboxes/{sandbox_name}");
         let _ = request_raw(&conn, Method::DELETE, &del_path, None, None, &[]).await;
-    } else if args.keep && args.name.is_none() {
+    } else if args.name.is_none() {
         eprintln!("sandbox kept: {sandbox_name}");
+        if let Some(target_dir) = copy_target_dir {
+            eprintln!("  copy files out: guest-sandbox cp {sandbox_name}:{target_dir} ./out");
+            eprintln!("  remove when done: guest-sandbox rm {sandbox_name}");
+        }
     }
 
     run_result
 }
 
-async fn execute_in_sandbox(
+async fn setup_sandbox_grants_and_workspace(
     conn: &crate::daemon_client::DaemonConnection,
     session_id: &str,
     all_grants: &[Value],
     args: &RunArgs,
-    env: &std::collections::BTreeMap<String, String>,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<Option<String>> {
     if !all_grants.is_empty() {
         let grants_path = format!("/v1/local/sandboxes/{session_id}/grants");
         let payload = serde_json::to_vec(all_grants).context("serialize SCB grants")?;
@@ -404,7 +466,19 @@ async fn execute_in_sandbox(
             None => resolve_session_cwd(conn, session_id).await,
         };
         upload_workspace_copy(conn, session_id, copy_src, &target_dir).await?;
+        return Ok(Some(target_dir));
     }
+    Ok(None)
+}
+
+async fn execute_in_sandbox(
+    conn: &crate::daemon_client::DaemonConnection,
+    session_id: &str,
+    all_grants: &[Value],
+    args: &RunArgs,
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<i32> {
+    let _ = setup_sandbox_grants_and_workspace(conn, session_id, all_grants, args).await?;
 
     let (cmd, cmd_args) = args
         .command

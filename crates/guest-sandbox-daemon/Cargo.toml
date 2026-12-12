@@ -15,8 +15,10 @@ axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 guest-sandbox-core = { path = "../guest-sandbox-core" }
 guest-sandbox-oci = { path = "../guest-sandbox-oci" }
+guest-sandbox-protocol = { path = "../guest-sandbox-protocol" }
 guest-sandbox-scb = { path = "../guest-sandbox-scb" }
 serde.workspace = true
 serde_json.workspace = true
@@ -48,5 +50,6 @@ rustls = { workspace = true, features = ["ring"] }
 rustls-pki-types.workspace = true
 tempfile.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true
 zeroize.workspace = true

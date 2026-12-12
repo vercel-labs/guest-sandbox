@@ -19,12 +19,14 @@ base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 guest-sandbox-core = { path = "../guest-sandbox-core" }
 guest-sandbox-oci = { path = "../guest-sandbox-oci" }
+guest-sandbox-protocol = { path = "../guest-sandbox-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,8 +40,10 @@ tokio = { workspace = true, features = [
   "process",
   "rt-multi-thread",
   "signal",
+  "sync",
   "time",
 ] }
+tokio-tungstenite.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 
@@ -56,3 +60,7 @@ guest-sandbox-linux = { path = "../guest-sandbox-linux" }
 [target.'cfg(windows)'.dependencies]
 guest-sandbox-win32 = { path = "../guest-sandbox-win32" }
 guest-sandbox-windows = { path = "../guest-sandbox-windows" }
+
+[dev-dependencies]
+axum.workspace = true
+guest-sandbox-daemon = { path = "../guest-sandbox-daemon" }

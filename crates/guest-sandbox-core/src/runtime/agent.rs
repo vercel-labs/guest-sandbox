@@ -4,14 +4,16 @@ use crate::runtime::egress_trust::EgressTrustPaths;
 use crate::runtime::local_socket::LocalStream;
 use crate::{
     CommandId, CommandInfo, CommandOutput, CommandStatus, CommandWait, CreateCommandRequest,
-    CreateSnapshotRequest, FileWrite, ReadFileRequest, ReadFileResponse, SandboxError, SandboxId,
-    SandboxResult, SnapshotId, SnapshotInfo, SnapshotStatus, WriteFilesRequest, WriteFilesResponse,
+    CreateSnapshotRequest, FileWrite, PtySessionStream, ReadFileRequest, ReadFileResponse,
+    SandboxError, SandboxId, SandboxResult, SnapshotId, SnapshotInfo, SnapshotStatus,
+    StartPtyRequest, WriteFilesRequest, WriteFilesResponse,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use guest_sandbox_protocol::{read_frame, write_frame};
 use guest_sandbox_protocol::{
-    AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest, AgentResponse,
-    BROKER_TRUST_PROTOCOL_VERSION, FREEZE_FILESYSTEM_PROTOCOL_VERSION,
+    validate_pty_dimensions, AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest,
+    AgentResponse, BROKER_TRUST_PROTOCOL_VERSION, FREEZE_FILESYSTEM_PROTOCOL_VERSION,
+    INTERACTIVE_PTY_PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -627,6 +629,21 @@ pub trait SandboxAgent: Send + Sync {
 
     /// Probe the guest agent and verify its boot-scoped process identity.
     fn probe_health(&self, sandbox_id: SandboxId) -> AgentHealth;
+
+    /// Check whether the guest agent for `sandbox_id` supports interactive PTY (`v5+`).
+    fn check_pty_ready(&self, _sandbox_id: SandboxId) -> SandboxResult<()> {
+        Err(SandboxError::unsupported("interactive_pty"))
+    }
+
+    /// Prepare the guest-agent socket handle, protocol identity, and enriched
+    /// command environment for opening an interactive PTY stream.
+    fn prepare_pty_session(
+        &self,
+        _sandbox_id: SandboxId,
+        _request: StartPtyRequest,
+    ) -> SandboxResult<(AgentSocketHandle, StartPtyRequest)> {
+        Err(SandboxError::unsupported("interactive_pty"))
+    }
 }
 
 /// Guest-agent client that speaks the local sandbox protocol over Unix sockets.
@@ -871,6 +888,26 @@ impl SandboxAgent for DefaultAgent {
             self.protocol.probe_health(sandbox_id)
         } else {
             self.in_memory.probe_health(sandbox_id)
+        }
+    }
+
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.check_pty_ready(sandbox_id)
+        } else {
+            self.in_memory.check_pty_ready(sandbox_id)
+        }
+    }
+
+    fn prepare_pty_session(
+        &self,
+        sandbox_id: SandboxId,
+        request: StartPtyRequest,
+    ) -> SandboxResult<(AgentSocketHandle, StartPtyRequest)> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol.prepare_pty_session(sandbox_id, request)
+        } else {
+            self.in_memory.prepare_pty_session(sandbox_id, request)
         }
     }
 }
@@ -1411,6 +1448,119 @@ impl SandboxAgent for ProtocolAgent {
 
     fn probe_health(&self, sandbox_id: SandboxId) -> AgentHealth {
         self.probe_protocol_health(sandbox_id)
+    }
+
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        let socket = self
+            .lock_clients()?
+            .get(&sandbox_id)
+            .map(|client| client.socket.clone())
+            .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
+        let identity = socket.expected_identity()?;
+        let observed_version = identity.as_ref().map_or(0, |id| id.protocol_version);
+        if observed_version < INTERACTIVE_PTY_PROTOCOL_VERSION {
+            return Err(SandboxError::unsupported(format!(
+                "interactive_pty requires guest-agent protocol v{INTERACTIVE_PTY_PROTOCOL_VERSION}+ (running initrd reports v{observed_version}); run `guest-sandbox runtime pull --force` and `guest-sandbox daemon stop` to update the initrd"
+            )));
+        }
+        Ok(())
+    }
+
+    fn prepare_pty_session(
+        &self,
+        sandbox_id: SandboxId,
+        mut request: StartPtyRequest,
+    ) -> SandboxResult<(AgentSocketHandle, StartPtyRequest)> {
+        validate_pty_dimensions(request.cols, request.rows)
+            .map_err(|err| SandboxError::invalid_request(err.to_string()))?;
+        let socket = self
+            .lock_clients()?
+            .get(&sandbox_id)
+            .map(|client| client.socket.clone())
+            .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
+        let identity = socket.expected_identity()?;
+        let observed_version = identity.as_ref().map_or(0, |id| id.protocol_version);
+        if observed_version < INTERACTIVE_PTY_PROTOCOL_VERSION {
+            return Err(SandboxError::unsupported(format!(
+                "interactive_pty requires guest-agent protocol v{INTERACTIVE_PTY_PROTOCOL_VERSION}+ (running initrd reports v{observed_version}); run `guest-sandbox runtime pull --force` and `guest-sandbox daemon stop` to update the initrd"
+            )));
+        }
+        let trust = self.lock_egress_trust()?.get(&sandbox_id).cloned();
+        request.env = command_env(request.env, trust.as_ref());
+        Ok((socket, request))
+    }
+}
+
+/// Open an upgraded interactive PTY stream over an [`AgentSocketHandle`].
+///
+/// Acquires `active_proxy_pipes` for the lifetime of the returned
+/// [`PtySessionStream`], acquires `active_transports` only for the
+/// `StartPty` -> `PtyReady` handshake, and drops `active_transports`
+/// immediately after `PtyReady`.
+pub(crate) async fn open_agent_pty_stream(
+    socket: AgentSocketHandle,
+    request: StartPtyRequest,
+) -> SandboxResult<PtySessionStream> {
+    let proxy_permit =
+        tokio::time::timeout(AGENT_CONTROL_ADMISSION_TIMEOUT, socket.acquire_proxy_pipe())
+            .await
+            .map_err(|_| SandboxError::timeout("interactive PTY admission timed out"))?
+            .ok_or_else(|| SandboxError::provider("interactive PTY admission closed"))?;
+
+    let transport =
+        tokio::time::timeout(AGENT_CONTROL_ADMISSION_TIMEOUT, socket.acquire_transport())
+            .await
+            .map_err(|_| {
+                SandboxError::timeout("guest-agent transport admission timed out for StartPty")
+            })?
+            .ok_or_else(|| SandboxError::provider("guest-agent transport admission closed"))?;
+
+    let mut agent = tokio::time::timeout(AGENT_CONTROL_IO_TIMEOUT, socket.connect())
+        .await
+        .map_err(|_| SandboxError::timeout("guest-agent connect timed out for StartPty"))?
+        .map_err(|error| {
+            SandboxError::provider(format!(
+                "failed to connect to guest agent at {}: {error}",
+                socket.socket_path().display()
+            ))
+        })?;
+
+    let wire_request = AgentRequest::StartPty {
+        cmd: request.cmd,
+        args: request.args,
+        cwd: request.cwd,
+        env: (!request.env.is_empty()).then_some(request.env),
+        cols: request.cols,
+        rows: request.rows,
+        term: request.term,
+    };
+
+    tokio::time::timeout(
+        AGENT_CONTROL_IO_TIMEOUT,
+        write_frame(&mut agent, &wire_request),
+    )
+    .await
+    .map_err(|_| SandboxError::timeout("StartPty write timed out"))?
+    .map_err(|error| SandboxError::provider(format!("failed to write StartPty: {error}")))?;
+
+    let response: AgentResponse =
+        tokio::time::timeout(AGENT_CONTROL_IO_TIMEOUT, read_frame(&mut agent))
+            .await
+            .map_err(|_| SandboxError::timeout("StartPty response timed out"))?
+            .map_err(|error| {
+                SandboxError::provider(format!("failed to read StartPty response: {error}"))
+            })?;
+
+    drop(transport);
+
+    match response {
+        AgentResponse::PtyReady => Ok(PtySessionStream::with_guard(agent, proxy_permit)),
+        AgentResponse::Error {
+            code: Some(AgentErrorCode::InvalidRequest),
+            message,
+        } => Err(SandboxError::invalid_request(message)),
+        AgentResponse::Error { message, .. } => Err(SandboxError::provider(message)),
+        other => Err(unexpected_agent_response(&other)),
     }
 }
 
@@ -2433,6 +2583,7 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::SetClock { .. } => "SetClock",
         AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
         AgentRequest::ThawFilesystem => "ThawFilesystem",
+        AgentRequest::StartPty { .. } => "StartPty",
     }
 }
 

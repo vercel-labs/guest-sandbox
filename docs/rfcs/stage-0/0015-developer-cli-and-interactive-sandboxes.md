@@ -15,7 +15,7 @@ Today, `guest-sandbox` is a strong low-level substrate for orchestrators like Ma
 - Running a coding agent (such as `fx`, Claude Code, or Codex) in an isolated local microVM currently requires opening a second terminal to start `guest-sandbox-daemon`, reading `runtime.json`, writing ~50 lines of TypeScript to drive `@vercel/sandbox` and `PUT` a verbose SCB v0.1 JSON grant, and still cannot attach an interactive terminal because `/v2/sandboxes/sessions/{id}/interactive` and `/cmd/{id}/stdin` return `501 unsupported`.
 - Developers using `@vercel/sandbox` locally have no ergonomic CLI (`guest-sandbox ls`, `exec`, `stop`, `cp`, `env`) to inspect or interact with sandboxes running on their laptop.
 
-This RFC defines a first-class developer CLI and interactive PTY transport built directly on top of the existing daemon and guest-agent architecture—without changing Maintainer's private-daemon ownership model.
+This RFC defines a first-class developer CLI and interactive PTY transport built directly on top of the existing daemon and guest-agent architecture, without changing Maintainer's private-daemon ownership model.
 
 ## 2. Target Workflows & Non-Goals
 
@@ -110,31 +110,105 @@ guest-sandbox run --copy . --grants-file ./grants.json -- ...
 - Real secrets are resolved on the host inside `guest-sandbox-scb` and never appear in CLI args passed to the guest, guest env, or guest disk snapshots.
 - When `--grant` is used with no explicit `--network-policy`, the sandbox starts in `allow-list` mode containing only the granted hosts (plus any user-supplied `--allowed-domains`).
 
-## 7. Interactive PTY & Stdin Transport (Phase 2)
+## 7. Interactive PTY Transport and CLI Ergonomics (Phase 2A)
 
-To run interactive coding agents (`fx`, `claude`, `codex`) and `guest-sandbox connect` natively, interactive terminal support belongs in the core daemon + guest-agent contract rather than a CLI-only side channel:
+To run interactive coding agents (`fx`, `claude`, `codex`) and `guest-sandbox connect` natively, interactive terminal support belongs in the core daemon + guest-agent contract rather than uploading a separate helper binary into the guest.
 
-1. **Guest agent (`guest-sandbox-guest-agent`):**
-   - Allocate a Linux PTY pair (`openpty` / `posix_openpt` + `TIOCSCTTY`) inside the command's leaf cgroup v2 (`CommandCgroup`), so `cgroup.kill` deadline/cancel enforcement applies identically to interactive sessions.
-   - Stream raw PTY stdin/stdout bytes and out-of-band `TIOCSWINSZ` window resize frames over a dedicated vsock stream per interactive session.
-2. **Daemon (`guest-sandbox-daemon`):**
-   - Replace the current `501 unsupported` stub on `/v2/sandboxes/sessions/{session_id}/interactive` with a bidirectional WebSocket (or upgraded stream) matching `@vercel/sandbox`'s interactive protocol, plus `/v2/sandboxes/sessions/{session_id}/cmd/{command_id}/stdin`.
-3. **CLI (`guest-sandbox`):**
-   - Put the host terminal into raw mode (`termios` on Unix, Console Virtual Terminal mode on Windows), forward `SIGWINCH` / console resize events, and restore terminal state reliably on exit or signal.
+### 7.1 Protocol upgrade (`guest-sandbox-protocol`)
+
+Follow the same single-connection upgrade pattern already used by `AgentRequest::Connect` / `AgentResponse::ConnectOk`:
+
+1. Bump `AGENT_PROTOCOL_VERSION` from `5` to `6` (backward compatible for all existing `v4`/`v5` requests; `v5` added `FreezeFilesystem`/`ThawFilesystem`). Because an older guest agent closes the connection when it fails to deserialize an unknown request variant, the host **must** check `protocol_version >= 6` (from the agent identity / `Ping`) _before_ sending `StartPty`, returning an actionable upgrade error if the running guest initrd is `< 6`.
+2. Add `AgentRequest::StartPty`:
+   - `cmd: Option<String>`, `args: Vec<String>`: when `cmd` is `None` (or empty), the guest agent resolves a default login shell (`/bin/bash -l` if `/bin/bash` is executable, else `/bin/sh`), so `run -it` and `connect` work identically on both `node24` and minimal images like `alpine:3.21`.
+   - `cwd: Option<String>`
+   - `env: Option<BTreeMap<String, String>>`
+   - `cols: u16`, `rows: u16` (clamped/validated to `1..=512`)
+   - `term: Option<String>` (defaults to `"xterm-256color"` if omitted)
+   - Note: `sudo` is **not** accepted on `StartPty` (the daemon rejects `sudo: true` with `SandboxError::unsupported("sudo_command")`, matching `sdk_create_command`).
+3. Add `AgentResponse::PtyReady`:
+   - Sent once the PTY master/slave pair is allocated, initial `TIOCSWINSZ` is applied, and the child process has been spawned inside its leaf cgroup.
+   - Immediately after `PtyReady`, the vsock stream switches from length-prefixed JSON to 4-byte big-endian length-prefixed binary PTY frames (using the opcodes in Section 7.2).
+
+### 7.2 Binary PTY frame format (end-to-end)
+
+The same payload opcodes are used both inside WebSocket binary messages (CLI <-> daemon) and inside 4-byte length-prefixed vsock frames (daemon <-> guest-agent), keeping the daemon relay minimal and matching `@vercel/pty-tunnel`'s first three opcodes:
+
+| Opcode | Direction        | Payload                                     | Meaning                                                                                                                                                                            |
+| ------ | ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0x00` | Bidirectional    | Raw PTY bytes (up to 64 KiB per frame)      | Client -> guest: stdin keystrokes. Guest -> client: PTY master output.                                                                                                             |
+| `0x01` | Client -> Guest  | `u16BE cols` + `u16BE rows` (exact 4 bytes) | Apply `TIOCSWINSZ` resize to the PTY (validated to `1..=512`).                                                                                                                     |
+| `0x02` | Daemon -> Client | Empty                                       | Ready signal emitted once by the daemon after `AgentResponse::PtyReady` (guest-agent does not emit `0x02`, avoiding duplicate ready frames; compatible with `@vercel/pty-tunnel`). |
+| `0x03` | Guest -> Client  | `i32BE exit_code` (exact 4 bytes)           | Clean child termination (normal exit code or `128 + signal`), followed by EOF / WebSocket close.                                                                                   |
+
+Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes), oversized payloads (> 64 KiB), or non-binary WebSocket frames after the initial JSON start handshake are rejected and close the session.
+
+### 7.3 Guest agent PTY lifecycle (`guest-sandbox-guest-agent`)
+
+- **Command context & privilege drop:** Reuse `prepare_command_context()` (OCI `USER` / `vercel-sandbox`, `HOME`, `PATH`, `default_cwd`, `trust::current_trust_env()`, Rosetta `LD_LIBRARY_PATH`, `oom_score_adj = 0`) and merge `StartPty.env` + `TERM` (default `xterm-256color`) on top.
+- **Allocation & controlling terminal:** Open the Linux PTY master with `posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)` -> `grantpt` -> `unlockpt` -> `ptsname`, set `O_NONBLOCK` on the master fd, wrap it in `tokio::io::unix::AsyncFd` (never `tokio::fs::File`, whose blocking threadpool reads cannot be cancelled on disconnect), and apply initial `TIOCSWINSZ(rows, cols)`. In `pre_exec`, call `setsid()`, open the slave PTY path, call `ioctl(slave_fd, TIOCSCTTY, 0)`, dup onto fd `0`/`1`/`2`, and close extra fds **before** dropping privileges (`setgroups` / `setgid` / `setuid`) so opening `/dev/pts/N` never fails with `EACCES`.
+- **Reaper & cgroup containment:** Spawn the PTY child via `reaper::tracked_children().spawn_tracked(&mut command)` inside the existing `CommandCgroup` leaf (matching `spawn_command`), so PID 1's `SIGCHLD` reaper never reaps the child out from under `child.wait()`, and `cgroup.kill` prevents `setsid()` descendants from escaping teardown.
+- **Linux `EIO` EOF handling:** On Linux, `read(master_fd)` returns `EIO` (`errno == 5`) when the last slave fd closes on child exit. Treat `EIO` as normal slave EOF, wait for `child.wait()`, emit binary frame `0x03` + `i32BE exit_code`, and close the stream cleanly.
+- **Disconnect & cleanup:** When the host closes the vsock stream (client disconnect or daemon shutdown), close the PTY master fd, send `SIGHUP` to the child process group / cgroup, wait up to 500ms, then call `cgroup::signal_cgroup_dir(cg.dir(), libc::SIGKILL)`, reap the child via `child.wait()`, and finally call `cg.cleanup()`.
+- **Rollout requirement:** Because `guest-sandbox-guest-agent` is baked into the initrd, after Phase 2A merges to `main`, dispatch `kernel-ghcr.yml` and bump `runtime-lock.json` in a follow-up PR.
+
+### 7.4 Provider seam & Daemon WebSocket endpoint (`guest-sandbox-core`, `guest-sandbox-daemon`)
+
+- **Provider seam (`SandboxProvider`):** Add `open_pty_stream(&self, sandbox_id: SandboxId, request: StartPtyRequest) -> ProviderFuture<'_, PtySessionStream>` to `SandboxProvider` (defaulting to `Err(SandboxError::unsupported("interactive_pty"))`, with an optional test hook on `InMemorySandboxProvider` for daemon WebSocket integration tests). Inside `guest-sandbox-core` (`ManagedSandboxRuntime` / `ProtocolAgent`):
+  - Check `protocol_version >= 6` before opening.
+  - Inject `NODE_OPTIONS` and `EgressTrustPaths` (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, etc.) identically to `ProtocolAgent::run_command`.
+  - Follow `proxy.rs`'s admission pattern: acquire `active_proxy_pipes` permit for the session lifetime, acquire `active_transports` (limit 1) **only** for the `StartPty` -> `PtyReady` handshake, and **drop `active_transports` immediately after `PtyReady`** so other RPCs never deadlock.
+- **Daemon route:** Add `GET /v1/local/sandboxes/{sandbox_id}/pty` with `axum` WebSocket upgrade (`axum` `ws` feature, behind the existing Bearer token auth middleware, accepting either sandbox ID or sandbox name, matching `/v1/local/sandboxes/{sandbox_id}/grants`). Keep `POST /v2/sandboxes/sessions/{session_id}/interactive` returning `501 unsupported` so upstream `@vercel/sandbox` parity remains undisturbed.
+- **Security & lifecycle guards:**
+  - Reject any WebSocket upgrade carrying an `Origin` header (preventing cross-site WebSocket hijacking from browsers, mirroring `browser_resume_allowed`).
+  - Do **not** hold a `MutationAdmission` guard for the lifetime of an interactive session (which would block `daemon stop`); instead, listen to the daemon shutdown cancellation token and tear down active PTY sessions on shutdown.
+  - Enforce a 5-second handshake timeout and bounded size (e.g. 64 KiB) on the initial JSON start frame, using a typed `#[serde(deny_unknown_fields)]` struct with validated `cols`/`rows` (`1..=512`), rejecting `sudo: Some(true)` with `unsupported("sudo_command")`.
+- **Start handshake & SCB grant inheritance:** Immediately after upgrade, the client sends one JSON text frame (`cmd`, `args`, `cwd`, `env`, `cols`, `rows`, `term`). Putting `env` and `args` in the first WebSocket frame avoids leaking values into URLs or logs. The daemon merges `state.scb.merged_env(sandbox_id).await` underneath request `env` (matching `sdk_create_command`), so `guest-sandbox connect` and `exec -it` automatically inherit active SCB grant placeholders.
+- **Capabilities:** Add `SandboxFeature::InteractivePty` (`"interactive_pty"` in `provider.features` on `GET /capabilities`) so the CLI can report a clear error if talking to an older daemon or an unsupported provider.
+
+### 7.5 CLI ergonomics (`guest-sandbox-cli`, `guest-sandbox-win32`)
+
+- **Flags on `guest-sandbox run` and `guest-sandbox exec`:**
+  - Add `-i` / `--interactive` and `-t` / `--tty` (supporting combined `-it`).
+  - Phase 2A requires `-i` and `-t` together (`-it`); passing only `-i` or only `-t` fails fast with a clear message (`interactive PTY mode requires both -i and -t (-it)`).
+  - Make `command` optional in clap when `-it` is passed (validating in code that non-interactive `run` and `exec` still require a command). When `command` is omitted in `-it` mode, send `cmd: None` so the guest agent launches its default login shell.
+- **New subcommand `guest-sandbox connect <sandbox> [--cwd <dir>] [-e K=V] [-- <cmd...>]`:**
+  - Attaches an interactive PTY session to an existing running sandbox (defaulting to `cmd: None` when `<cmd...>` is omitted) and never deletes the sandbox on exit.
+- **TTY safety, raw mode, and stdin reading:**
+  - Check `std::io::IsTerminal` on both `stdin()` and `stdout()`; if either is not a TTY, fail fast before starting or attaching with a clear message pointing to non-interactive `run` / `exec`.
+  - Unix raw mode uses `rustix::termios` (enabling `termios` feature in workspace `Cargo.toml`, keeping `#![forbid(unsafe_code)]` in `guest-sandbox-cli`) plus a `SIGWINCH` listener sending `0x01` resize frames.
+  - Windows raw mode adds a small safe `console` module to `guest-sandbox-win32` (`RawConsoleGuard` using `GetConsoleMode`/`SetConsoleMode` to clear `ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT` and enable VT input/output, plus `GetConsoleScreenBufferInfo` for initial size and resize polling).
+  - Read raw stdin on a dedicated `std::thread::spawn` sending into a bounded `tokio::sync::mpsc::channel(32)` (never leave `O_NONBLOCK` set on stdin, and never block Tokio runtime shutdown on stdin EOF when the WebSocket closes).
+  - Use `tokio-tungstenite` with `default-features = false` (no TLS crate bloat for loopback `ws://127.0.0.1`), and do **not** apply the 5-minute `DAEMON_REQUEST_TIMEOUT` to the upgraded WebSocket stream.
+  - Disable the `tokio::signal::ctrl_c()` select branch during raw PTY mode (Ctrl-C goes to the guest as `0x03`); handle `SIGTERM`/`SIGHUP` for graceful terminal restoration. Skip SSH-style `~.` escape parsing in Phase 2A (`guest-sandbox stop <sandbox>` handles hung guests without breaking pasted markdown).
+  - Restore terminal raw mode via an RAII `Drop` guard **before** printing any post-session stderr messages (such as `sandbox kept: ...` or errors), and propagate the guest exit code from `0x03`.
+- **Lifecycle & `--copy` notice:**
+  - `guest-sandbox run -it` keeps the same ephemeral/persistent rule as non-interactive `run`: unnamed sandboxes are deleted on exit unless `--keep` is passed; named sandboxes (`--name <name>`) persist unless `--rm` is passed.
+  - When `run -it --copy <dir>` runs without `--keep` or `--name`, print a one-line stderr notice _before_ entering raw mode (`ephemeral sandbox: edits inside /vercel/sandbox will be discarded on exit (pass --keep or --name to preserve)`).
 
 ## 8. Phased Rollout
 
-- **Phase 1 (Non-interactive developer CLI + SCB presets):**
+- **Phase 1 (Shipped in #32, #34):**
   - Auto-managed per-user default daemon (`guest-sandbox daemon`, `guest-sandbox env`).
   - `run` (non-interactive streaming), `create`, `exec`, `list`/`ls`, `stop`, `rm`, `cp`, `snapshot`/`snapshots`.
   - `--copy` workspace upload + built-in `--grant` SCB profiles (`ai-gateway`, `anthropic`, `openai`, `github`) + `--grants-file`.
-  - Update the Geistdocs `Run a Coding Agent` quickstart to lead with `guest-sandbox run`.
-- **Phase 2 (Interactive PTY + live `--mount`):**
-  - PTY allocation + resize in `guest-sandbox-guest-agent`, `/v2/sandboxes/sessions/{id}/interactive` in `guest-sandbox-daemon`, and raw-mode `-it` / `connect` in `guest-sandbox`.
-  - Opt-in `--mount` backed by macOS VirtioFS (`guest-sandbox-vz`), with clear unsupported-platform guidance on Linux/Windows until their directory-share backends land.
+  - Updated Geistdocs `Run a Coding Agent` quickstart and CLI reference.
+- **Phase 2A (Interactive PTY, next delegated PR):**
+  - `AgentRequest::StartPty` / `AgentResponse::PtyReady` (`AGENT_PROTOCOL_VERSION = 5`) in `guest-sandbox-protocol`.
+  - Linux PTY allocation + `AsyncFd` + `EIO` EOF + `spawn_tracked` + `CommandCgroup` cleanup in `guest-sandbox-guest-agent`.
+  - `SandboxProvider::open_pty_stream` + `ProtocolAgent` PTY upgrade in `guest-sandbox-core`.
+  - `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket relay + `SandboxFeature::InteractivePty` in `guest-sandbox-daemon`.
+  - Raw-mode `-it` on `run`/`exec`, `guest-sandbox connect`, and `guest-sandbox-win32::console` in `guest-sandbox-cli`.
+  - Follow-up: dispatch `kernel-ghcr.yml` on `main` and bump `runtime-lock.json`.
+- **Phase 2B (Opt-in live `--mount`, separate follow-up):**
+  - Opt-in `--mount <host>:<guest>[:ro|rw]` backed by macOS VirtioFS (`guest-sandbox-vz`), explicitly incompatible with `persistent: "processes"`, and failing fast with `--copy` guidance on Linux/Windows until their directory-share backends land.
 
-## 9. Open Questions
+## 9. Open Questions (Resolved for Phase 2A; Remaining for Phase 2B)
 
-1. **Default ephemeral behavior for `guest-sandbox run`:** Should unnamed `guest-sandbox run` default to `--rm` (auto-delete on exit, unlike `sandbox run` which requires `--rm`), while `--name <name>` implies persistent/resumable?
-2. **Default network policy when `--grant` is passed:** Should `--grant ai-gateway` default to strict `allow-list` (only `ai-gateway.vercel.sh`), or include package registries (`registry.npmjs.org`, `github.com`) via a convenience flag like `--allow-dev`?
-3. **Interactive wire protocol parity:** Verify exact WebSocket frame schema used by `@vercel/sandbox`'s `pty-tunnel` so `sandbox connect` and `guest-sandbox connect` interoperate cleanly.
+- **Resolved for Phase 2A:**
+  1. Default shell fallback lives in `guest-sandbox-guest-agent` (`/bin/bash -l` else `/bin/sh` when `cmd` is omitted).
+  2. `guest-sandbox connect` and `exec -it` automatically inherit active SCB grant placeholders via daemon-side `state.scb.merged_env(sandbox_id)`.
+  3. No `~.` escape parser in Phase 2A; Ctrl-C passes through to the guest and `guest-sandbox stop` handles hung guests.
+- **Remaining for Phase 2B (`--mount`):**
+  1. API schema placement for local-only directory mounts (extension field on `POST /v3/sandboxes` vs. local-only endpoint).
+  2. Guest-side mount descriptor transport (kernel cmdline vs. pre-command vsock RPC in `pid1.rs`).

@@ -1,7 +1,7 @@
 //! Backend-agnostic managed sandbox lifecycle engine.
 
 use crate::runtime::{
-    agent::{AgentHealth, AgentOperationError, SandboxAgent},
+    agent::{open_agent_pty_stream, AgentHealth, AgentOperationError, SandboxAgent},
     diagnostics_enabled,
     disk::{
         DiskHandle, DiskManager, LaunchState, PersistedNetworkPolicy,
@@ -28,12 +28,12 @@ use crate::{
     CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest,
     ForkSandboxRequest, GuestSandboxNetworkDiagnostics, ListSandboxesRequest,
     ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy,
-    ProviderFuture, ReadFileRequest, ReadFileResponse, SandboxArchitecture, SandboxCapabilities,
-    SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxProvider, SandboxResources,
-    SandboxResult, SandboxRoute, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
-    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo,
-    UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest, WriteFilesRequest,
-    WriteFilesResponse,
+    ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse, SandboxArchitecture,
+    SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxProvider,
+    SandboxResources, SandboxResult, SandboxRoute, SandboxServiceBinding, SandboxStatus,
+    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
+    SnapshotInfo, StartPtyRequest, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
+    WriteFilesRequest, WriteFilesResponse,
 };
 use std::{
     path::PathBuf,
@@ -2023,6 +2023,7 @@ impl SandboxProvider for ManagedSandboxProvider {
             SandboxFeature::Snapshots,
             SandboxFeature::NetworkPolicy,
             SandboxFeature::UserlandSpawning,
+            SandboxFeature::InteractivePty,
         ];
         if self.config.supports_service_registration {
             features.push(SandboxFeature::ServiceRegistration);
@@ -2335,6 +2336,27 @@ impl SandboxProvider for ManagedSandboxProvider {
     fn shutdown_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
         let provider = self.clone();
         blocking_provider_future(move || provider.shutdown_sandboxes_sync())
+    }
+
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, ()> {
+        let provider = self.clone();
+        blocking_provider_future(move || {
+            let _fence = provider.ensure_running(sandbox_id)?;
+            provider.agent.check_pty_ready(sandbox_id)
+        })
+    }
+
+    fn open_pty_stream(
+        &self,
+        sandbox_id: SandboxId,
+        request: StartPtyRequest,
+    ) -> ProviderFuture<'_, PtySessionStream> {
+        let provider = self.clone();
+        Box::pin(async move {
+            let _fence = provider.ensure_running(sandbox_id)?;
+            let (socket, enriched) = provider.agent.prepare_pty_session(sandbox_id, request)?;
+            open_agent_pty_stream(socket, enriched).await
+        })
     }
 }
 

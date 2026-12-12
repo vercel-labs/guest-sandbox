@@ -4,6 +4,7 @@ mod daemon_client;
 mod doctor;
 mod grants;
 mod image_bundle;
+mod pty_client;
 mod run_cmd;
 mod runtime_image;
 mod sandbox_cmd;
@@ -112,6 +113,8 @@ enum Command {
     List(sandbox_cmd::ListArgs),
     /// Execute a command in an existing sandbox.
     Exec(sandbox_cmd::ExecArgs),
+    /// Open an interactive PTY shell inside an existing running sandbox.
+    Connect(sandbox_cmd::ConnectArgs),
     /// Stop a running sandbox.
     Stop(sandbox_cmd::SandboxIdArgs),
     /// Delete a sandbox.
@@ -307,6 +310,12 @@ async fn main() -> anyhow::Result<()> {
         Command::List(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
         Command::Exec(exec_args) => {
             let code = sandbox_cmd::run_exec(exec_args, offline).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Command::Connect(connect_args) => {
+            let code = sandbox_cmd::run_connect(connect_args, offline).await?;
             if code != 0 {
                 std::process::exit(code);
             }

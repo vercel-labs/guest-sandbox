@@ -313,3 +313,50 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         }
     );
 }
+
+#[test]
+fn interactive_pty_cli_fails_fast_on_partial_flags_and_non_tty_stdio() {
+    // `-i` without `-t` fails fast before touching any daemon.
+    let only_i = run_cli(&["run", "-i", "--", "sh"], &[]);
+    assert!(!only_i.status.success());
+    let stderr = String::from_utf8_lossy(&only_i.stderr);
+    assert!(
+        stderr.contains("-it"),
+        "expected -it pairing error, got: {stderr}"
+    );
+
+    // `-t` without `-i` fails fast on exec as well.
+    let only_t = run_cli(&["exec", "demo", "-t", "--", "sh"], &[]);
+    assert!(!only_t.status.success());
+    let stderr = String::from_utf8_lossy(&only_t.stderr);
+    assert!(
+        stderr.contains("-it"),
+        "expected -it pairing error, got: {stderr}"
+    );
+
+    // Non-interactive `run` without a command fails fast.
+    let missing_cmd = run_cli(&["run"], &[]);
+    assert!(!missing_cmd.status.success());
+    let stderr = String::from_utf8_lossy(&missing_cmd.stderr);
+    assert!(
+        stderr.contains("requires a command"),
+        "expected missing command error, got: {stderr}"
+    );
+
+    // `-it` and `connect` with piped stdio fail fast with actionable TTY message.
+    let run_non_tty = run_cli(&["run", "-it"], &[]);
+    assert!(!run_non_tty.status.success());
+    let stderr = String::from_utf8_lossy(&run_non_tty.stderr);
+    assert!(
+        stderr.contains("TTY"),
+        "expected TTY error for run -it, got: {stderr}"
+    );
+
+    let connect_non_tty = run_cli(&["connect", "demo"], &[]);
+    assert!(!connect_non_tty.status.success());
+    let stderr = String::from_utf8_lossy(&connect_non_tty.stderr);
+    assert!(
+        stderr.contains("TTY"),
+        "expected TTY error for connect, got: {stderr}"
+    );
+}

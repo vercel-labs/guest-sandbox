@@ -106,9 +106,6 @@ impl RawVsockListener {
     }
 }
 
-unsafe impl Send for RawVsockListener {}
-unsafe impl Sync for RawVsockListener {}
-
 /// Async wrapper for an accepted vsock stream.
 pub struct AsyncVsockStream {
     inner: AsyncFd<OwnedFd>,
@@ -155,6 +152,9 @@ impl AsyncRead for AsyncVsockStream {
                 return Poll::Ready(Ok(()));
             }
             let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             if error.kind() == io::ErrorKind::WouldBlock {
                 guard.clear_ready();
                 continue;
@@ -187,6 +187,9 @@ impl AsyncWrite for AsyncVsockStream {
                 return Poll::Ready(Ok(written.cast_unsigned()));
             }
             let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             if error.kind() == io::ErrorKind::WouldBlock {
                 guard.clear_ready();
                 continue;

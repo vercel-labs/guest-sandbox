@@ -12,8 +12,9 @@ use crate::{
     SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
     SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
     SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
-    UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest, WriteFilesRequest,
-    WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
+    StartPtyRequest, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
+    WriteFilesRequest, WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS,
+    SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -31,6 +32,87 @@ use std::{
 
 /// Future returned by sandbox provider operations.
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = SandboxResult<T>> + Send + 'a>>;
+
+/// Async bidirectional byte stream speaking 4-byte length-prefixed binary
+/// [`guest_sandbox_protocol::PtyFrame`]s between the daemon and a live PTY session.
+pub trait PtyIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PtyIo for T {}
+
+/// Upgraded interactive PTY session stream returned by [`SandboxProvider::open_pty_stream`].
+///
+/// Holds an optional admission guard (such as a proxy-pipe permit) for the lifetime
+/// of the PTY session so dropping the stream releases host resources automatically.
+pub struct PtySessionStream {
+    stream: Box<dyn PtyIo>,
+    _guard: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl PtySessionStream {
+    /// Wrap a raw async read/write stream without an extra guard.
+    #[must_use]
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: PtyIo + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            _guard: None,
+        }
+    }
+
+    /// Wrap an async read/write stream together with an opaque RAII guard held
+    /// until the stream is dropped.
+    #[must_use]
+    pub fn with_guard<S, G>(stream: S, guard: G) -> Self
+    where
+        S: PtyIo + 'static,
+        G: std::any::Any + Send + Sync + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            _guard: Some(Box::new(guard)),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for PtySessionStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PtySessionStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Optional test hook invoked by [`InMemorySandboxProvider::open_pty_stream`].
+pub type InMemoryPtyHandler =
+    Arc<dyn Fn(SandboxId, StartPtyRequest) -> SandboxResult<PtySessionStream> + Send + Sync>;
 
 const MAX_FILES_PER_WRITE: usize = 4096;
 
@@ -248,6 +330,29 @@ pub trait SandboxProvider: Send + Sync + 'static {
     fn shutdown_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
         self.reset_sandboxes()
     }
+
+    /// Verify that a sandbox is ready to accept an interactive PTY session before
+    /// upgrading an HTTP connection to WebSocket.
+    ///
+    /// Providers that talk to an in-guest agent should check running state and
+    /// guest-agent protocol version (`v5+`) here so callers receive a full HTTP
+    /// JSON error instead of a 123-byte truncated RFC 6455 WebSocket close reason.
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, ()> {
+        let _ = sandbox_id;
+        provider_future(Ok(()))
+    }
+
+    /// Open an interactive PTY session stream inside a running sandbox.
+    ///
+    /// After returning `Ok(stream)`, the stream speaks 4-byte big-endian
+    /// length-prefixed binary [`guest_sandbox_protocol::PtyFrame`]s.
+    fn open_pty_stream(
+        &self,
+        _sandbox_id: SandboxId,
+        _request: StartPtyRequest,
+    ) -> ProviderFuture<'_, PtySessionStream> {
+        provider_future(Err(SandboxError::unsupported("interactive_pty")))
+    }
 }
 
 /// In-memory provider for daemon wiring and contract tests.
@@ -257,6 +362,7 @@ pub struct InMemorySandboxProvider {
     scb_ca: Option<Arc<CertAuthority>>,
     scb_upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     scb_upstream_roots: Option<RootCertStore>,
+    pty_handler: Option<InMemoryPtyHandler>,
 }
 
 #[derive(Default)]
@@ -303,6 +409,14 @@ impl InMemorySandboxProvider {
         self
     }
 
+    /// Attach an interactive PTY test handler so daemon WebSocket tests can
+    /// exercise full interactive PTY sessions without booting a VM.
+    #[must_use]
+    pub fn with_pty_handler(mut self, handler: InMemoryPtyHandler) -> Self {
+        self.pty_handler = Some(handler);
+        self
+    }
+
     fn build_scb_proxy(
         &self,
         dial_policy: DialPolicy,
@@ -340,7 +454,11 @@ impl InMemorySandboxProvider {
 
 impl SandboxProvider for InMemorySandboxProvider {
     fn capabilities(&self) -> ProviderFuture<'_, SandboxCapabilities> {
-        provider_future(Ok(in_memory_capabilities()))
+        let mut caps = in_memory_capabilities();
+        if self.pty_handler.is_some() {
+            caps.features.push(SandboxFeature::InteractivePty);
+        }
+        provider_future(Ok(caps))
     }
 
     fn create_sandbox(&self, request: CreateSandboxRequest) -> ProviderFuture<'_, SandboxInfo> {
@@ -1127,6 +1245,41 @@ impl SandboxProvider for InMemorySandboxProvider {
             infos
         });
         provider_future(result)
+    }
+
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, ()> {
+        if self.pty_handler.is_none() {
+            return provider_future(Err(SandboxError::unsupported("interactive_pty")));
+        }
+        let check = self.with_state(|state| {
+            let record = state
+                .sandboxes
+                .get(&sandbox_id)
+                .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
+            ensure_running(record, sandbox_id)
+        });
+        provider_future(check)
+    }
+
+    fn open_pty_stream(
+        &self,
+        sandbox_id: SandboxId,
+        request: StartPtyRequest,
+    ) -> ProviderFuture<'_, PtySessionStream> {
+        let Some(handler) = self.pty_handler.clone() else {
+            return provider_future(Err(SandboxError::unsupported("interactive_pty")));
+        };
+        let check = self.with_state(|state| {
+            let record = state
+                .sandboxes
+                .get(&sandbox_id)
+                .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
+            ensure_running(record, sandbox_id)
+        });
+        match check {
+            Ok(()) => provider_future(handler(sandbox_id, request)),
+            Err(error) => provider_future(Err(error)),
+        }
     }
 }
 
