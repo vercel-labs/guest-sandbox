@@ -308,7 +308,7 @@ To keep `guest-sandbox-scb` independently reusable across the in-process
 ### `guest-sandbox-core`, daemon, and CLI integration
 
 - **Additive HTTP routes on `guest-sandbox-daemon`:** Sandbox-scoped grant
-  routes (`PUT`, `GET`, and `DELETE /v1/local/sandboxes/{id}/grants`, plus
+  routes (`PUT` and `GET /v1/local/sandboxes/{id}/grants`, plus
   `DELETE /v1/local/sandboxes/{id}/grants/{grant_id}`) manage active grants
   without altering existing `/v2/sandboxes` or `/v3/sandboxes` schemas expected
   by `@vercel/sandbox` 5.x.
