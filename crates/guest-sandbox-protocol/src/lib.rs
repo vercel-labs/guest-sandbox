@@ -43,13 +43,38 @@ pub const MAX_FRAME_SIZE_BYTES: u32 = 16 * 1024 * 1024;
 /// and explicit output-loss reporting. It does not alias either prior v2 schema.
 /// Version 5 adds `FreezeFilesystem` / `ThawFilesystem` (`FIFREEZE`/`FITHAW`)
 /// guest root quiescence with an auto-thaw watchdog for live disk forks and snapshots.
-pub const AGENT_PROTOCOL_VERSION: u16 = 5;
+/// Version 6 adds `StartPty` / `PtyReady` and binary PTY framing.
+pub const AGENT_PROTOCOL_VERSION: u16 = 6;
 
 /// Minimum version supporting the combined privileged public-trust contract.
 pub const BROKER_TRUST_PROTOCOL_VERSION: u16 = 4;
 
 /// Minimum version supporting `FreezeFilesystem` / `ThawFilesystem` quiescence.
 pub const FREEZE_FILESYSTEM_PROTOCOL_VERSION: u16 = 5;
+
+/// Minimum version supporting interactive PTY sessions (`StartPty` / `PtyReady`).
+pub const INTERACTIVE_PTY_PROTOCOL_VERSION: u16 = 6;
+
+/// Maximum binary PTY frame payload size in bytes (excluding the 1-byte opcode).
+pub const MAX_PTY_FRAME_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Minimum valid PTY dimension (columns or rows).
+pub const MIN_PTY_DIMENSION: u16 = 1;
+
+/// Maximum valid PTY dimension (columns or rows).
+pub const MAX_PTY_DIMENSION: u16 = 512;
+
+/// Opcode for raw bidirectional PTY data (`0x00`).
+pub const PTY_OPCODE_DATA: u8 = 0x00;
+
+/// Opcode for client-to-guest PTY resize (`0x01`: `u16BE cols` + `u16BE rows`).
+pub const PTY_OPCODE_RESIZE: u8 = 0x01;
+
+/// Opcode for daemon-to-client PTY ready notification (`0x02`: empty payload).
+pub const PTY_OPCODE_READY: u8 = 0x02;
+
+/// Opcode for guest-to-client PTY exit status (`0x03`: `i32BE exit_code`).
+pub const PTY_OPCODE_EXIT: u8 = 0x03;
 
 mod base64_serde {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -156,6 +181,29 @@ pub enum AgentRequest {
     },
     /// Thaw a previously frozen guest root filesystem (`FITHAW`).
     ThawFilesystem,
+    /// Allocate a Linux PTY, spawn a command (or default login shell), and upgrade
+    /// the stream to 4-byte length-prefixed binary PTY frames after `PtyReady`.
+    StartPty {
+        /// Executable name or path. When `None` or empty, launches the default login shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmd: Option<String>,
+        /// Command arguments.
+        #[serde(default)]
+        args: Vec<String>,
+        /// Optional working directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Optional environment overrides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+        /// Initial terminal columns (`1..=512`).
+        cols: u16,
+        /// Initial terminal rows (`1..=512`).
+        rows: u16,
+        /// Optional `TERM` value (defaults to `"xterm-256color"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        term: Option<String>,
+    },
 }
 
 /// File write entry transported over the guest-agent protocol.
@@ -237,6 +285,8 @@ pub enum AgentResponse {
         /// `false` if the guest's auto-thaw watchdog had already fired (caller must fail closed).
         still_frozen: bool,
     },
+    /// PTY was allocated and the child process spawned; stream now switches to binary PTY frames.
+    PtyReady,
     /// Guest-agent operation failed.
     Error {
         /// Stable error code for host-side classification.
@@ -327,6 +377,200 @@ where
     let mut body = vec![0_u8; len as usize];
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+/// Validate PTY `cols` and `rows` dimensions against `1..=512`.
+pub fn validate_pty_dimensions(cols: u16, rows: u16) -> Result<(), PtyFrameError> {
+    if !(MIN_PTY_DIMENSION..=MAX_PTY_DIMENSION).contains(&cols)
+        || !(MIN_PTY_DIMENSION..=MAX_PTY_DIMENSION).contains(&rows)
+    {
+        return Err(PtyFrameError::InvalidDimensions { cols, rows });
+    }
+    Ok(())
+}
+
+/// Binary PTY frame shared across CLI <-> daemon WebSocket messages and
+/// daemon <-> guest-agent 4-byte length-prefixed vsock frames.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PtyFrame {
+    /// Bidirectional raw PTY byte chunk (`0x00`, payload up to 64 KiB).
+    Data(Vec<u8>),
+    /// Client-to-guest terminal resize (`0x01`, `u16BE cols` + `u16BE rows`).
+    Resize {
+        /// Columns (`1..=512`).
+        cols: u16,
+        /// Rows (`1..=512`).
+        rows: u16,
+    },
+    /// Daemon-to-client ready signal (`0x02`, empty payload).
+    Ready,
+    /// Guest-to-client child exit code (`0x03`, `i32BE exit_code`).
+    Exit(i32),
+}
+
+/// Error returned while decoding, encoding, or framing binary [`PtyFrame`] values.
+#[derive(Debug, Error)]
+pub enum PtyFrameError {
+    /// Underlying IO error.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// Frame had zero bytes (missing opcode).
+    #[error("empty PTY frame")]
+    Empty,
+    /// Unrecognized opcode byte.
+    #[error("unknown PTY opcode: 0x{0:02x}")]
+    UnknownOpcode(u8),
+    /// Frame payload exceeded [`MAX_PTY_FRAME_PAYLOAD_BYTES`].
+    #[error("PTY frame payload too large: {0} bytes (max {MAX_PTY_FRAME_PAYLOAD_BYTES})")]
+    PayloadTooLarge(usize),
+    /// Fixed-size opcode carried the wrong payload length.
+    #[error(
+        "invalid PTY frame length for opcode 0x{opcode:02x}: expected {expected}, got {actual}"
+    )]
+    InvalidLength {
+        /// Opcode byte.
+        opcode: u8,
+        /// Expected payload length in bytes.
+        expected: usize,
+        /// Observed payload length in bytes.
+        actual: usize,
+    },
+    /// PTY dimensions outside `1..=512`.
+    #[error("invalid PTY dimensions: cols={cols} rows={rows} (must be {MIN_PTY_DIMENSION}..={MAX_PTY_DIMENSION})")]
+    InvalidDimensions {
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+    },
+}
+
+impl PtyFrame {
+    /// Encode this frame into its raw wire bytes (`[opcode, payload...]`),
+    /// validating payload length and dimensions.
+    pub fn encode(&self) -> Result<Vec<u8>, PtyFrameError> {
+        match self {
+            Self::Data(bytes) => {
+                if bytes.len() > MAX_PTY_FRAME_PAYLOAD_BYTES {
+                    return Err(PtyFrameError::PayloadTooLarge(bytes.len()));
+                }
+                let mut out = Vec::with_capacity(1 + bytes.len());
+                out.push(PTY_OPCODE_DATA);
+                out.extend_from_slice(bytes);
+                Ok(out)
+            }
+            Self::Resize { cols, rows } => {
+                validate_pty_dimensions(*cols, *rows)?;
+                let mut out = Vec::with_capacity(5);
+                out.push(PTY_OPCODE_RESIZE);
+                out.extend_from_slice(&cols.to_be_bytes());
+                out.extend_from_slice(&rows.to_be_bytes());
+                Ok(out)
+            }
+            Self::Ready => Ok(vec![PTY_OPCODE_READY]),
+            Self::Exit(code) => {
+                let mut out = Vec::with_capacity(5);
+                out.push(PTY_OPCODE_EXIT);
+                out.extend_from_slice(&code.to_be_bytes());
+                Ok(out)
+            }
+        }
+    }
+
+    /// Decode raw wire bytes (`[opcode, payload...]`) into a validated [`PtyFrame`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, PtyFrameError> {
+        let (&opcode, payload) = bytes.split_first().ok_or(PtyFrameError::Empty)?;
+        match opcode {
+            PTY_OPCODE_DATA => {
+                if payload.len() > MAX_PTY_FRAME_PAYLOAD_BYTES {
+                    return Err(PtyFrameError::PayloadTooLarge(payload.len()));
+                }
+                Ok(Self::Data(payload.to_vec()))
+            }
+            PTY_OPCODE_RESIZE => {
+                if payload.len() != 4 {
+                    return Err(PtyFrameError::InvalidLength {
+                        opcode,
+                        expected: 4,
+                        actual: payload.len(),
+                    });
+                }
+                let cols = u16::from_be_bytes([payload[0], payload[1]]);
+                let rows = u16::from_be_bytes([payload[2], payload[3]]);
+                validate_pty_dimensions(cols, rows)?;
+                Ok(Self::Resize { cols, rows })
+            }
+            PTY_OPCODE_READY => {
+                if !payload.is_empty() {
+                    return Err(PtyFrameError::InvalidLength {
+                        opcode,
+                        expected: 0,
+                        actual: payload.len(),
+                    });
+                }
+                Ok(Self::Ready)
+            }
+            PTY_OPCODE_EXIT => {
+                if payload.len() != 4 {
+                    return Err(PtyFrameError::InvalidLength {
+                        opcode,
+                        expected: 4,
+                        actual: payload.len(),
+                    });
+                }
+                let code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                Ok(Self::Exit(code))
+            }
+            other => Err(PtyFrameError::UnknownOpcode(other)),
+        }
+    }
+}
+
+/// Write one 4-byte big-endian length-prefixed binary [`PtyFrame`].
+pub async fn write_pty_frame<W>(writer: &mut W, frame: &PtyFrame) -> Result<(), PtyFrameError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = frame.encode()?;
+    let len = u32::try_from(body.len()).map_err(|_| PtyFrameError::PayloadTooLarge(body.len()))?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read one 4-byte big-endian length-prefixed binary [`PtyFrame`].
+///
+/// Returns `Ok(None)` on clean EOF before reading the 4-byte length prefix.
+pub async fn read_pty_frame<R>(reader: &mut R) -> Result<Option<PtyFrame>, PtyFrameError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut len_buf = [0_u8; 4];
+    let mut read_so_far = 0_usize;
+    while read_so_far < 4 {
+        let n = reader.read(&mut len_buf[read_so_far..]).await?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(None);
+            }
+            return Err(PtyFrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated PTY frame length prefix",
+            )));
+        }
+        read_so_far += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(PtyFrameError::Empty);
+    }
+    if len > 1 + MAX_PTY_FRAME_PAYLOAD_BYTES {
+        return Err(PtyFrameError::PayloadTooLarge(len.saturating_sub(1)));
+    }
+    let mut body = vec![0_u8; len];
+    reader.read_exact(&mut body).await?;
+    PtyFrame::decode(&body).map(Some)
 }
 
 #[cfg(test)]
@@ -704,5 +948,155 @@ mod tests {
             serde_json::from_value::<AgentResponse>(encoded_with_bundle).unwrap(),
             with_bundle
         );
+    }
+
+    #[tokio::test]
+    async fn start_pty_and_pty_ready_wire_shapes_round_trip() {
+        let request = AgentRequest::StartPty {
+            cmd: Some("/bin/sh".to_string()),
+            args: vec!["-l".to_string()],
+            cwd: Some("/vercel/sandbox".to_string()),
+            env: Some(BTreeMap::from([("FOO".to_string(), "bar".to_string())])),
+            cols: 120,
+            rows: 40,
+            term: Some("xterm-256color".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "type": "start_pty",
+                "cmd": "/bin/sh",
+                "args": ["-l"],
+                "cwd": "/vercel/sandbox",
+                "env": {"FOO": "bar"},
+                "cols": 120,
+                "rows": 40,
+                "term": "xterm-256color",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(AgentResponse::PtyReady).unwrap(),
+            json!({"type": "pty_ready"})
+        );
+
+        let default_shell = AgentRequest::StartPty {
+            cmd: None,
+            args: Vec::new(),
+            cwd: None,
+            env: None,
+            cols: 80,
+            rows: 24,
+            term: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&default_shell).unwrap(),
+            json!({
+                "type": "start_pty",
+                "args": [],
+                "cols": 80,
+                "rows": 24,
+            })
+        );
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server);
+
+        write_frame(&mut client_writer, &request).await.unwrap();
+        let received: AgentRequest = read_frame(&mut server_reader).await.unwrap();
+        assert_eq!(received, request);
+
+        write_frame(&mut server_writer, &AgentResponse::PtyReady)
+            .await
+            .unwrap();
+        let response: AgentResponse = read_frame(&mut client_reader).await.unwrap();
+        assert_eq!(response, AgentResponse::PtyReady);
+    }
+
+    #[tokio::test]
+    async fn pty_frames_encode_decode_and_stream_round_trip() {
+        let frames = [
+            PtyFrame::Data(b"hello pty\r\n".to_vec()),
+            PtyFrame::Data(Vec::new()),
+            PtyFrame::Resize {
+                cols: 120,
+                rows: 40,
+            },
+            PtyFrame::Ready,
+            PtyFrame::Exit(0),
+            PtyFrame::Exit(130),
+            PtyFrame::Exit(-1),
+        ];
+
+        let (mut client, mut server) = tokio::io::duplex(8192);
+
+        for frame in &frames {
+            write_pty_frame(&mut client, frame).await.unwrap();
+        }
+        drop(client);
+
+        for expected in &frames {
+            let observed = read_pty_frame(&mut server).await.unwrap().unwrap();
+            assert_eq!(&observed, expected);
+        }
+        assert_eq!(read_pty_frame(&mut server).await.unwrap(), None);
+    }
+
+    #[test]
+    fn pty_frame_validation_rejects_malformed_inputs() {
+        assert!(matches!(PtyFrame::decode(&[]), Err(PtyFrameError::Empty)));
+        assert!(matches!(
+            PtyFrame::decode(&[0x04]),
+            Err(PtyFrameError::UnknownOpcode(0x04))
+        ));
+        assert!(matches!(
+            PtyFrame::decode(&[PTY_OPCODE_RESIZE, 0, 80]),
+            Err(PtyFrameError::InvalidLength {
+                opcode: PTY_OPCODE_RESIZE,
+                expected: 4,
+                actual: 2,
+            })
+        ));
+        assert!(matches!(
+            PtyFrame::decode(&[PTY_OPCODE_RESIZE, 0, 0, 0, 24]),
+            Err(PtyFrameError::InvalidDimensions { cols: 0, rows: 24 })
+        ));
+        assert!(matches!(
+            PtyFrame::decode(&[PTY_OPCODE_RESIZE, 0x02, 0x01, 0, 24]),
+            Err(PtyFrameError::InvalidDimensions {
+                cols: 513,
+                rows: 24
+            })
+        ));
+        assert!(matches!(
+            PtyFrame::decode(&[PTY_OPCODE_READY, 0x00]),
+            Err(PtyFrameError::InvalidLength {
+                opcode: PTY_OPCODE_READY,
+                expected: 0,
+                actual: 1,
+            })
+        ));
+        assert!(matches!(
+            PtyFrame::decode(&[PTY_OPCODE_EXIT, 0, 0]),
+            Err(PtyFrameError::InvalidLength {
+                opcode: PTY_OPCODE_EXIT,
+                expected: 4,
+                actual: 2,
+            })
+        ));
+        let mut oversized = vec![PTY_OPCODE_DATA];
+        oversized.resize(1 + MAX_PTY_FRAME_PAYLOAD_BYTES + 1, b'x');
+        assert!(matches!(
+            PtyFrame::decode(&oversized),
+            Err(PtyFrameError::PayloadTooLarge(n)) if n == MAX_PTY_FRAME_PAYLOAD_BYTES + 1
+        ));
+        assert!(matches!(
+            PtyFrame::Data(vec![b'a'; MAX_PTY_FRAME_PAYLOAD_BYTES + 1]).encode(),
+            Err(PtyFrameError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            PtyFrame::Resize { cols: 0, rows: 24 }.encode(),
+            Err(PtyFrameError::InvalidDimensions { cols: 0, rows: 24 })
+        ));
     }
 }

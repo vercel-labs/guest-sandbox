@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod acl;
 #[cfg(windows)]
+pub mod console;
+#[cfg(windows)]
 mod path;
 #[cfg(windows)]
 mod process;

@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux_runtime;
+mod pty_ws;
 mod sandbox_sdk;
 mod scb;
 mod startup;
@@ -59,7 +60,7 @@ use tokio::{
     net::TcpListener,
     sync::{
         watch, Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
-        RwLock,
+        RwLock, Semaphore,
     },
 };
 
@@ -165,6 +166,9 @@ impl SandboxLifecycleLocks {
     }
 }
 
+/// Maximum number of concurrent interactive PTY WebSocket sessions served by a daemon.
+const MAX_CONCURRENT_PTY_SESSIONS: usize = 16;
+
 /// Shared daemon application state.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -173,6 +177,8 @@ pub struct DaemonState {
     pub(crate) sandbox_lifecycle: SandboxLifecycleLocks,
     pub(crate) mutation_admission: MutationAdmission,
     pub(crate) scb: scb::ScbRegistry,
+    pub(crate) shutdown_token: tokio_util::sync::CancellationToken,
+    pub(crate) pty_sessions: Arc<Semaphore>,
 }
 
 impl DaemonState {
@@ -191,6 +197,8 @@ impl DaemonState {
             sandbox_lifecycle: SandboxLifecycleLocks::default(),
             mutation_admission: MutationAdmission::new(),
             scb: scb::ScbRegistry::default(),
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
+            pty_sessions: Arc::new(Semaphore::new(MAX_CONCURRENT_PTY_SESSIONS)),
         }
     }
 
@@ -219,6 +227,11 @@ impl DaemonState {
     ) -> Self {
         self.scb = self.scb.with_grant_refresh_config(config);
         self
+    }
+
+    /// Cancel active interactive PTY sessions (exposed for tests and graceful shutdown).
+    pub fn cancel_shutdown_token(&self) {
+        self.shutdown_token.cancel();
     }
 
     async fn admit_mutation(&self) -> Result<OwnedRwLockReadGuard<()>, SandboxError> {
@@ -1302,11 +1315,11 @@ pub fn router(state: DaemonState, token: String) -> Router {
 
 /// Build the unauthenticated daemon API router for in-process tests.
 pub fn api_router(state: DaemonState) -> Router {
-    scb::add_routes(sandbox_sdk::add_routes(
+    pty_ws::add_routes(scb::add_routes(sandbox_sdk::add_routes(
         Router::new()
             .route("/health", get(health))
             .route("/capabilities", get(capabilities)),
-    ))
+    )))
     .with_state(state)
 }
 
@@ -1395,6 +1408,7 @@ where
     };
 
     state.close_mutation_admission();
+    state.shutdown_token.cancel();
     let _ = tx.send(true);
     let _guard = state.quiesce_mutations().await;
 
@@ -1614,7 +1628,7 @@ impl IntoResponse for DaemonError {
     }
 }
 
-fn error_message(error: &SandboxError) -> String {
+pub(crate) fn error_message(error: &SandboxError) -> String {
     if error.code() == SandboxErrorCode::Provider {
         tracing::error!(error = %error, "provider error while handling daemon request");
         "provider error".to_string()

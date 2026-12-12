@@ -145,6 +145,8 @@ pub enum SandboxFeature {
     ServiceRegistration,
     /// Persist live VM memory and processes across stop and resume (`persistent: "processes"`).
     ProcessPersistence,
+    /// Open interactive PTY sessions inside a sandbox.
+    InteractivePty,
 }
 
 /// Capabilities supported by the current provider.
@@ -944,6 +946,30 @@ pub struct CommandWait {
     pub wait: bool,
     /// Maximum wait time in milliseconds.
     pub timeout_ms: Option<u64>,
+}
+
+/// Request to open an interactive PTY session inside a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StartPtyRequest {
+    /// Executable name or path. When `None` or empty, launches the guest default login shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    /// Command arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Environment overrides for the PTY session.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Initial terminal columns (`1..=512`).
+    pub cols: u16,
+    /// Initial terminal rows (`1..=512`).
+    pub rows: u16,
+    /// Optional `TERM` value (defaults to `"xterm-256color"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<String>,
 }
 
 /// Request to write files into a sandbox.

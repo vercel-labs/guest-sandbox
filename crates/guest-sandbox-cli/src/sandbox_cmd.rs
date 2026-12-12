@@ -1,11 +1,16 @@
 //! High-level developer CLI commands (`daemon`, `env`, `create`, `list`/`ls`, `exec`, `stop`,
 //! `rm`, `cp`, `snapshot`, `snapshots`) backed by `guest-sandbox-daemon` (RFC 0015 Phase 1).
 
-use crate::daemon_client::{
-    default_daemon_instance_dir, ensure_default_daemon, read_owner_record, request_json,
-    request_raw, request_raw_with_timeout, resolve_existing_daemon, resolve_or_start_daemon,
-    runtime_config_path, stop_default_daemon, validate_path_segment, verify_owned_daemon,
-    DaemonConnection, DaemonTargetArgs,
+use crate::{
+    daemon_client::{
+        default_daemon_instance_dir, ensure_default_daemon, read_owner_record, request_json,
+        request_raw, request_raw_with_timeout, resolve_existing_daemon, resolve_or_start_daemon,
+        runtime_config_path, stop_default_daemon, validate_path_segment, verify_owned_daemon,
+        DaemonConnection, DaemonTargetArgs,
+    },
+    pty_client::{
+        attach_interactive_tty, ensure_stdio_is_tty, validate_interactive_flags, PtyAttachOptions,
+    },
 };
 use anyhow::{bail, Context};
 use bytes::Bytes;
@@ -222,8 +227,32 @@ pub(crate) struct ExecArgs {
     /// Command timeout in seconds.
     #[arg(long)]
     pub(crate) timeout_secs: Option<u64>,
-    /// Command and arguments to execute.
-    #[arg(required = true, last = true)]
+    /// Keep stdin open for interactive PTY mode (requires `-t` / `--tty`).
+    #[arg(short = 'i', long = "interactive")]
+    pub(crate) interactive: bool,
+    /// Allocate a pseudo-TTY for interactive mode (requires `-i` / `--interactive`).
+    #[arg(short = 't', long = "tty")]
+    pub(crate) tty: bool,
+    /// Command and arguments to execute (optional with `-it`, which launches a login shell).
+    #[arg(last = true)]
+    pub(crate) command: Vec<String>,
+}
+
+/// `guest-sandbox connect` arguments.
+#[derive(Args, Debug)]
+pub(crate) struct ConnectArgs {
+    #[command(flatten)]
+    pub(crate) target: DaemonTargetArgs,
+    /// Sandbox ID or name.
+    pub(crate) sandbox: String,
+    /// Working directory inside the sandbox.
+    #[arg(long)]
+    pub(crate) cwd: Option<String>,
+    /// Environment variables (`KEY=VALUE`, repeatable).
+    #[arg(short = 'e', long = "env")]
+    pub(crate) env: Vec<String>,
+    /// Optional command and arguments to run instead of the default login shell.
+    #[arg(last = true)]
     pub(crate) command: Vec<String>,
 }
 
@@ -472,13 +501,43 @@ pub(crate) async fn run_list(args: ListArgs, offline: bool) -> anyhow::Result<()
 }
 
 pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i32> {
+    let interactive_pty =
+        validate_interactive_flags(args.interactive, args.tty, &args.command, "exec")?;
+    if interactive_pty {
+        if args.timeout_secs.is_some() {
+            bail!("--timeout-secs is not supported with interactive `exec -it`");
+        }
+        ensure_stdio_is_tty("exec")?;
+    }
+
     let conn = resolve_or_start_daemon(&args.target, offline).await?;
     let session_id = resolve_session_id(&conn, &args.sandbox).await?;
+    let env = parse_env_pairs(&args.env)?;
+
+    if interactive_pty {
+        let (cmd, cmd_args) = match args.command.split_first() {
+            Some((c, rest)) => (Some(c.clone()), rest.to_vec()),
+            None => (None, Vec::new()),
+        };
+        return attach_interactive_tty(
+            &conn,
+            &session_id,
+            &PtyAttachOptions {
+                cmd,
+                args: cmd_args,
+                cwd: args.cwd.clone(),
+                env,
+                term: None,
+            },
+            "exec",
+        )
+        .await;
+    }
+
     let (cmd, cmd_args) = args
         .command
         .split_first()
         .context("command must not be empty")?;
-    let env = parse_env_pairs(&args.env)?;
 
     let mut payload = json!({
         "command": cmd,
@@ -513,6 +572,30 @@ pub(crate) async fn run_exec(args: ExecArgs, offline: bool) -> anyhow::Result<i3
     .await?;
 
     emit_ndjson_command_output(&raw)
+}
+
+pub(crate) async fn run_connect(args: ConnectArgs, offline: bool) -> anyhow::Result<i32> {
+    ensure_stdio_is_tty("connect")?;
+    let conn = resolve_or_start_daemon(&args.target, offline).await?;
+    let session_id = resolve_session_id(&conn, &args.sandbox).await?;
+    let env = parse_env_pairs(&args.env)?;
+    let (cmd, cmd_args) = match args.command.split_first() {
+        Some((c, rest)) => (Some(c.clone()), rest.to_vec()),
+        None => (None, Vec::new()),
+    };
+    attach_interactive_tty(
+        &conn,
+        &session_id,
+        &PtyAttachOptions {
+            cmd,
+            args: cmd_args,
+            cwd: args.cwd,
+            env,
+            term: None,
+        },
+        "connect",
+    )
+    .await
 }
 
 pub(crate) async fn run_stop(args: SandboxIdArgs, offline: bool) -> anyhow::Result<()> {
@@ -880,7 +963,13 @@ async fn upload_path_with_options(
     } else {
         resolve_session_cwd(conn, session_id).await
     };
-    let tar_gz = build_upload_tar_gz(local_path, remote_path, skip_generated_dirs)?;
+    let local_owned = local_path.to_path_buf();
+    let remote_owned = remote_path.to_owned();
+    let tar_gz = tokio::task::spawn_blocking(move || {
+        build_upload_tar_gz(&local_owned, &remote_owned, skip_generated_dirs)
+    })
+    .await
+    .context("upload archive task panicked")??;
     let path = format!("/v2/sandboxes/sessions/{session_id}/fs/write");
     let _ = request_raw(
         conn,

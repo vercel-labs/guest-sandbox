@@ -434,6 +434,18 @@ impl SandboxProvider for WindowsProvider {
     fn shutdown_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
         self.inner.shutdown_sandboxes()
     }
+
+    fn check_pty_ready(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, ()> {
+        self.inner.check_pty_ready(sandbox_id)
+    }
+
+    fn open_pty_stream(
+        &self,
+        sandbox_id: SandboxId,
+        request: guest_sandbox_core::StartPtyRequest,
+    ) -> ProviderFuture<'_, guest_sandbox_core::PtySessionStream> {
+        self.inner.open_pty_stream(sandbox_id, request)
+    }
 }
 
 #[cfg(test)]

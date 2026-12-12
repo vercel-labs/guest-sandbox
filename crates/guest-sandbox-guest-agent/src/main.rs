@@ -23,6 +23,7 @@ mod cmdline;
 mod netlink;
 mod oci_config;
 mod pid1;
+mod pty;
 mod reaper;
 mod trust;
 mod unpacker;
@@ -504,12 +505,39 @@ async fn handle_run_command(
 }
 
 #[cfg(target_os = "linux")]
-fn write_bytes_no_alloc(path: &std::ffi::CStr, data: &[u8]) {
+fn write_bytes_no_alloc(path: &std::ffi::CStr, data: &[u8]) -> std::io::Result<()> {
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd >= 0 {
-        let _ = unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
-        let _ = unsafe { libc::close(fd) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    let mut written = 0;
+    while written < data.len() {
+        let rc = unsafe {
+            libc::write(
+                fd,
+                data[written..].as_ptr().cast::<libc::c_void>(),
+                data.len() - written,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        if rc == 0 {
+            let _ = unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "zero-byte write",
+            ));
+        }
+        written += rc.cast_unsigned();
+    }
+    let _ = unsafe { libc::close(fd) };
+    Ok(())
 }
 
 struct PreparedCommandContext {
@@ -554,10 +582,7 @@ fn prepare_command_context(
             }
         }
         #[cfg(target_os = "linux")]
-        if invocation.cmd != "sudo"
-            && unsafe { libc::geteuid() } == 0
-            && (identity.uid != 0 || identity.gid != 0)
-        {
+        if unsafe { libc::geteuid() } == 0 && (identity.uid != 0 || identity.gid != 0) {
             drop_privs = Some((
                 identity.uid,
                 identity.gid,
@@ -592,20 +617,12 @@ fn spawn_command(
 )> {
     let ctx = prepare_command_context(invocation)?;
 
-    let (exec_cmd, exec_args) = if invocation.cmd == "sudo" {
-        let mut preserved = vec!["--preserve-env=PATH,LD_LIBRARY_PATH".to_string()];
-        preserved.extend(invocation.args.clone());
-        (invocation.cmd.clone(), preserved)
-    } else {
-        (invocation.cmd.clone(), invocation.args.clone())
-    };
-
     let cmd_cgroup = cgroup::CommandCgroup::create_for_command(cmd_id);
     #[cfg(target_os = "linux")]
     let cgroup_procs = cmd_cgroup.as_ref().map(|cg| cg.procs_cstr().clone());
 
-    let mut command = tokio::process::Command::new(exec_cmd);
-    command.args(exec_args);
+    let mut command = tokio::process::Command::new(&invocation.cmd);
+    command.args(&invocation.args);
     if let Some(dir) = &ctx.cwd {
         command.current_dir(dir);
     }
@@ -620,11 +637,18 @@ fn spawn_command(
             #[cfg(target_os = "linux")]
             {
                 if let Some(ref procs_path) = cgroup_procs {
-                    write_bytes_no_alloc(procs_path, b"0\n");
+                    write_bytes_no_alloc(procs_path, b"0\n")?;
                 }
                 // Always reset oom_score_adj to 0 so user workloads never inherit
-                // PID 1's -900 OOM immunity.
-                write_bytes_no_alloc(c"/proc/self/oom_score_adj", b"0\n");
+                // PID 1's -900 OOM immunity (best-effort when unprivileged or procfs lacks it).
+                if let Err(err) = write_bytes_no_alloc(c"/proc/self/oom_score_adj", b"0\n") {
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EACCES | libc::EPERM | libc::ENOENT)
+                    ) {
+                        return Err(err);
+                    }
+                }
             }
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
@@ -1221,6 +1245,150 @@ async fn handle_install_trust(
     }
 }
 
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn write_file_no_symlinks(
+    path: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    sandbox_owner: Option<(u32, u32)>,
+) -> std::io::Result<()> {
+    use std::{
+        ffi::CString,
+        io::Write as _,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must not be empty",
+        ));
+    }
+
+    let mut dir_parts: Vec<CString> = Vec::new();
+    let mut is_absolute = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                is_absolute = true;
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let cstr = CString::new(name.as_bytes()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+                })?;
+                dir_parts.push(cstr);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        }
+    }
+
+    let Some(file_name) = dir_parts.pop() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    };
+
+    let root_cstr = if is_absolute { c"/" } else { c"." };
+    let root_fd = unsafe {
+        libc::open(
+            root_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for part in &dir_parts {
+        let mut created = false;
+        let next_fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    cur_dir.as_raw_fd(),
+                    part.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                let mk = unsafe { libc::mkdirat(cur_dir.as_raw_fd(), part.as_ptr(), 0o755) };
+                if mk == 0 {
+                    created = true;
+                    continue;
+                }
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() == std::io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(mk_err);
+            }
+            return Err(err);
+        };
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        if created {
+            if let Some((uid, gid)) = sandbox_owner {
+                if unsafe { libc::fchown(cur_dir.as_raw_fd(), uid, gid) } == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+        }
+    }
+
+    let create_mode: libc::mode_t = mode.map_or(0o644, |m| {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (m & 0o7777) as libc::mode_t
+        }
+    });
+    let file_fd = unsafe {
+        libc::openat(
+            cur_dir.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::c_uint::from(create_mode),
+        )
+    };
+    if file_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned_file = unsafe { OwnedFd::from_raw_fd(file_fd) };
+    let mut file = std::fs::File::from(owned_file);
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    file.write_all(content)?;
+
+    if let Some(m) = mode {
+        #[allow(clippy::cast_possible_truncation)]
+        let raw_mode = (m & 0o7777) as libc::mode_t;
+        if unsafe { libc::fchmod(file.as_raw_fd(), raw_mode) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if let Some((uid, gid)) = sandbox_owner {
+        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 async fn handle_write_files(files: Vec<AgentFileEntry>) -> AgentResponse {
     let sandbox_owner = match sandbox_user_ids() {
         Ok(owner) => owner,
@@ -1232,50 +1400,43 @@ async fn handle_write_files(files: Vec<AgentFileEntry>) -> AgentResponse {
         }
     };
     for file in files {
-        let path = Path::new(&file.path);
-        if let Some(parent) = path.parent() {
-            let ownership_dirs = dirs_requiring_sandbox_ownership(parent);
-            if let Err(error) = tokio::fs::create_dir_all(parent).await {
-                return AgentResponse::Error {
-                    code: None,
-                    message: format!("mkdir {}: {error}", parent.display()),
-                };
-            }
-            if let Some((uid, gid)) = sandbox_owner {
-                for dir in ownership_dirs {
-                    if let Err(error) = chown_path_to(&dir, uid, gid) {
-                        return AgentResponse::Error {
-                            code: None,
-                            message: format!("chown {}: {error}", dir.display()),
-                        };
-                    }
+        #[cfg(unix)]
+        {
+            let path = PathBuf::from(&file.path);
+            let content = file.content;
+            let mode = file.mode;
+            let write_res = tokio::task::spawn_blocking(move || {
+                write_file_no_symlinks(&path, &content, mode, sandbox_owner)
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let code = matches!(
+                        error.raw_os_error(),
+                        Some(libc::ELOOP | libc::ENOTDIR | libc::EINVAL)
+                    )
+                    .then_some(AgentErrorCode::InvalidRequest);
+                    return AgentResponse::Error {
+                        code,
+                        message: format!("write {}: {error}", file.path),
+                    };
+                }
+                Err(error) => {
+                    return AgentResponse::Error {
+                        code: None,
+                        message: format!("write {}: {error}", file.path),
+                    };
                 }
             }
         }
-        if let Err(error) = tokio::fs::write(path, &file.content).await {
+        #[cfg(not(unix))]
+        {
+            let _ = (file, sandbox_owner);
             return AgentResponse::Error {
                 code: None,
-                message: format!("write {}: {error}", file.path),
+                message: "WriteFiles requires a Unix guest".to_string(),
             };
-        }
-        #[cfg(unix)]
-        if let Some(mode) = file.mode {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(mode);
-            if let Err(error) = tokio::fs::set_permissions(path, permissions).await {
-                return AgentResponse::Error {
-                    code: None,
-                    message: format!("chmod {}: {error}", file.path),
-                };
-            }
-        }
-        if let Some((uid, gid)) = sandbox_owner {
-            if let Err(error) = chown_path_to(path, uid, gid) {
-                return AgentResponse::Error {
-                    code: None,
-                    message: format!("chown {}: {error}", file.path),
-                };
-            }
         }
     }
     AgentResponse::WriteFilesOk
@@ -1465,6 +1626,7 @@ where
     eprintln!("guest-sandbox-guest-agent: Connect pipe closed port={port}");
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_connection<S>(stream: S, runtime: AgentRuntime)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1487,6 +1649,32 @@ where
         if let AgentRequest::Connect { port } = request {
             let stream = reader.unsplit(writer);
             handle_connect(stream, port).await;
+            return;
+        }
+        if let AgentRequest::StartPty {
+            cmd,
+            args,
+            cwd,
+            env,
+            cols,
+            rows,
+            term,
+        } = request
+        {
+            let stream = reader.unsplit(writer);
+            pty::handle_start_pty(
+                stream,
+                pty::StartPtyParams {
+                    cmd,
+                    args,
+                    cwd,
+                    env,
+                    cols,
+                    rows,
+                    term,
+                },
+            )
+            .await;
             return;
         }
 
@@ -1528,7 +1716,9 @@ where
                     .await
             }
             AgentRequest::WriteFiles { files } => handle_write_files(files).await,
-            AgentRequest::Connect { .. } => unreachable!("handled before match"),
+            AgentRequest::Connect { .. } | AgentRequest::StartPty { .. } => {
+                unreachable!("handled before match")
+            }
             AgentRequest::Ping => AgentResponse::Pong {
                 identity: Some(runtime.identity.clone()),
             },
@@ -1566,6 +1756,7 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::SetClock { .. } => "SetClock",
         AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
         AgentRequest::ThawFilesystem => "ThawFilesystem",
+        AgentRequest::StartPty { .. } => "StartPty",
     }
 }
 
@@ -1574,6 +1765,7 @@ async fn run_vsock_listener(runtime: AgentRuntime) -> Result<()> {
     use std::sync::Arc;
 
     const VMADDR_CID_ANY: u32 = u32::MAX;
+    const TRANSIENT_ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
     let listener = Arc::new(vsock_raw::RawVsockListener::bind(
         VMADDR_CID_ANY,
@@ -1583,9 +1775,44 @@ async fn run_vsock_listener(runtime: AgentRuntime) -> Result<()> {
 
     loop {
         let listener = listener.clone();
-        let (fd, cid) = tokio::task::spawn_blocking(move || listener.accept()).await??;
+        let accepted = match tokio::task::spawn_blocking(move || listener.accept()).await {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(err)) => {
+                eprintln!("guest-sandbox-guest-agent: vsock accept error (retrying): {err}");
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) {
+                    tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF).await;
+                }
+                continue;
+            }
+            Err(join_err) => {
+                eprintln!(
+                    "guest-sandbox-guest-agent: vsock accept task failed (retrying): {join_err}"
+                );
+                tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let (fd, cid) = accepted;
+        if cid != vsock_raw::VMADDR_CID_HOST {
+            eprintln!(
+                "guest-sandbox-guest-agent: rejecting vsock connection from non-host CID {cid}"
+            );
+            drop(fd);
+            continue;
+        }
         eprintln!("guest-sandbox-guest-agent: connection from CID {cid}");
-        let stream = vsock_raw::AsyncVsockStream::new(fd)?;
+        let stream = match vsock_raw::AsyncVsockStream::new(fd) {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!(
+                    "guest-sandbox-guest-agent: failed to register vsock stream (continuing): {err}"
+                );
+                continue;
+            }
+        };
         let runtime = runtime.clone();
         tokio::spawn(async move {
             handle_connection(stream, runtime).await;
@@ -2292,7 +2519,8 @@ mod tests {
     async fn writes_files_with_mode() {
         run_test_session(|stream| async move {
             let (mut reader, mut writer) = tokio::io::split(stream);
-            let dir = std::env::temp_dir().join(format!(
+            let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = temp_root.join(format!(
                 "guest-sandbox-guest-agent-test-{}",
                 std::process::id()
             ));
@@ -3085,5 +3313,78 @@ mod tests {
             .await
             .expect("agent task should finish cleanly")
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_write_files_rejects_symlink_target_and_leaves_target_untouched() {
+        let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = temp_root.join(format!(
+            "guest-sandbox-write-symlink-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original-secret").unwrap();
+
+        let link_file = dir.join("link.txt");
+        std::os::unix::fs::symlink(&victim, &link_file).unwrap();
+
+        let resp = handle_write_files(vec![AgentFileEntry {
+            path: link_file.display().to_string(),
+            content: b"overwritten".to_vec(),
+            mode: Some(0o644),
+        }])
+        .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: Some(AgentErrorCode::InvalidRequest),
+                    ..
+                }
+            ),
+            "expected InvalidRequest for symlink target, got {resp:?}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original-secret");
+
+        // Also verify symlinked intermediate directory component is rejected.
+        let real_sub = dir.join("real-sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let link_dir = dir.join("link-dir");
+        std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+        let nested_target = link_dir.join("child.txt");
+
+        let resp2 = handle_write_files(vec![AgentFileEntry {
+            path: nested_target.display().to_string(),
+            content: b"escaped".to_vec(),
+            mode: Some(0o644),
+        }])
+        .await;
+        assert!(
+            matches!(
+                resp2,
+                AgentResponse::Error {
+                    code: Some(AgentErrorCode::InvalidRequest),
+                    ..
+                }
+            ),
+            "expected InvalidRequest for symlink directory component, got {resp2:?}"
+        );
+        assert!(!real_sub.join("child.txt").exists());
+
+        // Normal file creation with nested directory still succeeds.
+        let normal_target = dir.join("nested").join("ok.txt");
+        let resp3 = handle_write_files(vec![AgentFileEntry {
+            path: normal_target.display().to_string(),
+            content: b"hello".to_vec(),
+            mode: Some(0o640),
+        }])
+        .await;
+        assert_eq!(resp3, AgentResponse::WriteFilesOk);
+        assert_eq!(std::fs::read(&normal_target).unwrap(), b"hello");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
