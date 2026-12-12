@@ -118,7 +118,7 @@ To run interactive coding agents (`fx`, `claude`, `codex`) and `guest-sandbox co
 
 Follow the same single-connection upgrade pattern already used by `AgentRequest::Connect` / `AgentResponse::ConnectOk`:
 
-1. Bump `AGENT_PROTOCOL_VERSION` from `5` to `6` (backward compatible for all existing `v4`/`v5` requests; `v5` added `FreezeFilesystem`/`ThawFilesystem`). Because an older guest agent closes the connection when it fails to deserialize an unknown request variant, the host **must** check `protocol_version >= 6` (from the agent identity / `Ping`) *before* sending `StartPty`, returning an actionable upgrade error if the running guest initrd is `< 6`.
+1. Bump `AGENT_PROTOCOL_VERSION` from `5` to `6` (backward compatible for all existing `v4`/`v5` requests; `v5` added `FreezeFilesystem`/`ThawFilesystem`). Because an older guest agent closes the connection when it fails to deserialize an unknown request variant, the host **must** check `protocol_version >= 6` (from the agent identity / `Ping`) _before_ sending `StartPty`, returning an actionable upgrade error if the running guest initrd is `< 6`.
 2. Add `AgentRequest::StartPty`:
    - `cmd: Option<String>`, `args: Vec<String>`: when `cmd` is `None` (or empty), the guest agent resolves a default login shell (`/bin/bash -l` if `/bin/bash` is executable, else `/bin/sh`), so `run -it` and `connect` work identically on both `node24` and minimal images like `alpine:3.21`.
    - `cwd: Option<String>`
@@ -134,12 +134,12 @@ Follow the same single-connection upgrade pattern already used by `AgentRequest:
 
 The same payload opcodes are used both inside WebSocket binary messages (CLI <-> daemon) and inside 4-byte length-prefixed vsock frames (daemon <-> guest-agent), keeping the daemon relay minimal and matching `@vercel/pty-tunnel`'s first three opcodes:
 
-| Opcode | Direction | Payload | Meaning |
-| --- | --- | --- | --- |
-| `0x00` | Bidirectional | Raw PTY bytes (up to 64 KiB per frame) | Client -> guest: stdin keystrokes. Guest -> client: PTY master output. |
-| `0x01` | Client -> Guest | `u16BE cols` + `u16BE rows` (exact 4 bytes) | Apply `TIOCSWINSZ` resize to the PTY (validated to `1..=512`). |
-| `0x02` | Daemon -> Client | Empty | Ready signal emitted once by the daemon after `AgentResponse::PtyReady` (guest-agent does not emit `0x02`, avoiding duplicate ready frames; compatible with `@vercel/pty-tunnel`). |
-| `0x03` | Guest -> Client | `i32BE exit_code` (exact 4 bytes) | Clean child termination (normal exit code or `128 + signal`), followed by EOF / WebSocket close. |
+| Opcode | Direction        | Payload                                     | Meaning                                                                                                                                                                            |
+| ------ | ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0x00` | Bidirectional    | Raw PTY bytes (up to 64 KiB per frame)      | Client -> guest: stdin keystrokes. Guest -> client: PTY master output.                                                                                                             |
+| `0x01` | Client -> Guest  | `u16BE cols` + `u16BE rows` (exact 4 bytes) | Apply `TIOCSWINSZ` resize to the PTY (validated to `1..=512`).                                                                                                                     |
+| `0x02` | Daemon -> Client | Empty                                       | Ready signal emitted once by the daemon after `AgentResponse::PtyReady` (guest-agent does not emit `0x02`, avoiding duplicate ready frames; compatible with `@vercel/pty-tunnel`). |
+| `0x03` | Guest -> Client  | `i32BE exit_code` (exact 4 bytes)           | Clean child termination (normal exit code or `128 + signal`), followed by EOF / WebSocket close.                                                                                   |
 
 Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes), oversized payloads (> 64 KiB), or non-binary WebSocket frames after the initial JSON start handshake are rejected and close the session.
 
@@ -184,7 +184,7 @@ Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes
   - Restore terminal raw mode via an RAII `Drop` guard **before** printing any post-session stderr messages (such as `sandbox kept: ...` or errors), and propagate the guest exit code from `0x03`.
 - **Lifecycle & `--copy` notice:**
   - `guest-sandbox run -it` keeps the same ephemeral/persistent rule as non-interactive `run`: unnamed sandboxes are deleted on exit unless `--keep` is passed; named sandboxes (`--name <name>`) persist unless `--rm` is passed.
-  - When `run -it --copy <dir>` runs without `--keep` or `--name`, print a one-line stderr notice *before* entering raw mode (`ephemeral sandbox: edits inside /vercel/sandbox will be discarded on exit (pass --keep or --name to preserve)`).
+  - When `run -it --copy <dir>` runs without `--keep` or `--name`, print a one-line stderr notice _before_ entering raw mode (`ephemeral sandbox: edits inside /vercel/sandbox will be discarded on exit (pass --keep or --name to preserve)`).
 
 ## 8. Phased Rollout
 
