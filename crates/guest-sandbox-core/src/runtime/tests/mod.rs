@@ -33,8 +33,8 @@ use crate::{
     SandboxArchitecture, SandboxError, SandboxErrorCode, SandboxFeature, SandboxId, SandboxInfo,
     SandboxProvider, SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol,
     SandboxServiceProtocol, SandboxStatus, SetNetworkPolicyRequest, SetSandboxServicesRequest,
-    SnapshotId, SnapshotInfo, SnapshotStatus, UpdateRoutesRequest, UpdateSandboxRequest,
-    UpdateTimeoutRequest, WriteFilesRequest, WriteFilesResponse,
+    SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest, WriteFilesRequest,
+    WriteFilesResponse,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use guest_sandbox_protocol::{AgentIdentity, AGENT_PROTOCOL_VERSION};
@@ -134,7 +134,13 @@ async fn update_routes_to(
     routes: Vec<CreateSandboxRouteRequest>,
 ) -> SandboxResult<SandboxInfo> {
     provider
-        .update_routes(sandbox_id, UpdateRoutesRequest { routes })
+        .update_sandbox(
+            sandbox_id,
+            UpdateSandboxRequest {
+                routes: Some(routes),
+                ..UpdateSandboxRequest::default()
+            },
+        )
         .await
 }
 

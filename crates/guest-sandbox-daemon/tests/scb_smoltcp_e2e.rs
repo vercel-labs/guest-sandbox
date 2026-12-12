@@ -742,10 +742,6 @@ async fn in_process_smoltcp_daemon_scb_substitution_and_revocation_e2e() {
         .join(format!("{sandbox_id}.pem"));
     let keypair_meta = fs::symlink_metadata(&ca_keypair_path).unwrap();
     assert_eq!(keypair_meta.permissions().mode() & 0o077, 0);
-    assert_eq!(
-        provider.egress_ca_keypair_path(sandbox_id).await.unwrap(),
-        Some(ca_keypair_path.clone())
-    );
 
     // 2. PUT AuthoringGrant (env:// ref) -> attaches directly to embedded ScbProxy.
     let put_resp = send(

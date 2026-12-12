@@ -20,8 +20,7 @@ use guest_sandbox_core::{
     NetworkPolicyMode, ProviderFuture, ReadFileRequest, ReadFileResponse, SandboxCapabilities,
     SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxServiceBinding,
     SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, SubnetPolicy, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
-    WriteFilesRequest, WriteFilesResponse,
+    SnapshotInfo, SubnetPolicy, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
 };
 use guest_sandbox_daemon::{
     api_router, network_policy_to_dial_policy, redacted_policy_to_dial_policy, router, DaemonState,
@@ -161,9 +160,6 @@ impl SandboxProvider for RecordingInMemoryProvider {
     fn delete_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
         self.inner.delete_sandbox(sandbox_id)
     }
-    fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        self.inner.reset_sandboxes()
-    }
     fn create_command(
         &self,
         sandbox_id: SandboxId,
@@ -183,12 +179,13 @@ impl SandboxProvider for RecordingInMemoryProvider {
     ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
         self.inner.get_command(sandbox_id, command_id, wait)
     }
-    fn cancel_command(
+    fn signal_command(
         &self,
         sandbox_id: SandboxId,
         command_id: guest_sandbox_core::CommandId,
+        signal: i32,
     ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
-        self.inner.cancel_command(sandbox_id, command_id)
+        self.inner.signal_command(sandbox_id, command_id, signal)
     }
     fn write_files(
         &self,
@@ -203,20 +200,6 @@ impl SandboxProvider for RecordingInMemoryProvider {
         request: ReadFileRequest,
     ) -> ProviderFuture<'_, ReadFileResponse> {
         self.inner.read_file(sandbox_id, request)
-    }
-    fn update_routes(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateRoutesRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.update_routes(sandbox_id, request)
-    }
-    fn update_timeout(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        self.inner.update_timeout(sandbox_id, request)
     }
     fn update_sandbox(
         &self,
@@ -1916,9 +1899,6 @@ async fn phase3_hardening_regressions() {
         fn delete_sandbox(&self, id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
             self.0.delete_sandbox(id)
         }
-        fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-            self.0.reset_sandboxes()
-        }
         fn create_command(
             &self,
             id: SandboxId,
@@ -1934,12 +1914,13 @@ async fn phase3_hardening_regressions() {
         ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
             self.0.get_command(id, cmd, wait)
         }
-        fn cancel_command(
+        fn signal_command(
             &self,
             id: SandboxId,
             cmd: guest_sandbox_core::CommandId,
+            signal: i32,
         ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
-            self.0.cancel_command(id, cmd)
+            self.0.signal_command(id, cmd, signal)
         }
         fn write_files(
             &self,
@@ -1958,20 +1939,6 @@ async fn phase3_hardening_regressions() {
             req: ReadFileRequest,
         ) -> ProviderFuture<'_, ReadFileResponse> {
             self.0.read_file(id, req)
-        }
-        fn update_routes(
-            &self,
-            id: SandboxId,
-            req: UpdateRoutesRequest,
-        ) -> ProviderFuture<'_, SandboxInfo> {
-            self.0.update_routes(id, req)
-        }
-        fn update_timeout(
-            &self,
-            id: SandboxId,
-            req: UpdateTimeoutRequest,
-        ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-            self.0.update_timeout(id, req)
         }
         fn update_sandbox(
             &self,

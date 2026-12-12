@@ -38,12 +38,11 @@ pub use egress_trust::{
 };
 pub use engine::ManagedSandboxProvider;
 pub use host::{
-    canonicalize_normalized, check_legacy_vfkit_env, check_legacy_vfkit_env_from,
-    default_base_image_path, default_cache_root_dir, default_images_dir, default_initrd_filename,
-    default_initrd_path, default_kernel_filename, default_kernel_path, default_runtime_dir,
-    default_sandboxes_dir, host_native_architecture, rename_atomic, validate_ext4_disk_image,
-    DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD,
-    ENV_KERNEL, ENV_ROOT_DIR, ENV_VMM_BINARY, ENV_VZ_RUNNER, LEGACY_VFKIT_ENV_PREFIX,
+    canonicalize_normalized, default_base_image_path, default_cache_root_dir, default_images_dir,
+    default_initrd_filename, default_initrd_path, default_kernel_filename, default_kernel_path,
+    default_runtime_dir, default_sandboxes_dir, host_native_architecture, rename_atomic,
+    validate_ext4_disk_image, DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME,
+    ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_ROOT_DIR, ENV_VMM_BINARY, ENV_VZ_RUNNER,
 };
 pub use local_socket::{
     LocalListener, LocalStream, OwnedReadHalf, OwnedWriteHalf, StdLocalListener,

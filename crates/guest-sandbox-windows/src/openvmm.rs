@@ -1,6 +1,8 @@
 //! Native Windows `OpenVMM` (`v0.6.0`+ WHP) [`ProcessSpawner`] implementation
 //! (RFC 0014).
 
+#[cfg(windows)]
+use guest_sandbox_core::runtime::validate_ext4_disk_image;
 use guest_sandbox_core::{
     runtime::{
         copy_base_image, AgentSocketProtocol, DiskBootMode, NetworkAttachment, ProcessHandle,
@@ -244,7 +246,10 @@ fn prepare_boot_disk(
     disk_img: &Path,
 ) -> SandboxResult<()> {
     match mode {
-        DiskBootMode::CloneFromBase => copy_base_image(source_image_path, disk_img),
+        DiskBootMode::CloneFromBase => {
+            validate_ext4_disk_image(source_image_path)?;
+            copy_base_image(source_image_path, disk_img)
+        }
         DiskBootMode::ExistingDisk => {
             if !disk_img.is_file() {
                 return Err(SandboxError::provider(format!(
@@ -252,7 +257,7 @@ fn prepare_boot_disk(
                     disk_img.display()
                 )));
             }
-            Ok(())
+            validate_ext4_disk_image(disk_img)
         }
         DiskBootMode::RestoreFromState => Err(SandboxError::unsupported("persistent_processes")),
     }
