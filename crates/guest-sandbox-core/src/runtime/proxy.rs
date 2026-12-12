@@ -322,17 +322,27 @@ async fn run_proxy_accept_loop(
                     Ok((client, _addr)) => {
                         let agent_socket = agent_socket.clone();
                         let tls = tls.clone();
+                        let mut conn_cancelled = cancelled.clone();
                         tokio::spawn(async move {
-                            let result = if let Some(tls) = tls {
-                                match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
-                                    Ok(Ok(client)) => handle_proxy_connection(client, agent_socket, guest_port).await,
-                                    _ => return,
+                            let conn_fut = async {
+                                let result = if let Some(tls) = tls {
+                                    match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
+                                        Ok(Ok(client)) => {
+                                            handle_proxy_connection(client, agent_socket, guest_port)
+                                                .await
+                                        }
+                                        _ => return,
+                                    }
+                                } else {
+                                    handle_proxy_connection(client, agent_socket, guest_port).await
+                                };
+                                if let Err(error) = result {
+                                    eprintln!("proxy connection failed: {error}");
                                 }
-                            } else {
-                                handle_proxy_connection(client, agent_socket, guest_port).await
                             };
-                            if let Err(error) = result {
-                                eprintln!("proxy connection failed: {error}");
+                            tokio::select! {
+                                _ = conn_cancelled.changed() => {}
+                                () = conn_fut => {}
                             }
                         });
                     }
