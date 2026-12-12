@@ -43,11 +43,17 @@ From your repository directory, pass `--copy .` to upload the workspace into `/v
 ```bash
 export AI_GATEWAY_API_KEY="vck_..."
 
+# Run an interactive coding agent session (unnamed `run -it --copy` keeps the sandbox on exit)
+guest-sandbox run -it \
+  --copy . \
+  --grant ai-gateway \
+  -- fx  # or another coding agent
+
+# Or run a one-shot non-interactive task (ephemeral by default)
 guest-sandbox run \
   --copy . \
   --grant ai-gateway \
-  --allowed-domain registry.npmjs.org \
-  -- npx -y your-coding-agent "summarize this repository and list any bugs"
+  -- fx ask "summarize this repository and list any bugs"
 ```
 
 <TrustBoundaryDiagram />
@@ -57,7 +63,7 @@ What happens under the hood:
 1. **Isolated microVM**: `guest-sandbox` boots a fresh Linux microVM on your host hypervisor (Apple Virtualization on macOS, Firecracker KVM on Linux, OpenVMM on Windows) and copies `.` into `/vercel/sandbox` using `.gitignore`-aware traversal (preserving `.git` by default so `git diff` works inside the VM, with `--no-git` to opt out, and safely skipping symlinks so an untrusted directory tree can't read outside the workspace).
 2. **Placeholder only inside the VM**: `--grant ai-gateway` reads `AI_GATEWAY_API_KEY` on the host, mints a fresh opaque placeholder (`scb_ph_v1_...`), injects that placeholder into the guest's `AI_GATEWAY_API_KEY`, and allows `ai-gateway.vercel.sh` in the VM's network policy.
 3. **Scoped substitution at egress**: When the agent calls `https://ai-gateway.vercel.sh`, the host egress proxy verifies TLS SNI against HTTP `Host`, checks the placeholder and grant TTL, and swaps in your real key only on the wire.
-4. **Clean teardown**: Unnamed `guest-sandbox run` sandboxes are ephemeral and removed when the command exits.
+4. **Clean teardown (or keep for review)**: Unnamed non-interactive `guest-sandbox run` sandboxes are ephemeral and removed when the command exits. Unnamed `guest-sandbox run -it --copy` sessions default to `--keep` (unless `--rm` is passed) so you can review and copy changes out after exiting a full-screen TUI.
 
 If a prompt injection or malicious `postinstall` script dumps `/proc/self/environ` or sends `$AI_GATEWAY_API_KEY` to another host, all it ever gets is the useless placeholder.
 
@@ -100,8 +106,7 @@ You can override the secret source with `env://` or a 1Password reference (`op:/
 guest-sandbox run \
   --copy . \
   --grant anthropic=op://Private/Anthropic/api_key \
-  --allowed-domain registry.npmjs.org \
-  -- npx -y your-coding-agent "fix the failing tests"
+  -- fx ask "fix the failing tests"  # or another coding agent
 ```
 
 ## 4. Keep a sandbox around and copy files back
@@ -110,8 +115,7 @@ Pass `--name` to keep the sandbox alive across runs, inspect or copy files back 
 
 ```bash
 guest-sandbox run --name refactor --copy . --grant ai-gateway \
-  --allowed-domain registry.npmjs.org \
-  -- npx -y your-coding-agent "refactor src/parser.ts"
+  -- fx ask "refactor src/parser.ts"  # or another coding agent
 
 # Inspect or copy a changed file back to the host
 guest-sandbox exec refactor -- git diff
