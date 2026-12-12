@@ -40,7 +40,7 @@ interfaces, and failure semantics.
   lifecycle verbs (`run`, `create`, `exec`, `connect`, `ls`, `stop`, `cp`,
   `snapshot`), `--copy` / `--mount` workspace modes, built-in `--grant` SCB
   provider profiles, and interactive PTY support over `/interactive`.
-- [RFC 0016: Cross-Platform `Sandbox.fork()`](stage-0/0016-sandbox-fork.md)
+- [RFC 0016: Cross-Platform `Sandbox.fork()`](stage-2/0016-sandbox-fork.md)
   — Implementing `@vercel/sandbox`-compatible `Sandbox.fork()`
   (`POST /v2/sandboxes/{sandbox_name}/fork`) with crash-consistent
   `FIFREEZE`/`FITHAW` quiescence, CoW disk branching across macOS, Linux, and
