@@ -438,105 +438,107 @@ where
 
         let (mut vsock_read, mut vsock_write) = tokio::io::split(stream);
 
-        // Run PTY master -> vsock and vsock -> PTY master concurrently while monitoring
-        // `child.wait()`. To ensure `write_pty_frame` is NEVER cancelled mid-frame when
-        // `child.wait()` wins, the `pty_to_host` future only terminates after its current
-        // `write_pty_frame` completes (signaled via `child_exited_rx`).
-        let (child_exited_tx, mut child_exited_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut host_disconnected;
+        let mut child_status: Option<io::Result<std::process::ExitStatus>> = None;
 
-        let pty_to_host = async {
-            let mut read_buf = vec![0_u8; MAX_PTY_FRAME_PAYLOAD_BYTES.min(16 * 1024)];
-            loop {
-                tokio::select! {
-                    biased;
-                    read_res = read_pty_master(&master, &mut read_buf) => {
-                        match read_res {
-                            Ok(0) => return false,
-                            Ok(n) => {
+        {
+            // Run PTY master -> vsock and vsock -> PTY master concurrently while monitoring
+            // `child.wait()`. To ensure `write_pty_frame` is NEVER cancelled mid-frame when
+            // `child.wait()` wins, the `pty_to_host` future only terminates after its current
+            // `write_pty_frame` completes (signaled via `child_exited_rx`).
+            let (child_exited_tx, mut child_exited_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let pty_to_host = async {
+                let mut read_buf = vec![0_u8; MAX_PTY_FRAME_PAYLOAD_BYTES.min(16 * 1024)];
+                loop {
+                    tokio::select! {
+                        biased;
+                        read_res = read_pty_master(&master, &mut read_buf) => {
+                            match read_res {
+                                Ok(0) => return false,
+                                Ok(n) => {
+                                    let frame = PtyFrame::Data(read_buf[..n].to_vec());
+                                    if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
+                                        return true;
+                                    }
+                                }
+                                Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                                    // Normal Linux slave EOF when last slave fd closes on child exit.
+                                    return false;
+                                }
+                                Err(_) => return false,
+                            }
+                        }
+                        _ = &mut child_exited_rx => {
+                            // Leader exited while a descendant may still hold `/dev/pts/N` open.
+                            // Briefly drain any remaining buffered output, then stop cleanly.
+                            let drain_deadline =
+                                tokio::time::Instant::now() + Duration::from_millis(50);
+                            while let Ok(Ok(n)) = tokio::time::timeout_at(
+                                drain_deadline,
+                                read_pty_master(&master, &mut read_buf),
+                            )
+                            .await
+                            {
+                                if n == 0 {
+                                    break;
+                                }
                                 let frame = PtyFrame::Data(read_buf[..n].to_vec());
                                 if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
                                     return true;
                                 }
                             }
-                            Err(err) if err.raw_os_error() == Some(libc::EIO) => {
-                                // Normal Linux slave EOF when last slave fd closes on child exit.
-                                return false;
-                            }
-                            Err(_) => return false,
-                        }
-                    }
-                    _ = &mut child_exited_rx => {
-                        // Leader exited while a descendant may still hold `/dev/pts/N` open.
-                        // Briefly drain any remaining buffered output, then stop cleanly.
-                        let drain_deadline =
-                            tokio::time::Instant::now() + Duration::from_millis(50);
-                        while let Ok(Ok(n)) = tokio::time::timeout_at(
-                            drain_deadline,
-                            read_pty_master(&master, &mut read_buf),
-                        )
-                        .await
-                        {
-                            if n == 0 {
-                                break;
-                            }
-                            let frame = PtyFrame::Data(read_buf[..n].to_vec());
-                            if write_pty_frame(&mut vsock_write, &frame).await.is_err() {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                }
-            }
-        };
-
-        let host_to_pty = async {
-            loop {
-                match read_pty_frame(&mut vsock_read).await {
-                    Ok(Some(PtyFrame::Data(bytes))) => {
-                        if !bytes.is_empty() && write_pty_master_all(&master, &bytes).await.is_err()
-                        {
                             return false;
                         }
                     }
-                    Ok(Some(PtyFrame::Resize { cols, rows })) => {
-                        if validate_pty_dimensions(cols, rows).is_ok() {
-                            let _ = set_pty_winsize(master.get_ref().as_raw_fd(), cols, rows);
+                }
+            };
+
+            let host_to_pty = async {
+                loop {
+                    match read_pty_frame(&mut vsock_read).await {
+                        Ok(Some(PtyFrame::Data(bytes))) => {
+                            if !bytes.is_empty()
+                                && write_pty_master_all(&master, &bytes).await.is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        Ok(Some(PtyFrame::Resize { cols, rows })) => {
+                            if validate_pty_dimensions(cols, rows).is_ok() {
+                                let _ = set_pty_winsize(master.get_ref().as_raw_fd(), cols, rows);
+                            }
+                        }
+                        Ok(Some(PtyFrame::Ready | PtyFrame::Exit(_)) | None) | Err(_) => {
+                            return true;
                         }
                     }
-                    Ok(Some(PtyFrame::Ready | PtyFrame::Exit(_)) | None) | Err(_) => {
-                        return true;
+                }
+            };
+
+            let mut child_exited_tx = Some(child_exited_tx);
+
+            tokio::pin!(pty_to_host);
+            tokio::pin!(host_to_pty);
+
+            loop {
+                tokio::select! {
+                    disc = &mut pty_to_host => {
+                        host_disconnected = disc;
+                        break;
                     }
-                }
-            }
-        };
-
-        let mut host_disconnected = false;
-        let mut child_status: Option<io::Result<std::process::ExitStatus>> = None;
-        let mut child_exited_tx = Some(child_exited_tx);
-
-        tokio::pin!(pty_to_host);
-        tokio::pin!(host_to_pty);
-        let mut pty_to_host_done = false;
-
-        loop {
-            tokio::select! {
-                disc = &mut pty_to_host, if !pty_to_host_done => {
-                    pty_to_host_done = true;
-                    host_disconnected = disc;
-                    break;
-                }
-                disc = &mut host_to_pty => {
-                    host_disconnected = disc;
-                    break;
-                }
-                status = child.wait(), if child_status.is_none() => {
-                    child_status = Some(status);
-                    if let Some(tx) = child_exited_tx.take() {
-                        let _ = tx.send(());
+                    disc = &mut host_to_pty => {
+                        host_disconnected = disc;
+                        break;
                     }
-                    // Keep looping so `pty_to_host` finishes any in-flight `write_pty_frame`
-                    // and brief drain before we emit `PtyFrame::Exit`.
+                    status = child.wait(), if child_status.is_none() => {
+                        child_status = Some(status);
+                        if let Some(tx) = child_exited_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        // Keep looping so `pty_to_host` finishes any in-flight `write_pty_frame`
+                        // and brief drain before we emit `PtyFrame::Exit`.
+                    }
                 }
             }
         }
