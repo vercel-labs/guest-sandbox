@@ -1328,16 +1328,17 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 skipped_symlinks,
             )?;
         } else if file_type.is_file() {
-            // Sanitize `.git/config` (including worktree/submodule git configs) and skip
-            // `.git/config.worktree` so host authentication headers, credential helpers,
-            // includeIf paths, and userinfo-bearing remote URLs never enter guest sandboxes.
+            // Skip files inside `.git/` that can carry host credentials or worktree-local
+            // host paths (`config.worktree`, `FETCH_HEAD`), and allowlist-sanitize every
+            // `.git/config` (including worktree/submodule configs) so host auth headers,
+            // credential helpers, and userinfo-bearing remote URLs never enter guests.
+            if file_name == "config.worktree" || file_name == "FETCH_HEAD" {
+                continue;
+            }
             let is_git_config = file_name == "config"
                 && (child_dst == Path::new(".git/config")
                     || child_dst.starts_with(Path::new(".git/modules"))
                     || child_dst.starts_with(Path::new(".git/worktrees")));
-            if file_name == "config.worktree" {
-                continue;
-            }
             if is_git_config {
                 let raw = std::fs::read_to_string(&child_src)
                     .with_context(|| format!("read git config {}", child_src.display()))?;
@@ -1357,57 +1358,121 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
     Ok(())
 }
 
-/// Strip credential-bearing directives (`extraHeader`, `credential.*`, `http.*`, `sshCommand`,
-/// `include`/`includeIf`, `core.askPass`, `url.*.insteadOf`) and userinfo (`user:pass@` /
-/// `token@`) from remote URLs in `.git/config` before copying a repository's `.git` directory
-/// into a sandbox.
+/// Allowlist-sanitize a `.git/config` file before copying it into a guest sandbox.
+///
+/// Only retains non-sensitive repository structure keys needed for local `git status`,
+/// `git diff`, `git log`, and `git branch` (`[core]` format keys, `[branch "..."]`,
+/// and `[remote "..."]` with `fetch` plus userinfo-stripped `url`). Everything else
+/// (including `[http*]`, `[credential*]`, `[url*]`, `[include*]`, `extraHeader`,
+/// `sshCommand`, `askPass`, and line continuations) is dropped fail-closed.
+#[allow(clippy::too_many_lines)]
 fn sanitize_git_config(raw: &str) -> String {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Section {
+        Other,
+        Core,
+        Branch,
+        Remote,
+    }
+
     let mut out = String::with_capacity(raw.len());
-    let mut in_excluded_section = false;
+    let mut section = Section::Other;
+    let mut skipping_continuation = false;
+
     for line in raw.lines() {
+        if skipping_continuation {
+            skipping_continuation = line.ends_with('\\');
+            continue;
+        }
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header_lower = trimmed.to_ascii_lowercase();
-            in_excluded_section = header_lower.starts_with("[credential")
-                || header_lower.starts_with("[http ")
-                || header_lower == "[http]"
-                || header_lower.starts_with("[url ")
-                || header_lower.starts_with("[include")
-                || header_lower.starts_with("[sendemail");
-            if !in_excluded_section {
-                out.push_str(line);
-                out.push('\n');
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if let Some(close_idx) = trimmed.find(']') {
+                let header = &trimmed[..=close_idx];
+                let header_lower = header.to_ascii_lowercase();
+                section = if header_lower == "[core]" {
+                    Section::Core
+                } else if header_lower.starts_with("[branch ") {
+                    Section::Branch
+                } else if header_lower.starts_with("[remote ") {
+                    Section::Remote
+                } else {
+                    Section::Other
+                };
+                if section != Section::Other {
+                    out.push_str(header);
+                    out.push('\n');
+                }
+            } else {
+                section = Section::Other;
             }
             continue;
         }
-        if in_excluded_section {
+        if section == Section::Other {
+            skipping_continuation = line.ends_with('\\');
             continue;
         }
-        if let Some((key, val)) = trimmed.split_once('=') {
-            let key_lower = key.trim().to_ascii_lowercase();
-            if key_lower.contains("extraheader")
-                || key_lower.contains("credential")
-                || key_lower.contains("password")
-                || key_lower.contains("token")
-                || key_lower.contains("sshcommand")
-                || key_lower.contains("askpass")
-                || key_lower.contains("proxy")
-            {
-                continue;
-            }
-            if key_lower == "url" || key_lower == "pushurl" || key_lower == "insteadof" {
-                let cleaned_val = strip_url_userinfo(val.trim());
-                let indent_len = line.len() - line.trim_start().len();
-                out.push_str(&line[..indent_len]);
-                out.push_str(key.trim());
-                out.push_str(" = ");
-                out.push_str(&cleaned_val);
-                out.push('\n');
-                continue;
-            }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if line.ends_with('\\') {
+            // Drop multi-line values fail-closed rather than parsing git continuation escapes.
+            skipping_continuation = true;
+            continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        let key_trimmed = key.trim();
+        let key_lower = key_trimmed.to_ascii_lowercase();
+        let val_trimmed = val.trim();
+        match section {
+            Section::Core => {
+                if matches!(
+                    key_lower.as_str(),
+                    "repositoryformatversion"
+                        | "filemode"
+                        | "bare"
+                        | "logallrefupdates"
+                        | "ignorecase"
+                        | "precomposeunicode"
+                        | "autocrlf"
+                        | "eol"
+                        | "safecrlf"
+                ) {
+                    out.push('\t');
+                    out.push_str(key_trimmed);
+                    out.push_str(" = ");
+                    out.push_str(val_trimmed);
+                    out.push('\n');
+                }
+            }
+            Section::Branch => {
+                if matches!(key_lower.as_str(), "remote" | "merge") {
+                    out.push('\t');
+                    out.push_str(key_trimmed);
+                    out.push_str(" = ");
+                    out.push_str(val_trimmed);
+                    out.push('\n');
+                }
+            }
+            Section::Remote => {
+                if key_lower == "fetch" {
+                    out.push('\t');
+                    out.push_str(key_trimmed);
+                    out.push_str(" = ");
+                    out.push_str(val_trimmed);
+                    out.push('\n');
+                } else if key_lower == "url" {
+                    let cleaned = strip_url_userinfo(val_trimmed);
+                    out.push('\t');
+                    out.push_str(key_trimmed);
+                    out.push_str(" = ");
+                    out.push_str(&cleaned);
+                    out.push('\n');
+                }
+            }
+            Section::Other => {}
+        }
     }
     out
 }
