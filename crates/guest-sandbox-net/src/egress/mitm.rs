@@ -286,7 +286,11 @@ where
                 return Ok(());
             }
             MitmTurn::Cancelled => return Ok(()),
-            MitmTurn::Upgrade { up_reader, up_wr } => {
+            MitmTurn::Upgrade {
+                up_reader,
+                up_wr,
+                scb_expiry_deadline,
+            } => {
                 let guest_joined = SplitStream {
                     rd: guest_reader.into_prefixed(),
                     wr: guest_wr,
@@ -302,6 +306,7 @@ where
                     rev_cancel_rx,
                     svc_cancel_rx,
                     &mut hybrid_cancel_rx,
+                    scb_expiry_deadline,
                 )
                 .await;
                 return Ok(());
@@ -317,10 +322,11 @@ enum MitmTurn {
     Upgrade {
         up_reader: WireReader<tokio::io::ReadHalf<BoxedAsyncStream>>,
         up_wr: tokio::io::WriteHalf<BoxedAsyncStream>,
+        scb_expiry_deadline: Option<tokio::time::Instant>,
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn serve_mitm_one_request<S>(
     proxy: &EgressProxy,
     raw_head: &[u8],
@@ -420,6 +426,7 @@ where
         rev_cancel_rx,
         svc_cancel_rx,
         hybrid_cancel_rx,
+        scb_expiry_deadline,
     )
     .await
     {
@@ -437,7 +444,11 @@ where
     match relay_step {
         RelayStep::Completed { keep_alive: true } => Ok(MitmTurn::KeepAlive),
         RelayStep::Completed { keep_alive: false } => Ok(MitmTurn::Close),
-        RelayStep::Upgraded(up_reader) => Ok(MitmTurn::Upgrade { up_reader, up_wr }),
+        RelayStep::Upgraded(up_reader) => Ok(MitmTurn::Upgrade {
+            up_reader,
+            up_wr,
+            scb_expiry_deadline,
+        }),
     }
 }
 
@@ -832,6 +843,7 @@ async fn relay_mitm_exchange<GR, GW>(
     rev_cancel_rx: &mut watch::Receiver<bool>,
     svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
     hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    scb_expiry_deadline: Option<tokio::time::Instant>,
 ) -> RelayOutcome
 where
     GR: AsyncRead + Unpin,
@@ -879,6 +891,7 @@ where
             () = wait_cancelled(rev_cancel_rx) => return RelayOutcome::Cancelled,
             () = wait_optional_cancelled(svc_cancel_rx) => return RelayOutcome::Cancelled,
             () = wait_optional_cancelled(hybrid_cancel_rx) => return RelayOutcome::Cancelled,
+            () = wait_optional_deadline(scb_expiry_deadline) => return RelayOutcome::Cancelled,
             res = &mut req_body_fut, if !req_body_done => {
                 if let Ok(()) = res {
                     req_body_done = true;
@@ -1142,6 +1155,7 @@ async fn copy_bidirectional_mitm_upgrade<A, B>(
     rev_cancel_rx: &mut watch::Receiver<bool>,
     svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
     hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    scb_expiry_deadline: Option<tokio::time::Instant>,
 ) where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -1152,6 +1166,7 @@ async fn copy_bidirectional_mitm_upgrade<A, B>(
         () = wait_cancelled(rev_cancel_rx) => {}
         () = wait_optional_cancelled(svc_cancel_rx) => {}
         () = wait_optional_cancelled(hybrid_cancel_rx) => {}
+        () = wait_optional_deadline(scb_expiry_deadline) => {}
         _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {
             let _ = a.shutdown().await;
             let _ = b.shutdown().await;

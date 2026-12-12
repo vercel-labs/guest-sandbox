@@ -780,7 +780,7 @@ impl ScbProxy {
         match self
             .run_with_cancel_and_timeout(
                 &mut cancel_rx,
-                None,
+                expiry_deadline,
                 sender.send_request(outbound_req),
                 "upstream HTTP request",
             )
