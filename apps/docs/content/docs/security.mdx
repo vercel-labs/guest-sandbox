@@ -7,6 +7,8 @@ A microVM keeps untrusted code off the host OS, but sandbox isolation breaks dow
 
 `guest-sandbox` closes that gap by pairing a **zero-host-NIC userspace network stack** (`guest-sandbox-net`) with an embedded **[Sandbox Credential Binding (SCB v0.1)](https://sandbox-credential-binding.labs.vercel.dev)** egress proxy (`guest-sandbox-scb`).
 
+<TrustBoundaryDiagram />
+
 ## Holistic trust model
 
 `guest-sandbox` and [Sandbox Credential Binding](https://sandbox-credential-binding.labs.vercel.dev) are designed as two halves of the same architecture:
