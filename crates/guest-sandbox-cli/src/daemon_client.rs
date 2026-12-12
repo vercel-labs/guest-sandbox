@@ -85,6 +85,14 @@ struct DaemonCapabilitiesVersion {
 struct DaemonSandboxesList {
     #[serde(default)]
     sandboxes: Vec<DaemonSandboxStatusItem>,
+    #[serde(default)]
+    pagination: Option<DaemonPagination>,
+}
+
+#[derive(Deserialize)]
+struct DaemonPagination {
+    #[serde(default)]
+    next: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -296,11 +304,20 @@ async fn probe_daemon_capabilities_version(conn: &DaemonConnection) -> Option<Op
 }
 
 /// Count how many sandboxes on `conn` are currently running/pending (non-stopped).
+/// Returns `None` if pagination indicates additional pages we did not inspect, so
+/// callers fail closed and never restart a daemon that might still have active sandboxes.
 async fn count_running_sandboxes(conn: &DaemonConnection) -> Option<usize> {
     let bytes = request_raw(conn, Method::GET, "/v2/sandboxes", None, None, &[])
         .await
         .ok()?;
     let list: DaemonSandboxesList = serde_json::from_slice(&bytes).ok()?;
+    if list
+        .pagination
+        .and_then(|p| p.next)
+        .is_some_and(|next| !next.is_null())
+    {
+        return None;
+    }
     let active = list
         .sandboxes
         .iter()

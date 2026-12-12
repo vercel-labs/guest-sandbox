@@ -1328,11 +1328,95 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 skipped_symlinks,
             )?;
         } else if file_type.is_file() {
-            tar.append_path_with_name(&child_src, &child_dst)
-                .with_context(|| format!("archive file {}", child_src.display()))?;
+            // Sanitize `.git/config` so host authentication extraheaders, credential helpers,
+            // and userinfo-bearing remote URLs are never copied into untrusted guest sandboxes.
+            if child_dst == Path::new(".git/config") {
+                let raw = std::fs::read_to_string(&child_src)
+                    .with_context(|| format!("read git config {}", child_src.display()))?;
+                let sanitized = sanitize_git_config(&raw);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(sanitized.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, &child_dst, sanitized.as_bytes())
+                    .with_context(|| format!("archive sanitized {}", child_src.display()))?;
+            } else {
+                tar.append_path_with_name(&child_src, &child_dst)
+                    .with_context(|| format!("archive file {}", child_src.display()))?;
+            }
         }
     }
     Ok(())
+}
+
+/// Strip credential-bearing directives (`extraHeader`, `credential.*`, `http.*`, `sshCommand`)
+/// and userinfo (`user:pass@` / `token@`) from remote URLs in `.git/config` before copying a
+/// repository's `.git` directory into a sandbox.
+fn sanitize_git_config(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_credential_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header_lower = trimmed.to_ascii_lowercase();
+            in_credential_section = header_lower.starts_with("[credential")
+                || header_lower.starts_with("[http ")
+                || header_lower == "[http]";
+            if !in_credential_section {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_credential_section {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let key_lower = key.trim().to_ascii_lowercase();
+            if key_lower.contains("extraheader")
+                || key_lower.contains("credential")
+                || key_lower.contains("password")
+                || key_lower.contains("token")
+                || key_lower.contains("sshcommand")
+            {
+                continue;
+            }
+            if key_lower == "url" || key_lower == "pushurl" || key_lower == "insteadof" {
+                let cleaned_val = strip_url_userinfo(val.trim());
+                let indent_len = line.len() - line.trim_start().len();
+                out.push_str(&line[..indent_len]);
+                out.push_str(key.trim());
+                out.push_str(" = ");
+                out.push_str(&cleaned_val);
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Remove `userinfo@` from `scheme://userinfo@host/...` URLs while preserving `git@host:repo`
+/// SSH remotes and plain HTTPS URLs.
+fn strip_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_scheme = &url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if let Some(at_pos) = authority.rfind('@') {
+        let mut cleaned = String::with_capacity(url.len());
+        cleaned.push_str(&url[..scheme_end + 3]);
+        cleaned.push_str(&after_scheme[at_pos + 1..]);
+        cleaned
+    } else {
+        url.to_string()
+    }
 }
 
 /// Recursively archive `src_dir` into `tar` under `dst_prefix` for explicit `cp`, refusing
