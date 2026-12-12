@@ -708,6 +708,75 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Persistence mode for a sandbox.
+///
+/// Collapses `(persistent, persist_processes)` into a single enum so impossible
+/// combinations (such as `persistent: false` with `persist_processes: true`) are
+/// unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceMode {
+    /// Ephemeral sandbox removed on stop.
+    Ephemeral,
+    /// Disk-persistent sandbox (`persistent: true`, cold-booted on resume).
+    Disk,
+    /// Process-persistent sandbox (`persistent: "processes"`, live RAM checkpoint on stop).
+    Processes,
+}
+
+impl PersistenceMode {
+    /// Construct a persistence mode from `(persistent, persist_processes)` booleans.
+    #[must_use]
+    pub const fn from_flags(persistent: bool, persist_processes: bool) -> Self {
+        if persist_processes {
+            Self::Processes
+        } else if persistent {
+            Self::Disk
+        } else {
+            Self::Ephemeral
+        }
+    }
+
+    /// Convert to `(persistent, persist_processes)` booleans.
+    #[must_use]
+    pub const fn to_flags(self) -> (bool, bool) {
+        match self {
+            Self::Ephemeral => (false, false),
+            Self::Disk => (true, false),
+            Self::Processes => (true, true),
+        }
+    }
+}
+
+/// Request to fork an existing sandbox into a new independent sandbox.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ForkSandboxRequest {
+    /// Optional caller-provided sandbox identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<SandboxId>,
+    /// Optional human-readable name, unique among live sandboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional persistence mode override (`None` inherits the source's persistence mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<PersistenceMode>,
+    /// Optional runtime resources override (`None` inherits the source's resources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<SandboxResources>,
+    /// Optional exposed routes override (`None` inherits the source's route specs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<CreateSandboxRouteRequest>>,
+    /// Optional labels/tags override (`None` inherits the source's labels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeMap<String, String>>,
+    /// Optional outbound network policy (`None` defaults to fail-closed `NetworkPolicy::deny_all()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<NetworkPolicy>,
+    /// Optional timeout override in milliseconds (`None` inherits the source's timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
 /// Request to create a sandbox.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxRequest {

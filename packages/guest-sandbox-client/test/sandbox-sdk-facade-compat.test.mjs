@@ -243,15 +243,35 @@ test(
         (error) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
+      // Sandbox.fork() clones the sandbox into an independent running sandbox.
+      const forked = await Sandbox.fork({
+        ...sdkOptions,
+        sourceSandbox: loaded.name,
+        name: "sdk-forked-box",
+      });
+      assert.equal(forked.name, "sdk-forked-box");
+      assert.equal(forked.status, "running");
+      const forkedFile = await forked.readFileToBuffer({ path: "hello.txt" });
+      assert.equal(forkedFile?.toString("utf8"), "hello from sdk 5.x\n");
+      await forked.writeFiles([
+        { path: "hello.txt", content: Buffer.from("mutated in fork\n") },
+      ]);
+      const sourceFile = await stoppedHandle.readFileToBuffer({
+        path: "hello.txt",
+      });
+      assert.equal(sourceFile?.toString("utf8"), "hello from sdk 5.x\n");
       await assert.rejects(
         () =>
           Sandbox.fork({
             ...sdkOptions,
             sourceSandbox: loaded.name,
+            image: "my-team/custom-image:v1",
           }),
         (error) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
+      await forked.delete();
+
       await assert.rejects(
         () => stoppedHandle.openInteractive(),
         (error) =>

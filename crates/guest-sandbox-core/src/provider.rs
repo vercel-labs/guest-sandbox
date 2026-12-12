@@ -5,15 +5,15 @@ use crate::{
     resolve_sandbox_reference, validate_file_path, validate_service_registration_specs, CommandId,
     CommandInfo, CommandOutput, CommandStatus, CommandWait, CreateCommandRequest,
     CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, FileWrite, GuestSandboxNetworkDiagnostics, ListSandboxesRequest,
-    ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy,
-    NetworkPolicyMode, ReadFileRequest, ReadFileResponse, RedactedNetworkPolicy,
-    RedactedNetworkPolicyMode, SandboxArchitecture, SandboxCapabilities, SandboxError,
-    SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute, SandboxRouteProtocol,
-    SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest,
-    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus, UpdateRoutesRequest,
-    UpdateSandboxRequest, UpdateTimeoutRequest, WriteFilesRequest, WriteFilesResponse,
-    MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
+    ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest, GuestSandboxNetworkDiagnostics,
+    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    NetworkPolicy, NetworkPolicyMode, PersistenceMode, ReadFileRequest, ReadFileResponse,
+    RedactedNetworkPolicy, RedactedNetworkPolicyMode, SandboxArchitecture, SandboxCapabilities,
+    SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
+    SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
+    UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest, WriteFilesRequest,
+    WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -47,6 +47,15 @@ pub trait SandboxProvider: Send + Sync + 'static {
 
     /// Create a new sandbox.
     fn create_sandbox(&self, request: CreateSandboxRequest) -> ProviderFuture<'_, SandboxInfo>;
+
+    /// Fork an existing sandbox (`Running` or `Stopped`) into a new independent sandbox.
+    fn fork_sandbox(
+        &self,
+        _source_id: SandboxId,
+        _request: ForkSandboxRequest,
+    ) -> ProviderFuture<'_, SandboxInfo> {
+        provider_future(Err(SandboxError::unsupported("sandbox_fork")))
+    }
 
     /// Get current sandbox information.
     fn get_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo>;
@@ -402,6 +411,106 @@ impl SandboxProvider for InMemorySandboxProvider {
                     info: info.clone(),
                     commands: BTreeMap::new(),
                     files: BTreeMap::new(),
+                    scb_proxy: Some(scb_proxy),
+                    scb_dialer: Some(scb_dialer),
+                },
+            );
+            Ok(info)
+        });
+        provider_future(result)
+    }
+
+    fn fork_sandbox(
+        &self,
+        source_id: SandboxId,
+        request: ForkSandboxRequest,
+    ) -> ProviderFuture<'_, SandboxInfo> {
+        if matches!(request.persistence, Some(PersistenceMode::Processes)) {
+            return provider_future(Err(SandboxError::unsupported("persistent_processes")));
+        }
+        if let Err(error) = check_create_network_policy(request.network_policy.as_ref()) {
+            return provider_future(Err(error));
+        }
+        let result = self.with_state(|state| {
+            let source = state
+                .sandboxes
+                .get(&source_id)
+                .ok_or(SandboxError::SandboxNotFound {
+                    sandbox_id: source_id,
+                })?;
+            if !matches!(
+                source.info.status,
+                SandboxStatus::Running | SandboxStatus::Stopped
+            ) {
+                return Err(SandboxError::invalid_request(format!(
+                    "cannot fork sandbox {source_id} in status {:?}",
+                    source.info.status
+                )));
+            }
+            let (persistent, persist_processes) = match request.persistence {
+                Some(mode) => mode.to_flags(),
+                None => (source.info.persistent, source.info.persist_processes),
+            };
+            if persist_processes {
+                return Err(SandboxError::unsupported("persistent_processes"));
+            }
+            let (requested_id, name) =
+                normalize_sandbox_identity(request.id, request.name.as_deref())?;
+            let fork_id = requested_id.unwrap_or_default();
+            if state.sandboxes.contains_key(&fork_id) {
+                return Err(SandboxError::conflict(format!(
+                    "sandbox already exists: {fork_id}"
+                )));
+            }
+            if let Some(name) = name.as_deref() {
+                if state.name_index.contains_key(name) {
+                    return Err(SandboxError::conflict(format!(
+                        "sandbox name already exists: {name}"
+                    )));
+                }
+            }
+
+            let timeout_ms = request.timeout_ms.or(source.info.timeout_ms);
+            let now = now_unix_ms();
+            let routes = match request.routes {
+                Some(routes) => routes.into_iter().map(route_from_create_request).collect(),
+                None => source.info.routes.clone(),
+            };
+            let cloned_files = source.files.clone();
+            let effective_policy = request
+                .network_policy
+                .unwrap_or_else(NetworkPolicy::deny_all);
+            let dial_policy = network_policy_to_dial_policy(&effective_policy)?;
+            let mut info = SandboxInfo {
+                id: fork_id,
+                name: name.clone(),
+                persistent,
+                persist_processes: false,
+                labels: request.labels.unwrap_or_else(|| source.info.labels.clone()),
+                resources: request.resources.unwrap_or(source.info.resources),
+                status: SandboxStatus::Created,
+                status_updated_at_unix_ms: now,
+                architecture: source.info.architecture,
+                image: source.info.image.clone(),
+                default_cwd: source.info.default_cwd.clone(),
+                routes,
+                created_at_unix_ms: now,
+                expires_at_unix_ms: timeout_ms.map(|timeout| now.saturating_add(timeout)),
+                timeout_ms,
+                network_policy: Some(effective_policy.redacted()),
+            };
+            let (scb_proxy, scb_dialer) = self.build_scb_proxy(dial_policy)?;
+            transition_status(&mut info, SandboxStatus::Starting, now)?;
+            transition_status(&mut info, SandboxStatus::Running, now)?;
+            if let Some(name) = name {
+                state.name_index.insert(name, fork_id);
+            }
+            state.sandboxes.insert(
+                fork_id,
+                SandboxRecord {
+                    info: info.clone(),
+                    commands: BTreeMap::new(),
+                    files: cloned_files,
                     scb_proxy: Some(scb_proxy),
                     scb_dialer: Some(scb_dialer),
                 },

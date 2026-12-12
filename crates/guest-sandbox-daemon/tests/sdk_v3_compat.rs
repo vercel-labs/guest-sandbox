@@ -403,7 +403,17 @@ async fn unsupported_5x_endpoints_and_patch_fields_fail_closed_with_501() {
         (
             "POST",
             "/v2/sandboxes/unsupported-box/fork".to_string(),
-            Some(json!({})),
+            Some(json!({ "image": "vercel/sandbox/ubuntu" })),
+        ),
+        (
+            "POST",
+            "/v2/sandboxes/unsupported-box/fork".to_string(),
+            Some(json!({ "region": "iad1" })),
+        ),
+        (
+            "POST",
+            "/v2/sandboxes/unsupported-box/fork".to_string(),
+            Some(json!({ "env": { "FOO": "bar" } })),
         ),
         (
             "POST",
@@ -1081,4 +1091,134 @@ async fn v3_create_persistent_processes_succeeds_when_provider_supports_it() {
     let fetched = json_body(send(&app, "GET", "/v2/sandboxes/proc-persist-box", None).await).await;
     assert_eq!(fetched["sandbox"]["persistent"], json!(true));
     assert_eq!(fetched["sandbox"]["persistenceMode"], json!("processes"));
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn fork_sandbox_clones_files_defaults_to_deny_all_and_supports_stopped_source() {
+    let app = app();
+    let created = json_body(
+        send(
+            &app,
+            "POST",
+            "/v3/sandboxes",
+            Some(json!({
+                "name": "fork-src",
+                "persistent": true,
+                "tags": { "env": "dev" },
+                "networkPolicy": { "mode": "allow-all" },
+            })),
+        )
+        .await,
+    )
+    .await;
+    let source_id = created["session"]["id"].as_str().unwrap().to_string();
+
+    // Seed a file into the source sandbox.
+    let mut gz_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        let payload = b"from-source\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "note.txt", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let write_req = Request::builder()
+        .method("POST")
+        .uri(format!("/v2/sandboxes/sessions/{source_id}/fs/write"))
+        .header("content-type", "application/gzip")
+        .body(Body::from(gz_bytes))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(write_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // Fork while source is Running: inherits tags/persistence, defaults networkPolicy to deny-all.
+    let fork1_resp = send(
+        &app,
+        "POST",
+        "/v2/sandboxes/fork-src/fork",
+        Some(json!({ "name": "fork-live" })),
+    )
+    .await;
+    assert_eq!(fork1_resp.status(), StatusCode::CREATED);
+    let fork1 = json_body(fork1_resp).await;
+    assert_eq!(fork1["sandbox"]["name"], "fork-live");
+    assert_eq!(fork1["sandbox"]["persistent"], true);
+    assert_eq!(fork1["sandbox"]["tags"], json!({ "env": "dev" }));
+    assert_eq!(fork1["sandbox"]["networkPolicy"]["mode"], "deny-all");
+    let fork1_id = fork1["session"]["id"].as_str().unwrap().to_string();
+
+    // Verify file content was cloned into fork1.
+    let read_fork1 = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{fork1_id}/fs/read"),
+        Some(json!({ "path": "/note.txt" })),
+    )
+    .await;
+    assert_eq!(read_fork1.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(read_fork1.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(&body_bytes[..], b"from-source\n");
+
+    // Stop the persistent source and fork it while Stopped.
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{source_id}/stop"),
+            Some(json!({})),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let fork2_resp = send(
+        &app,
+        "POST",
+        "/v2/sandboxes/fork-src/fork",
+        Some(json!({ "name": "fork-from-stopped", "persistent": false })),
+    )
+    .await;
+    assert_eq!(fork2_resp.status(), StatusCode::CREATED);
+    let fork2 = json_body(fork2_resp).await;
+    assert_eq!(fork2["sandbox"]["name"], "fork-from-stopped");
+    assert_eq!(fork2["sandbox"]["persistent"], false);
+    assert_eq!(fork2["session"]["status"], "running");
+    let fork2_id = fork2["session"]["id"].as_str().unwrap().to_string();
+    let read_fork2 = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{fork2_id}/fs/read"),
+        Some(json!({ "path": "/note.txt" })),
+    )
+    .await;
+    assert_eq!(read_fork2.status(), StatusCode::OK);
+    let body2 = axum::body::to_bytes(read_fork2.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(&body2[..], b"from-source\n");
+
+    // UUID-shaped fork name preserves the requested UUID as the fork's identity.
+    let explicit_uuid = "11111111-2222-4333-8444-555555555555";
+    let fork3_resp = send(
+        &app,
+        "POST",
+        "/v2/sandboxes/fork-src/fork",
+        Some(json!({ "name": explicit_uuid })),
+    )
+    .await;
+    assert_eq!(fork3_resp.status(), StatusCode::CREATED);
+    let fork3 = json_body(fork3_resp).await;
+    assert_eq!(fork3["session"]["id"], explicit_uuid);
+    assert_eq!(fork3["sandbox"]["name"], explicit_uuid);
 }
