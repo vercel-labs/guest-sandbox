@@ -32,8 +32,7 @@ use crate::{
     SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxProvider,
     SandboxResources, SandboxResult, SandboxRoute, SandboxServiceBinding, SandboxStatus,
     SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, StartPtyRequest, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
-    WriteFilesRequest, WriteFilesResponse,
+    SnapshotInfo, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
 };
 use std::{
     path::PathBuf,
@@ -1562,30 +1561,6 @@ impl ManagedSandboxProvider {
         first_error.map_or(Ok(infos), Err)
     }
 
-    fn reset_sandboxes_sync(&self) -> SandboxResult<Vec<SandboxInfo>> {
-        let sandbox_ids = {
-            let state = self.lock_state()?;
-            state.sandboxes.keys().copied().collect::<Vec<_>>()
-        };
-        let mut stopped = Vec::with_capacity(sandbox_ids.len());
-        let mut first_error = None;
-        for sandbox_id in sandbox_ids {
-            match self.delete_sandbox_sync(sandbox_id) {
-                Ok(sandbox) => stopped.push(sandbox),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            Err(error)
-        } else {
-            Ok(stopped)
-        }
-    }
-
     /// Check the sandbox is running and its network healthy. Callers outside the op lock use this.
     pub(crate) fn ensure_running(&self, sandbox_id: SandboxId) -> SandboxResult<Fence> {
         let (fence, network) = self.running_network(sandbox_id)?;
@@ -2065,11 +2040,6 @@ impl SandboxProvider for ManagedSandboxProvider {
         blocking_provider_future(move || provider.delete_sandbox_sync(sandbox_id))
     }
 
-    fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        let provider = self.clone();
-        blocking_provider_future(move || provider.reset_sandboxes_sync())
-    }
-
     fn create_command(
         &self,
         sandbox_id: SandboxId,
@@ -2106,14 +2076,6 @@ impl SandboxProvider for ManagedSandboxProvider {
                     provider.fenced_control_failure(fence, "guest command readback", error)
                 })
         })
-    }
-
-    fn cancel_command(
-        &self,
-        sandbox_id: SandboxId,
-        command_id: CommandId,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        self.signal_command(sandbox_id, command_id, 15)
     }
 
     fn signal_command(
@@ -2173,26 +2135,6 @@ impl SandboxProvider for ManagedSandboxProvider {
         })
     }
 
-    fn update_routes(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateRoutesRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        let provider = self.clone();
-        blocking_provider_future(move || provider.update_routes_sync(sandbox_id, request.routes))
-    }
-
-    fn update_timeout(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        let provider = self.clone();
-        blocking_provider_future(move || {
-            provider.update_timeout_sync(sandbox_id, request.timeout_ms)
-        })
-    }
-
     fn update_sandbox(
         &self,
         sandbox_id: SandboxId,
@@ -2229,19 +2171,6 @@ impl SandboxProvider for ManagedSandboxProvider {
         sandbox_id: SandboxId,
     ) -> ProviderFuture<'_, Vec<SandboxServiceBinding>> {
         provider_future(self.get_sandbox_services_sync(sandbox_id))
-    }
-
-    fn egress_ca_keypair_path(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, Option<PathBuf>> {
-        let result = (|| {
-            let state = self.lock_state()?;
-            let record = state.record(sandbox_id)?;
-            Ok(record
-                .network
-                .as_ref()
-                .and_then(NetworkHandle::egress_ca_keypair_path)
-                .map(std::path::Path::to_path_buf))
-        })();
-        provider_future(result)
     }
 
     fn embedded_scb_proxy(

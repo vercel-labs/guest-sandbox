@@ -2014,8 +2014,17 @@ async fn decode_sdk_file_write_body(body: Body, cwd: &str) -> Result<Vec<FileWri
         .map_err(|error| {
             SandboxError::invalid_request(format!("failed to read file write body: {error}"))
         })?;
+    let cwd = cwd.to_string();
+    tokio::task::spawn_blocking(move || decode_sdk_file_write_archive(bytes.as_ref(), &cwd))
+        .await
+        .map_err(|error| {
+            SandboxError::provider(format!("file write archive decode task failed: {error}"))
+        })?
+}
+
+fn decode_sdk_file_write_archive(bytes: &[u8], cwd: &str) -> Result<Vec<FileWrite>, DaemonError> {
     let decoder = CappedReader::new(
-        GzDecoder::new(bytes.as_ref()),
+        GzDecoder::new(bytes),
         SDK_FILE_WRITE_UNCOMPRESSED_LIMIT_BYTES,
     );
     let mut archive = tar::Archive::new(decoder);

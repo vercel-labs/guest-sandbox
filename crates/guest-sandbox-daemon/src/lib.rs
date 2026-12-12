@@ -29,7 +29,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use guest_sandbox_core::runtime::{canonicalize_normalized, check_legacy_vfkit_env, rename_atomic};
+use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
 #[cfg(target_os = "macos")]
 use guest_sandbox_core::SandboxArchitecture;
 use guest_sandbox_core::{
@@ -387,7 +387,6 @@ pub async fn run<F>(config: DaemonConfig, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let explicit_image = config
         .image
         .map(|path| canonicalize_normalized(&path).context("resolve base disk image"))
@@ -1482,8 +1481,10 @@ fn schedule_expiry(state: DaemonState, id: SandboxId, expires: Option<u64>) {
                     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
                 });
             if expires > now {
-                tokio::time::sleep(Duration::from_millis(expires - now)).await;
-                continue;
+                tokio::select! {
+                    () = state.shutdown_token.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(expires - now)) => continue,
+                }
             }
             match state.stop_sandbox(id).await {
                 Ok(_)
@@ -1501,7 +1502,10 @@ fn schedule_expiry(state: DaemonState, id: SandboxId, expires: Option<u64>) {
                         %error,
                         "deadline stop failed; retaining cleanup ownership"
                     );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::select! {
+                        () = state.shutdown_token.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
                 }
             }
         }
@@ -3037,7 +3041,7 @@ mod tests {
             stop_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
             get_command(sandbox_id: SandboxId, command_id: CommandId, wait: CommandWait) -> CommandInfo;
-            cancel_command(sandbox_id: SandboxId, command_id: CommandId) -> CommandInfo;
+            signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;
             write_files(sandbox_id: SandboxId, request: WriteFilesRequest) -> WriteFilesResponse;
             extend_timeout(sandbox_id: SandboxId, request: ExtendSandboxTimeoutRequest) -> SandboxTimeoutInfo;
             set_network_policy(sandbox_id: SandboxId, request: SetNetworkPolicyRequest) -> ();
@@ -3081,7 +3085,7 @@ mod tests {
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
             get_command(sandbox_id: SandboxId, command_id: CommandId, wait: CommandWait) -> CommandInfo;
-            cancel_command(sandbox_id: SandboxId, command_id: CommandId) -> CommandInfo;
+            signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;
             extend_timeout(sandbox_id: SandboxId, request: ExtendSandboxTimeoutRequest) -> SandboxTimeoutInfo;
             set_network_policy(sandbox_id: SandboxId, request: SetNetworkPolicyRequest) -> ();
             create_snapshot(sandbox_id: SandboxId, request: CreateSnapshotRequest) -> SnapshotInfo;
@@ -3122,7 +3126,7 @@ mod tests {
             create_sandbox(request: CreateSandboxRequest) -> SandboxInfo;
             get_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
-            cancel_command(sandbox_id: SandboxId, command_id: CommandId) -> CommandInfo;
+            signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;
             write_files(sandbox_id: SandboxId, request: WriteFilesRequest) -> WriteFilesResponse;
             extend_timeout(sandbox_id: SandboxId, request: ExtendSandboxTimeoutRequest) -> SandboxTimeoutInfo;
             set_network_policy(sandbox_id: SandboxId, request: SetNetworkPolicyRequest) -> ();
@@ -3230,7 +3234,7 @@ mod tests {
             capabilities() -> SandboxCapabilities;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
-            cancel_command(sandbox_id: SandboxId, command_id: CommandId) -> CommandInfo;
+            signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;
             write_files(sandbox_id: SandboxId, request: WriteFilesRequest) -> WriteFilesResponse;
             extend_timeout(sandbox_id: SandboxId, request: ExtendSandboxTimeoutRequest) -> SandboxTimeoutInfo;
             set_network_policy(sandbox_id: SandboxId, request: SetNetworkPolicyRequest) -> ();

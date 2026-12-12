@@ -29,9 +29,6 @@ use uuid::Uuid;
 const MAX_FILES_PER_WRITE: usize = 4096;
 const MAX_READ_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_READ_FILE_BASE64_CHARS: usize = MAX_READ_FILE_BYTES / 3 * 4 + 4;
-const AGENT_IDEMPOTENT_RUN_COMMAND_PROTOCOL_VERSION: u16 = 1;
-const AGENT_RUN_COMMAND_TIMEOUT_PROTOCOL_VERSION: u16 = 2;
-const AGENT_READ_FILE_PROTOCOL_VERSION: u16 = 2;
 const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const AGENT_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const AGENT_CONTROL_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -918,10 +915,7 @@ impl SandboxAgent for ProtocolAgent {
         sandbox_id: SandboxId,
         certificate: String,
     ) -> AgentResult<Option<EgressTrustPaths>> {
-        let identity = self.command_dispatch_identity(sandbox_id, None)?;
-        if identity.protocol_version < BROKER_TRUST_PROTOCOL_VERSION {
-            return Err(SandboxError::unsupported("broker_trust").into());
-        }
+        let identity = self.command_dispatch_identity(sandbox_id)?;
         let response = self.send_with_timeout(
             sandbox_id,
             AgentRequest::InstallTrust {
@@ -1078,7 +1072,7 @@ impl SandboxAgent for ProtocolAgent {
         let detached = request.detached;
         let timeout_ms = request.timeout_ms;
         let command_id = CommandId::new();
-        let identity = self.command_dispatch_identity(sandbox_id, timeout_ms)?;
+        let identity = self.command_dispatch_identity(sandbox_id)?;
         let run_request = AgentRequest::RunCommand {
             cmd_id: Some(command_id.to_string()),
             expected_instance_id: Some(identity.instance_id),
@@ -1275,12 +1269,6 @@ impl SandboxAgent for ProtocolAgent {
                 code: Some(AgentErrorCode::CommandStateLost),
                 message,
             } => Err(run_command_state_loss(true, message)),
-            AgentResponse::Error {
-                code: None,
-                message,
-            } if message.contains("unknown command") => {
-                Err(self.agent_command_not_found_error(sandbox_id, command_id))
-            }
             AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
             response => Err(unexpected_agent_response(&response).into()),
         }
@@ -1322,16 +1310,6 @@ impl SandboxAgent for ProtocolAgent {
         sandbox_id: SandboxId,
         request: ReadFileRequest,
     ) -> AgentResult<ReadFileResponse> {
-        let identity = self.client(sandbox_id)?.socket.expected_identity()?;
-        let supports_read_file = identity
-            .is_some_and(|identity| identity.protocol_version >= AGENT_READ_FILE_PROTOCOL_VERSION);
-        if !supports_read_file {
-            return Err(SandboxError::Unsupported {
-                operation: "file_read".to_string(),
-            }
-            .into());
-        }
-
         let path = request.path;
         let response = self.send(sandbox_id, AgentRequest::ReadFile { path: path.clone() })?;
 
@@ -1624,14 +1602,6 @@ impl ProtocolAgent {
                 code: Some(AgentErrorCode::CommandStateLost),
                 message,
             } => Err(run_command_state_loss(true, message)),
-            AgentResponse::Error {
-                code: None,
-                message,
-            } if message.contains("unknown command") => Err(self.command_not_found_error_for_wait(
-                sandbox_id,
-                requested_command_id,
-                bounded_wait,
-            )),
             AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
             response => Err(unexpected_agent_response(&response).into()),
         }
@@ -1655,42 +1625,16 @@ impl ProtocolAgent {
         }
     }
 
-    fn command_dispatch_identity(
-        &self,
-        sandbox_id: SandboxId,
-        timeout_ms: Option<u64>,
-    ) -> AgentResult<AgentIdentity> {
-        let identity = self
-            .client(sandbox_id)?
+    fn command_dispatch_identity(&self, sandbox_id: SandboxId) -> AgentResult<AgentIdentity> {
+        self.client(sandbox_id)?
             .socket
             .expected_identity()?
             .ok_or_else(|| {
                 run_command_state_loss(
                     false,
-                    "guest agent did not advertise the idempotent RunCommand protocol",
+                    "guest agent did not advertise a supported protocol identity",
                 )
-            })?;
-        if identity.protocol_version < AGENT_IDEMPOTENT_RUN_COMMAND_PROTOCOL_VERSION {
-            return Err(run_command_state_loss(
-                false,
-                format!(
-                    "guest-agent protocol version {} cannot provide RunCommand idempotency; version {AGENT_IDEMPOTENT_RUN_COMMAND_PROTOCOL_VERSION} is required",
-                    identity.protocol_version
-                ),
-            ));
-        }
-        if timeout_ms.is_some()
-            && identity.protocol_version < AGENT_RUN_COMMAND_TIMEOUT_PROTOCOL_VERSION
-        {
-            return Err(SandboxError::Unsupported {
-                operation: format!(
-                    "RunCommand timeout_ms requires guest-agent protocol version {AGENT_RUN_COMMAND_TIMEOUT_PROTOCOL_VERSION}; guest reports version {}",
-                    identity.protocol_version
-                ),
-            }
-            .into());
-        }
-        Ok(identity)
+            })
     }
 
     fn dispatch_run_command(
@@ -2649,17 +2593,13 @@ fn log_command_output_lengths(operation: &str, cmd_id: &str, stdout: &str, stder
 }
 
 fn agent_response_is_command_not_found(response: &AgentResponse) -> bool {
-    match response {
+    matches!(
+        response,
         AgentResponse::Error {
             code: Some(AgentErrorCode::CommandNotFound),
             ..
-        } => true,
-        AgentResponse::Error {
-            code: None,
-            message,
-        } => message.contains("unknown command"),
-        _ => false,
-    }
+        }
+    )
 }
 
 fn classify_run_command_response(
@@ -2749,7 +2689,7 @@ fn agent_file_entry_from_contract(file: FileWrite) -> SandboxResult<AgentFileEnt
 
 fn wait_until_ready(socket: AgentSocketHandle) -> SandboxResult<Option<AgentIdentity>> {
     let socket_path = socket.socket_path().display().to_string();
-    block_on_agent_io("Ping", AGENT_RUNTIME_RECV_TIMEOUT, async move {
+    let identity = block_on_agent_io("Ping", AGENT_RUNTIME_RECV_TIMEOUT, async move {
         let mut last_error = None;
         for _ in 0..600 {
             match send_agent_request(socket.clone(), AgentRequest::Ping, AGENT_CONTROL_IO_TIMEOUT)
@@ -2776,7 +2716,16 @@ fn wait_until_ready(socket: AgentSocketHandle) -> SandboxResult<Option<AgentIden
             ),
         ))
     })
-    .map_err(|error| SandboxError::provider(error.to_string()))
+    .map_err(|error| SandboxError::provider(error.to_string()))?;
+
+    let observed_version = identity.as_ref().map_or(0, |id| id.protocol_version);
+    if observed_version < BROKER_TRUST_PROTOCOL_VERSION {
+        return Err(SandboxError::provider(format!(
+            "guest-agent protocol v{observed_version} is unsupported (minimum required: v{BROKER_TRUST_PROTOCOL_VERSION}); run `guest-sandbox runtime pull --force` to update the initrd"
+        )));
+    }
+
+    Ok(identity)
 }
 
 fn unexpected_agent_response(response: &AgentResponse) -> SandboxError {
@@ -3133,8 +3082,7 @@ mod unix_tests {
         send_agent_request, send_agent_request_once_with_admission_timeout,
         send_agent_request_with_wait_deadline, AgentControlError, AgentControlFailure, AgentHealth,
         AgentIoWorker, AgentOperationError, AgentSocketEndpoint, AgentSocketHandle,
-        AgentSocketProtocol, ProtocolAgent, ProtocolClient, SandboxAgent,
-        AGENT_READ_FILE_PROTOCOL_VERSION, MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX,
+        AgentSocketProtocol, ProtocolAgent, SandboxAgent, MAX_ACTIVE_AGENT_TRANSPORTS_PER_SANDBOX,
         MAX_READ_FILE_BYTES,
     };
     use crate::{
@@ -3144,7 +3092,7 @@ mod unix_tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use guest_sandbox_protocol::{
         read_frame, write_frame, AgentErrorCode, AgentIdentity, AgentRequest, AgentResponse,
-        AGENT_PROTOCOL_VERSION,
+        AGENT_PROTOCOL_VERSION, BROKER_TRUST_PROTOCOL_VERSION,
     };
     use std::{
         path::PathBuf,
@@ -3431,25 +3379,11 @@ mod unix_tests {
     }
 
     fn read_capable_identity() -> AgentIdentity {
-        identity("read-agent", AGENT_READ_FILE_PROTOCOL_VERSION)
+        identity("read-agent", BROKER_TRUST_PROTOCOL_VERSION)
     }
 
     fn fixed_reply(response: AgentResponse) -> MockReply {
         Box::new(move |_| response)
-    }
-
-    /// Builds an agent whose sandbox socket is never dialed, so only the expected identity is checked.
-    fn agent_with_expected_identity(expected: AgentIdentity) -> (ProtocolAgent, SandboxId) {
-        let agent = ProtocolAgent::default();
-        let sandbox_id = SandboxId::new();
-        let socket = AgentSocketHandle::new(PathBuf::from("/does-not-exist"));
-        socket.set_expected_identity(Some(expected)).unwrap();
-        agent
-            .clients
-            .lock()
-            .unwrap()
-            .insert(sandbox_id, ProtocolClient { socket });
-        (agent, sandbox_id)
     }
 
     /// Spawns a mock guest and registers an agent client pointing at its socket.
@@ -3551,146 +3485,20 @@ mod unix_tests {
     }
 
     #[test]
-    fn untimed_run_command_still_dispatches_to_v1_guest() {
-        let legacy = AgentIdentity {
-            instance_id: "legacy-agent".to_string(),
-            started_at_unix_ms: 1,
-            protocol_version: 1,
-        };
-        let reply: MockReply = Box::new(|request: &AgentRequest| match request {
-            AgentRequest::RunCommand {
-                cmd_id: Some(cmd_id),
-                ..
-            } => AgentResponse::CommandStarted {
-                cmd_id: cmd_id.clone(),
-            },
-            request => panic!("expected RunCommand, got {request:?}"),
-        });
-        let (agent, sandbox_id, guest) = agent_with_mock_guest(legacy, vec![reply]);
-
-        let command = agent
-            .create_command(
-                sandbox_id,
-                CreateCommandRequest {
-                    argv: vec!["true".to_string()],
-                    detached: true,
-                    ..CreateCommandRequest::default()
-                },
-                123,
-            )
-            .unwrap();
-
-        assert_eq!(command.status, CommandStatus::Running);
-        let requests = guest.finish();
-        assert!(matches!(
-            requests.as_slice(),
-            [AgentRequest::RunCommand {
-                timeout_ms: None,
-                detached: Some(true),
-                expected_instance_id: Some(instance_id),
-                ..
-            }] if instance_id.as_str() == "legacy-agent"
-        ));
-    }
-
-    #[test]
-    fn run_command_timeout_requires_protocol_v2_before_dispatch() {
-        let (agent, sandbox_id) = agent_with_expected_identity(identity("v1-agent", 1));
-
-        let result = agent.create_command(
-            sandbox_id,
-            CreateCommandRequest {
-                argv: vec!["true".to_string()],
-                detached: true,
-                timeout_ms: Some(1_000),
-                ..CreateCommandRequest::default()
-            },
-            123,
-        );
-
-        assert!(matches!(
-            result,
-            Err(AgentOperationError::Operation(
-                SandboxError::Unsupported { .. }
-            ))
-        ));
-    }
-
-    #[test]
-    fn read_file_requires_protocol_v2_before_dispatch() {
-        let (agent, sandbox_id) = agent_with_expected_identity(identity("v1-agent", 1));
-
-        let result = agent.read_file(
-            sandbox_id,
-            ReadFileRequest {
-                path: "/etc/hostname".to_string(),
-            },
-        );
-
-        assert!(matches!(
-            result,
-            Err(AgentOperationError::Operation(
-                SandboxError::Unsupported { .. }
-            ))
-        ));
-    }
-
-    #[test]
-    fn run_command_requires_the_idempotent_guest_protocol() {
-        let (agent, sandbox_id) = agent_with_expected_identity(identity("legacy-agent", 0));
-
-        let result = agent.create_command(
-            sandbox_id,
-            CreateCommandRequest {
-                argv: vec!["true".to_string()],
-                detached: true,
-                ..CreateCommandRequest::default()
-            },
-            123,
-        );
-        assert!(matches!(
-            result,
-            Err(AgentOperationError::Control(AgentControlError {
-                failure: AgentControlFailure::StateLost,
-                request_accepted: false,
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn version_one_guests_keep_commands_but_cannot_silently_ignore_deadlines() {
-        let sandbox_id = SandboxId::new();
+    fn register_rejects_guest_agent_below_minimum_protocol_version() {
+        let guest = spawn_mock_guest(identity("legacy-agent", 3), vec![]);
         let agent = ProtocolAgent::default();
-        let socket = AgentSocketHandle::new(PathBuf::from("/tmp/unused-deadline-test.sock"));
-        socket
-            .set_expected_identity(Some(AgentIdentity {
-                instance_id: "v1".into(),
-                started_at_unix_ms: 1,
-                protocol_version: 1,
-            }))
-            .unwrap();
-        agent
-            .clients
-            .lock()
-            .unwrap()
-            .insert(sandbox_id, ProtocolClient { socket });
-        assert!(agent.command_dispatch_identity(sandbox_id, None).is_ok());
-        let result = agent.create_command(
-            sandbox_id,
-            CreateCommandRequest {
-                argv: vec!["true".into()],
-                timeout_ms: Some(100),
-                ..CreateCommandRequest::default()
-            },
-            123,
+        let sandbox_id = SandboxId::new();
+
+        let Err(error) = agent.register_protocol_client(sandbox_id, guest.socket_path.clone())
+        else {
+            panic!("protocol v3 guest must be rejected at registration");
+        };
+        assert!(
+            error.to_string().contains("protocol v3 is unsupported"),
+            "unexpected error: {error}"
         );
-        assert!(matches!(
-            result,
-            Err(AgentOperationError::Operation(
-                SandboxError::Unsupported { .. }
-            ))
-        ));
+        guest.finish();
     }
 
     #[test]
@@ -4636,9 +4444,14 @@ mod unix_tests {
                 let mut stream = listener.accept().await.unwrap();
                 let ping: AgentRequest = read_frame(&mut stream).await.unwrap();
                 assert_eq!(ping, AgentRequest::Ping);
-                write_frame(&mut stream, &AgentResponse::Pong { identity: None })
-                    .await
-                    .unwrap();
+                write_frame(
+                    &mut stream,
+                    &AgentResponse::Pong {
+                        identity: Some(read_capable_identity()),
+                    },
+                )
+                .await
+                .unwrap();
                 // 2. SetClock request
                 let mut stream = listener.accept().await.unwrap();
                 let req: AgentRequest = read_frame(&mut stream).await.unwrap();
@@ -4802,7 +4615,7 @@ mod unix_tests {
                             identity: Some(AgentIdentity {
                                 instance_id: "vsock-boot-1".to_string(),
                                 started_at_unix_ms: 42,
-                                protocol_version: 2,
+                                protocol_version: BROKER_TRUST_PROTOCOL_VERSION,
                             }),
                         },
                     )

@@ -12,9 +12,8 @@ use crate::{
     SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
     SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
     SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
-    StartPtyRequest, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
-    WriteFilesRequest, WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS,
-    SANDBOX_SERVICE_GUEST_PORT,
+    StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
+    MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -24,7 +23,6 @@ use rustls::RootCertStore;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -116,6 +114,217 @@ pub type InMemoryPtyHandler =
 
 const MAX_FILES_PER_WRITE: usize = 4096;
 
+/// Delegate all [`SandboxProvider`] trait methods on `$ty` to `self.$field`.
+#[macro_export]
+macro_rules! delegate_sandbox_provider {
+    ($ty:ty => $field:ident) => {
+        impl $crate::SandboxProvider for $ty {
+            fn capabilities(&self) -> $crate::ProviderFuture<'_, $crate::SandboxCapabilities> {
+                self.$field.capabilities()
+            }
+
+            fn network_diagnostics(
+                &self,
+            ) -> $crate::ProviderFuture<'_, Option<$crate::GuestSandboxNetworkDiagnostics>> {
+                self.$field.network_diagnostics()
+            }
+
+            fn create_sandbox(
+                &self,
+                request: $crate::CreateSandboxRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.create_sandbox(request)
+            }
+
+            fn fork_sandbox(
+                &self,
+                source_id: $crate::SandboxId,
+                request: $crate::ForkSandboxRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.fork_sandbox(source_id, request)
+            }
+
+            fn get_sandbox(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.get_sandbox(sandbox_id)
+            }
+
+            fn delete_sandbox(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.delete_sandbox(sandbox_id)
+            }
+
+            fn create_command(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::CreateCommandRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::CommandInfo> {
+                self.$field.create_command(sandbox_id, request)
+            }
+
+            fn get_command(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                command_id: $crate::CommandId,
+                wait: $crate::CommandWait,
+            ) -> $crate::ProviderFuture<'_, $crate::CommandInfo> {
+                self.$field.get_command(sandbox_id, command_id, wait)
+            }
+
+            fn signal_command(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                command_id: $crate::CommandId,
+                signal: i32,
+            ) -> $crate::ProviderFuture<'_, $crate::CommandInfo> {
+                self.$field.signal_command(sandbox_id, command_id, signal)
+            }
+
+            fn write_files(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::WriteFilesRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::WriteFilesResponse> {
+                self.$field.write_files(sandbox_id, request)
+            }
+
+            fn read_file(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::ReadFileRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::ReadFileResponse> {
+                self.$field.read_file(sandbox_id, request)
+            }
+
+            fn update_sandbox(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::UpdateSandboxRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.update_sandbox(sandbox_id, request)
+            }
+
+            fn extend_timeout(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::ExtendSandboxTimeoutRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxTimeoutInfo> {
+                self.$field.extend_timeout(sandbox_id, request)
+            }
+
+            fn set_network_policy(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::SetNetworkPolicyRequest,
+            ) -> $crate::ProviderFuture<'_, ()> {
+                self.$field.set_network_policy(sandbox_id, request)
+            }
+
+            fn set_sandbox_services(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::SetSandboxServicesRequest,
+            ) -> $crate::ProviderFuture<'_, Vec<$crate::SandboxServiceBinding>> {
+                self.$field.set_sandbox_services(sandbox_id, request)
+            }
+
+            fn get_sandbox_services(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, Vec<$crate::SandboxServiceBinding>> {
+                self.$field.get_sandbox_services(sandbox_id)
+            }
+
+            fn embedded_scb_proxy(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, Option<$crate::ScbProxy>> {
+                self.$field.embedded_scb_proxy(sandbox_id)
+            }
+
+            fn create_snapshot(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::CreateSnapshotRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::SnapshotInfo> {
+                self.$field.create_snapshot(sandbox_id, request)
+            }
+
+            fn resolve_sandbox_id(
+                &self,
+                name_or_id: &str,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxId> {
+                self.$field.resolve_sandbox_id(name_or_id)
+            }
+
+            fn list_sandboxes(
+                &self,
+                request: $crate::ListSandboxesRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::ListSandboxesResponse> {
+                self.$field.list_sandboxes(request)
+            }
+
+            fn stop_sandbox(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.stop_sandbox(sandbox_id)
+            }
+
+            fn resume_sandbox(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, $crate::SandboxInfo> {
+                self.$field.resume_sandbox(sandbox_id)
+            }
+
+            fn get_snapshot(
+                &self,
+                snapshot_id: $crate::SnapshotId,
+            ) -> $crate::ProviderFuture<'_, $crate::SnapshotInfo> {
+                self.$field.get_snapshot(snapshot_id)
+            }
+
+            fn list_snapshots(
+                &self,
+                request: $crate::ListSnapshotsRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::ListSnapshotsResponse> {
+                self.$field.list_snapshots(request)
+            }
+
+            fn delete_snapshot(
+                &self,
+                snapshot_id: $crate::SnapshotId,
+            ) -> $crate::ProviderFuture<'_, ()> {
+                self.$field.delete_snapshot(snapshot_id)
+            }
+
+            fn shutdown_sandboxes(&self) -> $crate::ProviderFuture<'_, Vec<$crate::SandboxInfo>> {
+                self.$field.shutdown_sandboxes()
+            }
+
+            fn check_pty_ready(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, ()> {
+                self.$field.check_pty_ready(sandbox_id)
+            }
+
+            fn open_pty_stream(
+                &self,
+                sandbox_id: $crate::SandboxId,
+                request: $crate::StartPtyRequest,
+            ) -> $crate::ProviderFuture<'_, $crate::PtySessionStream> {
+                self.$field.open_pty_stream(sandbox_id, request)
+            }
+        }
+    };
+}
+
 /// Product-neutral sandbox provider boundary.
 pub trait SandboxProvider: Send + Sync + 'static {
     /// Return provider capabilities.
@@ -145,11 +354,6 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// Delete a sandbox.
     fn delete_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo>;
 
-    /// Delete all known sandboxes and return the deleted sandbox records.
-    fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        provider_future(Err(SandboxError::unsupported("sandbox_reset")))
-    }
-
     /// Start a command in a sandbox.
     fn create_command(
         &self,
@@ -165,26 +369,13 @@ pub trait SandboxProvider: Send + Sync + 'static {
         wait: CommandWait,
     ) -> ProviderFuture<'_, CommandInfo>;
 
-    /// Cancel a command.
-    fn cancel_command(
-        &self,
-        sandbox_id: SandboxId,
-        command_id: CommandId,
-    ) -> ProviderFuture<'_, CommandInfo>;
-
     /// Signal a command. Providers must reject signals they cannot honor.
     fn signal_command(
         &self,
         sandbox_id: SandboxId,
         command_id: CommandId,
         signal: i32,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        if signal == 15 {
-            self.cancel_command(sandbox_id, command_id)
-        } else {
-            provider_future(Err(SandboxError::unsupported("command_signal")))
-        }
-    }
+    ) -> ProviderFuture<'_, CommandInfo>;
 
     /// Write files into a sandbox.
     fn write_files(
@@ -200,24 +391,6 @@ pub trait SandboxProvider: Send + Sync + 'static {
         _request: ReadFileRequest,
     ) -> ProviderFuture<'_, ReadFileResponse> {
         provider_future(Err(SandboxError::unsupported("file_read")))
-    }
-
-    /// Replace the routes of a sandbox.
-    fn update_routes(
-        &self,
-        _sandbox_id: SandboxId,
-        _request: UpdateRoutesRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        provider_future(Err(SandboxError::unsupported("update_routes")))
-    }
-
-    /// Set a sandbox expiry to now plus the requested milliseconds.
-    fn update_timeout(
-        &self,
-        _sandbox_id: SandboxId,
-        _request: UpdateTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        provider_future(Err(SandboxError::unsupported("update_timeout")))
     }
 
     /// Apply routes, timeout, and network policy together, or change nothing if any part fails.
@@ -258,15 +431,6 @@ pub trait SandboxProvider: Send + Sync + 'static {
         _sandbox_id: SandboxId,
     ) -> ProviderFuture<'_, Vec<SandboxServiceBinding>> {
         provider_future(Err(SandboxError::unsupported("service_registration")))
-    }
-
-    /// Return the path to the host-only `0600` egress CA keypair PEM file for
-    /// `sandbox_id`, if the provider manages one.
-    fn egress_ca_keypair_path(
-        &self,
-        _sandbox_id: SandboxId,
-    ) -> ProviderFuture<'_, Option<PathBuf>> {
-        provider_future(Ok(None))
     }
 
     /// Return the embedded in-process [`guest_sandbox_scb::ScbProxy`] for `sandbox_id`,
@@ -328,7 +492,7 @@ pub trait SandboxProvider: Send + Sync + 'static {
 
     /// Stop every sandbox and return the stopped records. Ephemeral sandboxes are removed.
     fn shutdown_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        self.reset_sandboxes()
+        provider_future(Err(SandboxError::unsupported("shutdown_sandboxes")))
     }
 
     /// Verify that a sandbox is ready to accept an interactive PTY session before
@@ -661,27 +825,6 @@ impl SandboxProvider for InMemorySandboxProvider {
         provider_future(result)
     }
 
-    fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        let result =
-            self.with_state(|state| {
-                let ids: Vec<SandboxId> = state.sandboxes.keys().copied().collect();
-                let now = now_unix_ms();
-                for sandbox_id in &ids {
-                    let record = state.sandboxes.get_mut(sandbox_id).ok_or(
-                        SandboxError::SandboxNotFound {
-                            sandbox_id: *sandbox_id,
-                        },
-                    )?;
-                    stop_record(&mut record.info, now)?;
-                }
-                Ok(ids
-                    .into_iter()
-                    .filter_map(|sandbox_id| remove_sandbox(state, sandbox_id))
-                    .collect())
-            });
-        provider_future(result)
-    }
-
     fn create_command(
         &self,
         sandbox_id: SandboxId,
@@ -754,11 +897,15 @@ impl SandboxProvider for InMemorySandboxProvider {
         provider_future(result)
     }
 
-    fn cancel_command(
+    fn signal_command(
         &self,
         sandbox_id: SandboxId,
         command_id: CommandId,
+        signal: i32,
     ) -> ProviderFuture<'_, CommandInfo> {
+        if signal != 15 {
+            return provider_future(Err(SandboxError::unsupported("command_signal")));
+        }
         let result = self.with_state(|state| {
             let record = state
                 .sandboxes
@@ -874,55 +1021,6 @@ impl SandboxProvider for InMemorySandboxProvider {
                     .saturating_add(request.additional_ms),
             );
             Ok(SandboxTimeoutInfo { expires_at_unix_ms })
-        });
-        provider_future(result)
-    }
-
-    fn update_routes(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateRoutesRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        let result = self.with_state(|state| {
-            validate_route_requests(&request.routes)?;
-            let info = {
-                let record = state
-                    .sandboxes
-                    .get_mut(&sandbox_id)
-                    .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
-                if record.info.status != SandboxStatus::Running {
-                    return Err(SandboxError::invalid_request(format!(
-                        "routes can only be updated on running sandboxes: {sandbox_id}"
-                    )));
-                }
-                apply_routes(record, request.routes);
-                record.info.clone()
-            };
-            let retained_http_ports: BTreeSet<u16> = info
-                .routes
-                .iter()
-                .filter(|route| route.protocol == SandboxRouteProtocol::Http)
-                .map(|route| route.target_port)
-                .collect();
-            revoke_target_services_in_state(state, sandbox_id, Some(&retained_http_ports));
-            Ok(info)
-        });
-        provider_future(result)
-    }
-
-    fn update_timeout(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        let result = self.with_state(|state| {
-            validate_sandbox_timeout(request.timeout_ms)?;
-            let record = state
-                .sandboxes
-                .get_mut(&sandbox_id)
-                .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
-            check_timeout_update(record, sandbox_id)?;
-            Ok(apply_timeout(record, request.timeout_ms))
         });
         provider_future(result)
     }
@@ -1787,7 +1885,7 @@ mod tests {
         assert_eq!(fetched.argv, vec!["echo", "hello"]);
 
         let cancelled = provider
-            .cancel_command(sandbox.id, command.id)
+            .signal_command(sandbox.id, command.id, 15)
             .await
             .unwrap();
         assert_eq!(cancelled.status, CommandStatus::Cancelled);
@@ -1815,7 +1913,7 @@ mod tests {
         assert_eq!(command.finished_at_unix_ms, None);
 
         let cancelled = provider
-            .cancel_command(sandbox.id, command.id)
+            .signal_command(sandbox.id, command.id, 15)
             .await
             .unwrap();
         assert_eq!(cancelled.status, CommandStatus::Cancelled);
@@ -2257,14 +2355,15 @@ mod tests {
         .await;
 
         let updated = provider
-            .update_routes(
+            .update_sandbox(
                 sandbox.id,
-                UpdateRoutesRequest {
-                    routes: vec![CreateSandboxRouteRequest {
+                UpdateSandboxRequest {
+                    routes: Some(vec![CreateSandboxRouteRequest {
                         name: "new".to_string(),
                         protocol: crate::SandboxRouteProtocol::Https,
                         target_port: 3443,
-                    }],
+                    }]),
+                    ..UpdateSandboxRequest::default()
                 },
             )
             .await
@@ -2280,7 +2379,13 @@ mod tests {
         provider.stop_sandbox(sandbox.id).await.unwrap();
         assert!(matches!(
             provider
-                .update_routes(sandbox.id, UpdateRoutesRequest::default())
+                .update_sandbox(
+                    sandbox.id,
+                    UpdateSandboxRequest {
+                        routes: Some(Vec::new()),
+                        ..UpdateSandboxRequest::default()
+                    },
+                )
                 .await,
             Err(SandboxError::InvalidRequest { .. })
         ));
@@ -2301,7 +2406,13 @@ mod tests {
         for timeout_ms in [0, MAX_SANDBOX_TIMEOUT_MS + 1] {
             assert!(matches!(
                 provider
-                    .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms })
+                    .update_sandbox(
+                        sandbox.id,
+                        UpdateSandboxRequest {
+                            timeout_ms: Some(timeout_ms),
+                            ..UpdateSandboxRequest::default()
+                        },
+                    )
                     .await,
                 Err(SandboxError::InvalidRequest { .. })
             ));
@@ -2309,30 +2420,39 @@ mod tests {
 
         let before = now_unix_ms();
         let first = provider
-            .update_timeout(
+            .update_sandbox(
                 sandbox.id,
-                UpdateTimeoutRequest {
-                    timeout_ms: 600_000,
+                UpdateSandboxRequest {
+                    timeout_ms: Some(600_000),
+                    ..UpdateSandboxRequest::default()
                 },
             )
             .await
             .unwrap();
         let after = now_unix_ms();
-        assert!(first.expires_at_unix_ms >= before + 600_000);
-        assert!(first.expires_at_unix_ms <= after + 600_000);
+        let first_expires = first.expires_at_unix_ms.unwrap();
+        assert!(first_expires >= before + 600_000);
+        assert!(first_expires <= after + 600_000);
 
         let second = provider
-            .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms: 1_000 })
+            .update_sandbox(
+                sandbox.id,
+                UpdateSandboxRequest {
+                    timeout_ms: Some(1_000),
+                    ..UpdateSandboxRequest::default()
+                },
+            )
             .await
             .unwrap();
-        assert!(second.expires_at_unix_ms < first.expires_at_unix_ms);
+        let second_expires = second.expires_at_unix_ms.unwrap();
+        assert!(second_expires < first_expires);
         assert_eq!(
             provider
                 .get_sandbox(sandbox.id)
                 .await
                 .unwrap()
                 .expires_at_unix_ms,
-            Some(second.expires_at_unix_ms)
+            Some(second_expires)
         );
 
         assert_eq!(
@@ -2342,10 +2462,16 @@ mod tests {
 
         provider.stop_sandbox(sandbox.id).await.unwrap();
         let stopped = provider
-            .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms: 2_000 })
+            .update_sandbox(
+                sandbox.id,
+                UpdateSandboxRequest {
+                    timeout_ms: Some(2_000),
+                    ..UpdateSandboxRequest::default()
+                },
+            )
             .await
             .unwrap();
-        assert!(stopped.expires_at_unix_ms >= now_unix_ms());
+        assert!(stopped.expires_at_unix_ms.unwrap() >= now_unix_ms());
         assert_eq!(
             provider.get_sandbox(sandbox.id).await.unwrap().timeout_ms,
             Some(2_000)
@@ -2432,7 +2558,13 @@ mod tests {
         ] {
             assert!(matches!(
                 provider
-                    .update_routes(sandbox.id, UpdateRoutesRequest { routes })
+                    .update_sandbox(
+                        sandbox.id,
+                        UpdateSandboxRequest {
+                            routes: Some(routes),
+                            ..UpdateSandboxRequest::default()
+                        },
+                    )
                     .await,
                 Err(SandboxError::InvalidRequest { .. })
             ));

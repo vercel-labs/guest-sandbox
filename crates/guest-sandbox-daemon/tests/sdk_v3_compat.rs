@@ -601,12 +601,13 @@ impl SandboxProvider for PolicyAcceptingProvider {
         self.inner.get_command(sandbox_id, command_id, wait)
     }
 
-    fn cancel_command(
+    fn signal_command(
         &self,
         sandbox_id: SandboxId,
         command_id: guest_sandbox_core::CommandId,
+        signal: i32,
     ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
-        self.inner.cancel_command(sandbox_id, command_id)
+        self.inner.signal_command(sandbox_id, command_id, signal)
     }
 
     fn write_files(
@@ -957,12 +958,13 @@ impl SandboxProvider for CustomImageTestProvider {
         self.inner.get_command(sandbox_id, command_id, wait)
     }
 
-    fn cancel_command(
+    fn signal_command(
         &self,
         sandbox_id: SandboxId,
         command_id: guest_sandbox_core::CommandId,
+        signal: i32,
     ) -> ProviderFuture<'_, guest_sandbox_core::CommandInfo> {
-        self.inner.cancel_command(sandbox_id, command_id)
+        self.inner.signal_command(sandbox_id, command_id, signal)
     }
 
     fn write_files(

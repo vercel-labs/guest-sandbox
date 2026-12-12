@@ -3,7 +3,6 @@
 use crate::{SandboxArchitecture, SandboxError, SandboxResult};
 use std::{
     env,
-    ffi::OsString,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -21,9 +20,6 @@ pub const ENV_INITRD: &str = "GUEST_SANDBOX_INITRD";
 pub const ENV_BASE_IMAGE: &str = "GUEST_SANDBOX_BASE_IMAGE";
 /// Environment variable overriding the per-sandbox disk state root directory.
 pub const ENV_ROOT_DIR: &str = "GUEST_SANDBOX_ROOT_DIR";
-
-/// Prefix of retired legacy `vfkit` environment variables.
-pub const LEGACY_VFKIT_ENV_PREFIX: &str = "GUEST_SANDBOX_VFKIT_";
 
 /// Default `guest-sandbox-vz` runner filename inside [`default_runtime_dir`].
 pub const DEFAULT_VZ_RUNNER_FILENAME: &str = "guest-sandbox-vz";
@@ -154,42 +150,6 @@ pub fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
     {
         std::fs::rename(from, to)
     }
-}
-
-/// Reject any legacy `GUEST_SANDBOX_VFKIT_*` environment variables with an
-/// actionable RFC 0011 migration message.
-pub fn check_legacy_vfkit_env() -> SandboxResult<()> {
-    check_legacy_vfkit_env_from(env::vars_os())
-}
-
-/// Pure testable variant of [`check_legacy_vfkit_env`].
-pub fn check_legacy_vfkit_env_from(
-    vars: impl IntoIterator<Item = (OsString, OsString)>,
-) -> SandboxResult<()> {
-    let mut legacy: Vec<String> = vars
-        .into_iter()
-        .filter_map(|(key, _)| {
-            let key_str = key.to_string_lossy();
-            if key_str.starts_with(LEGACY_VFKIT_ENV_PREFIX) {
-                Some(key_str.into_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
-    legacy.sort();
-    legacy.dedup();
-    if legacy.is_empty() {
-        return Ok(());
-    }
-    Err(SandboxError::invalid_request(format!(
-        "legacy vfkit environment variable(s) are no longer supported: {}. \
-         `vfkit` and NativeNat were retired in favor of native Virtualization.framework \
-         direct kernel boot (RFC 0011). Unset these variables and migrate to \
-         {ENV_VZ_RUNNER}, {ENV_KERNEL}, {ENV_INITRD}, {ENV_BASE_IMAGE}, and {ENV_ROOT_DIR} \
-         (cache layout: ~/.cache/guest-sandbox/{{runtime,images,sandboxes}}).",
-        legacy.join(", ")
-    )))
 }
 
 /// Validate that `path` is a raw ext4 filesystem image (not a legacy UEFI/GPT

@@ -260,20 +260,6 @@ impl ManagedSandboxProvider {
         Ok(record.info.clone())
     }
 
-    pub(crate) fn update_routes_sync(
-        &self,
-        sandbox_id: SandboxId,
-        requests: Vec<CreateSandboxRouteRequest>,
-    ) -> SandboxResult<SandboxInfo> {
-        self.update_sandbox_sync(
-            sandbox_id,
-            UpdateSandboxRequest {
-                routes: Some(requests),
-                ..UpdateSandboxRequest::default()
-            },
-        )
-    }
-
     pub(crate) fn update_sandbox_sync(
         &self,
         sandbox_id: SandboxId,
@@ -466,23 +452,6 @@ impl ManagedSandboxProvider {
             return Err(self.keep_live_routes_failed(sandbox_id, &removed, error));
         }
         Ok(info)
-    }
-
-    pub(crate) fn update_timeout_sync(
-        &self,
-        sandbox_id: SandboxId,
-        timeout_ms: u64,
-    ) -> SandboxResult<SandboxTimeoutInfo> {
-        let info = self.update_sandbox_sync(
-            sandbox_id,
-            UpdateSandboxRequest {
-                timeout_ms: Some(timeout_ms),
-                ..UpdateSandboxRequest::default()
-            },
-        )?;
-        info.expires_at_unix_ms
-            .map(|expires_at_unix_ms| SandboxTimeoutInfo { expires_at_unix_ms })
-            .ok_or_else(|| SandboxError::provider("timeout update did not record an expiry"))
     }
 
     pub(crate) fn extend_timeout_sync(

@@ -49,18 +49,12 @@ pub use unpack::{
 };
 
 use guest_sandbox_core::{
+    delegate_sandbox_provider,
     runtime::{
         ImageResolver, ManagedSandboxProvider, NetworkManager, ProcessSpawner,
         ResolvedSandboxImage, RuntimeComponents,
     },
-    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
-    CreateSnapshotRequest, ExtendSandboxTimeoutRequest, GuestSandboxNetworkDiagnostics,
-    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
-    ProviderFuture, ReadFileRequest, ReadFileResponse, SandboxArchitecture, SandboxCapabilities,
-    SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxServiceBinding,
-    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, UpdateRoutesRequest, UpdateSandboxRequest, UpdateTimeoutRequest,
-    WriteFilesRequest, WriteFilesResponse,
+    CreateSandboxRequest, SandboxArchitecture, SandboxId, SandboxInfo, SandboxResult,
 };
 use guest_sandbox_net::{
     SmoltcpNetworkConfig, SmoltcpNetworkManager, SmoltcpTransportMode, DEFAULT_VSOCK_FRAMES_PORT,
@@ -243,218 +237,12 @@ impl LinuxProvider {
     }
 }
 
-impl SandboxProvider for LinuxProvider {
-    fn capabilities(&self) -> ProviderFuture<'_, SandboxCapabilities> {
-        self.inner.capabilities()
-    }
-
-    fn network_diagnostics(&self) -> ProviderFuture<'_, Option<GuestSandboxNetworkDiagnostics>> {
-        self.inner.network_diagnostics()
-    }
-
-    fn create_sandbox(&self, request: CreateSandboxRequest) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.create_sandbox(request)
-    }
-
-    fn fork_sandbox(
-        &self,
-        source_id: SandboxId,
-        request: guest_sandbox_core::ForkSandboxRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.fork_sandbox(source_id, request)
-    }
-
-    fn get_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.get_sandbox(sandbox_id)
-    }
-
-    fn delete_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.delete_sandbox(sandbox_id)
-    }
-
-    fn reset_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        self.inner.reset_sandboxes()
-    }
-
-    fn create_command(
-        &self,
-        sandbox_id: SandboxId,
-        request: CreateCommandRequest,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        self.inner.create_command(sandbox_id, request)
-    }
-
-    fn get_command(
-        &self,
-        sandbox_id: SandboxId,
-        command_id: CommandId,
-        wait: CommandWait,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        self.inner.get_command(sandbox_id, command_id, wait)
-    }
-
-    fn cancel_command(
-        &self,
-        sandbox_id: SandboxId,
-        command_id: CommandId,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        self.inner.cancel_command(sandbox_id, command_id)
-    }
-
-    fn signal_command(
-        &self,
-        sandbox_id: SandboxId,
-        command_id: CommandId,
-        signal: i32,
-    ) -> ProviderFuture<'_, CommandInfo> {
-        self.inner.signal_command(sandbox_id, command_id, signal)
-    }
-
-    fn write_files(
-        &self,
-        sandbox_id: SandboxId,
-        request: WriteFilesRequest,
-    ) -> ProviderFuture<'_, WriteFilesResponse> {
-        self.inner.write_files(sandbox_id, request)
-    }
-
-    fn read_file(
-        &self,
-        sandbox_id: SandboxId,
-        request: ReadFileRequest,
-    ) -> ProviderFuture<'_, ReadFileResponse> {
-        self.inner.read_file(sandbox_id, request)
-    }
-
-    fn update_routes(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateRoutesRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.update_routes(sandbox_id, request)
-    }
-
-    fn update_timeout(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        self.inner.update_timeout(sandbox_id, request)
-    }
-
-    fn update_sandbox(
-        &self,
-        sandbox_id: SandboxId,
-        request: UpdateSandboxRequest,
-    ) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.update_sandbox(sandbox_id, request)
-    }
-
-    fn extend_timeout(
-        &self,
-        sandbox_id: SandboxId,
-        request: ExtendSandboxTimeoutRequest,
-    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
-        self.inner.extend_timeout(sandbox_id, request)
-    }
-
-    fn set_network_policy(
-        &self,
-        sandbox_id: SandboxId,
-        request: SetNetworkPolicyRequest,
-    ) -> ProviderFuture<'_, ()> {
-        self.inner.set_network_policy(sandbox_id, request)
-    }
-
-    fn set_sandbox_services(
-        &self,
-        sandbox_id: SandboxId,
-        request: SetSandboxServicesRequest,
-    ) -> ProviderFuture<'_, Vec<SandboxServiceBinding>> {
-        self.inner.set_sandbox_services(sandbox_id, request)
-    }
-
-    fn get_sandbox_services(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> ProviderFuture<'_, Vec<SandboxServiceBinding>> {
-        self.inner.get_sandbox_services(sandbox_id)
-    }
-
-    fn egress_ca_keypair_path(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, Option<PathBuf>> {
-        self.inner.egress_ca_keypair_path(sandbox_id)
-    }
-
-    fn embedded_scb_proxy(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> ProviderFuture<'_, Option<guest_sandbox_scb::ScbProxy>> {
-        self.inner.embedded_scb_proxy(sandbox_id)
-    }
-
-    fn create_snapshot(
-        &self,
-        sandbox_id: SandboxId,
-        request: CreateSnapshotRequest,
-    ) -> ProviderFuture<'_, SnapshotInfo> {
-        self.inner.create_snapshot(sandbox_id, request)
-    }
-
-    fn resolve_sandbox_id(&self, name_or_id: &str) -> ProviderFuture<'_, SandboxId> {
-        self.inner.resolve_sandbox_id(name_or_id)
-    }
-
-    fn list_sandboxes(
-        &self,
-        request: ListSandboxesRequest,
-    ) -> ProviderFuture<'_, ListSandboxesResponse> {
-        self.inner.list_sandboxes(request)
-    }
-
-    fn stop_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.stop_sandbox(sandbox_id)
-    }
-
-    fn resume_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
-        self.inner.resume_sandbox(sandbox_id)
-    }
-
-    fn get_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, SnapshotInfo> {
-        self.inner.get_snapshot(snapshot_id)
-    }
-
-    fn list_snapshots(
-        &self,
-        request: ListSnapshotsRequest,
-    ) -> ProviderFuture<'_, ListSnapshotsResponse> {
-        self.inner.list_snapshots(request)
-    }
-
-    fn delete_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, ()> {
-        self.inner.delete_snapshot(snapshot_id)
-    }
-
-    fn shutdown_sandboxes(&self) -> ProviderFuture<'_, Vec<SandboxInfo>> {
-        self.inner.shutdown_sandboxes()
-    }
-
-    fn check_pty_ready(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, ()> {
-        self.inner.check_pty_ready(sandbox_id)
-    }
-
-    fn open_pty_stream(
-        &self,
-        sandbox_id: SandboxId,
-        request: guest_sandbox_core::StartPtyRequest,
-    ) -> ProviderFuture<'_, guest_sandbox_core::PtySessionStream> {
-        self.inner.open_pty_stream(sandbox_id, request)
-    }
-}
+delegate_sandbox_provider!(LinuxProvider => inner);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guest_sandbox_core::SandboxFeature;
+    use guest_sandbox_core::{SandboxFeature, SandboxProvider};
 
     #[tokio::test]
     async fn linux_capabilities_advertise_kvm_firecracker_and_process_persistence() {

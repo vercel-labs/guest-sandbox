@@ -170,7 +170,13 @@ async fn proxy_start_failure_restores_previous_policy() {
         .agent_socket = Some(socket);
 
     provider
-        .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms: 30_000 })
+        .update_sandbox(
+            sandbox.id,
+            UpdateSandboxRequest {
+                timeout_ms: Some(30_000),
+                ..UpdateSandboxRequest::default()
+            },
+        )
         .await
         .unwrap();
     let before = provider.get_sandbox(sandbox.id).await.unwrap();
@@ -249,23 +255,41 @@ async fn update_timeout_validates_sets_from_now_and_survives_restart() {
     for timeout_ms in [0, crate::MAX_SANDBOX_TIMEOUT_MS + 1] {
         assert!(matches!(
             provider
-                .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms })
+                .update_sandbox(
+                    sandbox.id,
+                    UpdateSandboxRequest {
+                        timeout_ms: Some(timeout_ms),
+                        ..UpdateSandboxRequest::default()
+                    },
+                )
                 .await,
             Err(SandboxError::InvalidRequest { .. })
         ));
     }
     let running = provider
-        .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms: 500 })
+        .update_sandbox(
+            sandbox.id,
+            UpdateSandboxRequest {
+                timeout_ms: Some(500),
+                ..UpdateSandboxRequest::default()
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(running.expires_at_unix_ms, 1_500);
+    assert_eq!(running.expires_at_unix_ms, Some(1_500));
 
     provider.stop_sandbox(sandbox.id).await.unwrap();
     let stopped = provider
-        .update_timeout(sandbox.id, UpdateTimeoutRequest { timeout_ms: 700 })
+        .update_sandbox(
+            sandbox.id,
+            UpdateSandboxRequest {
+                timeout_ms: Some(700),
+                ..UpdateSandboxRequest::default()
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(stopped.expires_at_unix_ms, 1_700);
+    assert_eq!(stopped.expires_at_unix_ms, Some(1_700));
 
     let restarted = provider_sharing_disk(fakes.disk.clone());
     restarted.recover_persisted().unwrap();

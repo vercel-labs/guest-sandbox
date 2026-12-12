@@ -9,7 +9,7 @@ use crate::{SandboxError, SandboxId, SandboxResult};
 use guest_sandbox_protocol::{read_frame, write_frame, AgentRequest, AgentResponse};
 use std::sync::{
     atomic::{AtomicU16, Ordering},
-    Mutex,
+    Mutex, OnceLock,
 };
 use std::{
     collections::BTreeMap,
@@ -89,14 +89,41 @@ struct ServiceProxy {
 }
 
 struct DropSignal {
-    sender: Option<tokio::sync::oneshot::Sender<()>>,
+    sender: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Drop for DropSignal {
     fn drop(&mut self) {
         if let Some(sender) = self.sender.take() {
-            let _ = sender.send(());
+            let _ = sender.send(true);
         }
+    }
+}
+
+/// Returns a Tokio runtime handle suitable for spawning proxy accept loops:
+/// prefers the caller's ambient Tokio runtime, falling back to a single shared
+/// lazily-initialized runtime so synchronous callers/tests do not spawn an OS
+/// thread + Tokio runtime per published port.
+fn proxy_runtime_handle() -> SandboxResult<tokio::runtime::Handle> {
+    static SHARED_PROXY_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> =
+        OnceLock::new();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle);
+    }
+    let runtime = SHARED_PROXY_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("guest-port-proxy")
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|error| error.to_string())
+    });
+    match runtime {
+        Ok(rt) => Ok(rt.handle().clone()),
+        Err(error) => Err(SandboxError::provider(format!(
+            "failed to build shared proxy runtime: {error}"
+        ))),
     }
 }
 
@@ -107,12 +134,14 @@ impl PortProxy for AgentPortProxy {
         agent_socket: AgentSocketHandle,
         guest_port: u16,
     ) -> SandboxResult<u16> {
-        let mut listeners = self
-            .listeners
-            .lock()
-            .map_err(|_| SandboxError::provider("proxy lock poisoned"))?;
-        if let Some(existing) = listeners.get(&(sandbox_id, guest_port)) {
-            return Ok(existing.host_port);
+        {
+            let listeners = self
+                .listeners
+                .lock()
+                .map_err(|_| SandboxError::provider("proxy lock poisoned"))?;
+            if let Some(existing) = listeners.get(&(sandbox_id, guest_port)) {
+                return Ok(existing.host_port);
+            }
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| {
@@ -134,6 +163,15 @@ impl PortProxy for AgentPortProxy {
             service: Mutex::new(None),
         });
 
+        let mut listeners = self
+            .listeners
+            .lock()
+            .map_err(|_| SandboxError::provider("proxy lock poisoned"))?;
+        if let Some(existing) = listeners.get(&(sandbox_id, guest_port)) {
+            // Another concurrent caller published this port first; dropping `state`
+            // cleanly cancels the listener we just spawned.
+            return Ok(existing.host_port);
+        }
         listeners.insert((sandbox_id, guest_port), state);
         Ok(host_port)
     }
@@ -144,20 +182,27 @@ impl PortProxy for AgentPortProxy {
         guest_port: u16,
         published_port: u16,
     ) -> SandboxResult<ServiceEndpoint> {
-        let listeners = self
-            .listeners
-            .lock()
-            .map_err(|_| SandboxError::provider("proxy lock poisoned"))?;
-        let state = listeners
-            .get(&(sandbox_id, guest_port))
-            .filter(|state| state.host_port == published_port)
-            .ok_or_else(|| SandboxError::conflict("service target proxy is no longer published"))?;
-        let mut service = state
-            .service
-            .lock()
-            .map_err(|_| SandboxError::provider("service proxy lock poisoned"))?;
-        if let Some(service) = service.as_ref() {
-            return Ok(service.endpoint.clone());
+        let state = {
+            let listeners = self
+                .listeners
+                .lock()
+                .map_err(|_| SandboxError::provider("proxy lock poisoned"))?;
+            listeners
+                .get(&(sandbox_id, guest_port))
+                .filter(|state| state.host_port == published_port)
+                .cloned()
+                .ok_or_else(|| {
+                    SandboxError::conflict("service target proxy is no longer published")
+                })?
+        };
+        {
+            let service = state
+                .service
+                .lock()
+                .map_err(|_| SandboxError::provider("service proxy lock poisoned"))?;
+            if let Some(service) = service.as_ref() {
+                return Ok(service.endpoint.clone());
+            }
         }
         let (acceptor, certificate) = service_tls_identity()?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -176,6 +221,15 @@ impl PortProxy for AgentPortProxy {
             loopback_port: port,
             server_certificate: certificate,
         };
+        let mut service = state
+            .service
+            .lock()
+            .map_err(|_| SandboxError::provider("service proxy lock poisoned"))?;
+        if let Some(existing) = service.as_ref() {
+            // Another concurrent caller initialized the service listener first;
+            // dropping `drop_signal` cancels our duplicate listener.
+            return Ok(existing.endpoint.clone());
+        }
         *service = Some(ServiceProxy {
             endpoint: endpoint.clone(),
             _drop_signal: drop_signal,
@@ -230,28 +284,18 @@ fn start_listener(
     guest_port: u16,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> SandboxResult<DropSignal> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|error| {
-            SandboxError::provider(format!("failed to build proxy runtime: {error}"))
-        })?;
-    std::thread::Builder::new()
-        .name("guest-port-proxy".to_string())
-        .spawn(move || {
-            runtime.block_on(async {
-                if let Err(error) =
-                    run_proxy_accept_loop(listener, agent_socket, guest_port, receiver, tls).await
-                {
-                    eprintln!("proxy accept loop failed: {error}");
-                }
-            });
-        })
-        .map_err(|error| {
-            SandboxError::provider(format!("failed to start proxy thread: {error}"))
-        })?;
+    listener.set_nonblocking(true).map_err(|error| {
+        SandboxError::provider(format!("failed to set listener nonblocking: {error}"))
+    })?;
+    let handle = proxy_runtime_handle()?;
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    handle.spawn(async move {
+        if let Err(error) =
+            run_proxy_accept_loop(listener, agent_socket, guest_port, receiver, tls).await
+        {
+            eprintln!("proxy accept loop failed: {error}");
+        }
+    });
     Ok(DropSignal {
         sender: Some(sender),
     })
@@ -261,20 +305,16 @@ async fn run_proxy_accept_loop(
     listener: std::net::TcpListener,
     agent_socket: AgentSocketHandle,
     guest_port: u16,
-    mut cancelled: tokio::sync::oneshot::Receiver<()>,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> SandboxResult<()> {
-    listener.set_nonblocking(true).map_err(|error| {
-        SandboxError::provider(format!("failed to set listener nonblocking: {error}"))
-    })?;
-
     let listener = TcpListener::from_std(listener).map_err(|error| {
         SandboxError::provider(format!("failed to convert listener to tokio: {error}"))
     })?;
 
     loop {
         tokio::select! {
-            _ = &mut cancelled => {
+            _ = cancelled.changed() => {
                 break;
             }
             result = listener.accept() => {
@@ -282,17 +322,27 @@ async fn run_proxy_accept_loop(
                     Ok((client, _addr)) => {
                         let agent_socket = agent_socket.clone();
                         let tls = tls.clone();
+                        let mut conn_cancelled = cancelled.clone();
                         tokio::spawn(async move {
-                            let result = if let Some(tls) = tls {
-                                match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
-                                    Ok(Ok(client)) => handle_proxy_connection(client, agent_socket, guest_port).await,
-                                    _ => return,
+                            let conn_fut = async {
+                                let result = if let Some(tls) = tls {
+                                    match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
+                                        Ok(Ok(client)) => {
+                                            handle_proxy_connection(client, agent_socket, guest_port)
+                                                .await
+                                        }
+                                        _ => return,
+                                    }
+                                } else {
+                                    handle_proxy_connection(client, agent_socket, guest_port).await
+                                };
+                                if let Err(error) = result {
+                                    eprintln!("proxy connection failed: {error}");
                                 }
-                            } else {
-                                handle_proxy_connection(client, agent_socket, guest_port).await
                             };
-                            if let Err(error) = result {
-                                eprintln!("proxy connection failed: {error}");
+                            tokio::select! {
+                                _ = conn_cancelled.changed() => {}
+                                () = conn_fut => {}
                             }
                         });
                     }

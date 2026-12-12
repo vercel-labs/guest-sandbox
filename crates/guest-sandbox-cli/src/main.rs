@@ -18,10 +18,9 @@ use guest_sandbox_core::runtime::default_sandboxes_dir;
 #[cfg(any(target_os = "macos", test))]
 use guest_sandbox_core::runtime::DEFAULT_VZ_RUNNER_FILENAME;
 use guest_sandbox_core::runtime::{
-    canonicalize_normalized, check_legacy_vfkit_env, default_images_dir, default_kernel_filename,
-    default_runtime_dir, host_native_architecture, validate_ext4_disk_image,
-    DEFAULT_BASE_IMAGE_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY,
-    ENV_VZ_RUNNER,
+    canonicalize_normalized, default_images_dir, default_kernel_filename, default_runtime_dir,
+    host_native_architecture, validate_ext4_disk_image, DEFAULT_BASE_IMAGE_FILENAME,
+    ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, ENV_VZ_RUNNER,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use guest_sandbox_core::runtime::{default_base_image_path, default_initrd_filename};
@@ -291,7 +290,6 @@ async fn main() -> anyhow::Result<()> {
             vz_runner,
             vmm_binary,
         } => {
-            check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
             run_capabilities_command(vz_runner, vmm_binary, offline).await?;
         }
         Command::Runtime { command } => run_runtime_command(command, offline).await?,
@@ -457,7 +455,6 @@ async fn run_capabilities_command(
 }
 
 async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::Result<()> {
-    check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let installer = cli_runtime_installer()?;
     match command {
         RuntimeCommand::Pull { force, only } => {
@@ -484,7 +481,6 @@ async fn run_runtime_command(command: RuntimeCommand, offline: bool) -> anyhow::
 
 #[allow(clippy::too_many_lines)]
 async fn run_image_command(command: ImageCommand, offline: bool) -> anyhow::Result<()> {
-    check_legacy_vfkit_env().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     match command {
         ImageCommand::Unpack {
             layers,

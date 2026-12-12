@@ -296,15 +296,15 @@ async fn shutdown_stops_persistent_removes_ephemeral_and_reset_removes_the_rest(
         assert_eq!(info.status, SandboxStatus::Stopped);
     }
 
-    let reset = provider
-        .reset_sandboxes()
+    let deleted = provider
+        .delete_sandbox(first.id)
         .await
-        .expect("reset should succeed");
-    assert_eq!(reset.len(), 2);
+        .expect("delete should succeed");
+    assert_eq!(deleted.id, first.id);
     let missing = provider
         .get_sandbox(first.id)
         .await
-        .expect_err("reset should remove the record");
+        .expect_err("delete should remove the record");
     assert_eq!(missing.code(), SandboxErrorCode::SandboxNotFound);
 }
 

@@ -197,7 +197,7 @@ async fn userland_spawning_uses_guest_agent_command_lifecycle() {
     assert_eq!(detached.status, CommandStatus::Running);
 
     let cancelled = provider
-        .cancel_command(sandbox.id, detached.id)
+        .signal_command(sandbox.id, detached.id, 15)
         .await
         .unwrap();
     assert_eq!(cancelled.status, CommandStatus::Cancelled);
@@ -888,10 +888,9 @@ async fn partial_delete_retries_process_cleanup_after_later_cleanup_failure() {
     ));
     fakes.disk.allow_cleanup();
 
-    let stopped = provider.reset_sandboxes().await.unwrap();
+    let stopped = provider.shutdown_sandboxes().await.unwrap();
 
-    assert_eq!(stopped.len(), 1);
-    assert_eq!(stopped[0].id, created.id);
+    assert!(stopped.is_empty());
     assert_eq!(
         fakes.process.stopped_ids(),
         vec![created.id, created.id],
@@ -916,7 +915,7 @@ async fn reset_attempts_every_sandbox_after_cleanup_failure() {
         .unwrap();
     fakes.disk.fail_cleanup();
 
-    let result = provider.reset_sandboxes().await;
+    let result = provider.shutdown_sandboxes().await;
 
     assert!(matches!(
         result,
@@ -1107,7 +1106,7 @@ async fn failed_route_cleanup_preserves_boot_disk_until_reset() {
     );
 
     *fakes.routes.fail_release.lock().unwrap() = false;
-    provider.reset_sandboxes().await.unwrap();
+    provider.shutdown_sandboxes().await.unwrap();
 
     assert_eq!(fakes.routes.released_ids(), vec![id, id]);
     assert_eq!(fakes.disk.cleaned_ids(), vec![id]);
@@ -1134,7 +1133,7 @@ async fn failed_create_cleanup_keeps_ownership_available_to_reset() {
         provider.get_sandbox(id).await.unwrap().status,
         SandboxStatus::Failed
     );
-    assert!(provider.reset_sandboxes().await.is_err());
+    assert!(provider.shutdown_sandboxes().await.is_err());
     assert_eq!(fakes.disk.cleaned_ids(), vec![id, id]);
 }
 

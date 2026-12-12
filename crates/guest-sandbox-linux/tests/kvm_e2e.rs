@@ -22,7 +22,7 @@ use guest_sandbox_core::{
     CreateSandboxRouteRequest, FileWrite, HostRule, NetworkPolicy, NetworkPolicyMode,
     ReadFileRequest, SandboxFeature, SandboxId, SandboxProvider, SandboxResources,
     SandboxRouteProtocol, SandboxStatus, SetNetworkPolicyRequest, SubnetPolicy,
-    UpdateRoutesRequest, WriteFilesRequest,
+    UpdateSandboxRequest, WriteFilesRequest,
 };
 use guest_sandbox_linux::{
     check_linux_host_readiness, host_native_architecture, probe_firecracker_version,
@@ -655,18 +655,19 @@ srv.listen(8080, "127.0.0.1", () => {
     eprintln!("Started detached guest HTTP server cmd={}", bg_cmd.id);
 
     let routed = provider
-        .update_routes(
+        .update_sandbox(
             sandbox.id,
-            UpdateRoutesRequest {
-                routes: vec![CreateSandboxRouteRequest {
+            UpdateSandboxRequest {
+                routes: Some(vec![CreateSandboxRouteRequest {
                     name: "web".to_string(),
                     protocol: SandboxRouteProtocol::Http,
                     target_port: 8080,
-                }],
+                }]),
+                ..UpdateSandboxRequest::default()
             },
         )
         .await
-        .expect("update_routes");
+        .expect("update_sandbox routes");
     let route_url = routed
         .routes
         .iter()
@@ -713,11 +714,10 @@ srv.listen(8080, "127.0.0.1", () => {
         "unexpected host echo output: {eth0_out}"
     );
     assert!(
-        provider
-            .egress_ca_keypair_path(sandbox.id)
-            .await
-            .expect("egress_ca_keypair_path")
-            .is_some(),
+        sandboxes_root
+            .join("egress-ca-keypairs")
+            .join(format!("{}.pem", sandbox.id))
+            .is_file(),
         "persistent sandbox must persist egress CA keypair"
     );
 

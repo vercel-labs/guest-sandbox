@@ -1,11 +1,11 @@
-//! Native `Virtualization.framework` (`guest-sandbox-vz`) provider configuration,
-//! RFC 0011 cache layout helpers, and legacy `vfkit` migration guards.
+//! Native `Virtualization.framework` (`guest-sandbox-vz`) provider configuration
+//! and RFC 0011 cache layout helpers.
 
 pub use guest_sandbox_core::runtime::{
-    check_legacy_vfkit_env, default_base_image_path, default_cache_root_dir, default_images_dir,
-    default_runtime_dir, default_sandboxes_dir, validate_ext4_disk_image,
-    DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD,
-    ENV_KERNEL, ENV_ROOT_DIR, ENV_VZ_RUNNER,
+    default_base_image_path, default_cache_root_dir, default_images_dir, default_runtime_dir,
+    default_sandboxes_dir, validate_ext4_disk_image, DEFAULT_BASE_IMAGE_FILENAME,
+    DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_ROOT_DIR,
+    ENV_VZ_RUNNER,
 };
 use guest_sandbox_core::{runtime::RuntimeConfig, SandboxArchitecture};
 use std::{env, path::PathBuf};
@@ -160,7 +160,6 @@ fn configured_base_image_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guest_sandbox_core::runtime::check_legacy_vfkit_env_from;
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -276,46 +275,6 @@ mod tests {
         assert_eq!(config.base_image_path, PathBuf::from("/opt/vz/alpine.ext4"));
         assert_eq!(config.root_dir, PathBuf::from("/opt/vz/sandboxes"));
         assert_eq!(config.to_runtime_config().network_backend_name, "smoltcp");
-    }
-
-    #[test]
-    fn legacy_vfkit_env_vars_fail_loudly_with_migration_guidance() {
-        assert!(check_legacy_vfkit_env_from([
-            (OsString::from("HOME"), OsString::from("/Users/test")),
-            (
-                OsString::from("GUEST_SANDBOX_BASE_IMAGE"),
-                OsString::from("/tmp/default.ext4"),
-            ),
-        ])
-        .is_ok());
-
-        let err = check_legacy_vfkit_env_from([
-            (
-                OsString::from("GUEST_SANDBOX_VFKIT_NETWORK_BACKEND"),
-                OsString::from("nat"),
-            ),
-            (
-                OsString::from("GUEST_SANDBOX_VFKIT_BIN"),
-                OsString::from("/opt/homebrew/bin/vfkit"),
-            ),
-            (
-                OsString::from("GUEST_SANDBOX_VFKIT_ROOT_DIR"),
-                OsString::from("/tmp/old"),
-            ),
-        ])
-        .unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("GUEST_SANDBOX_VFKIT_BIN"), "{message}");
-        assert!(
-            message.contains("GUEST_SANDBOX_VFKIT_NETWORK_BACKEND"),
-            "{message}"
-        );
-        assert!(
-            message.contains("GUEST_SANDBOX_VFKIT_ROOT_DIR"),
-            "{message}"
-        );
-        assert!(message.contains(ENV_VZ_RUNNER), "{message}");
-        assert!(message.contains("RFC 0011"), "{message}");
     }
 
     #[test]
