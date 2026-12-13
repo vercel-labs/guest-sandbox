@@ -35,6 +35,8 @@ pub const LEAF_CACHE_LIMIT: usize = 256;
 pub const CA_VALIDITY: TimeDuration = TimeDuration::days(14);
 /// Maximum leaf certificate lifetime.
 pub const LEAF_VALIDITY: TimeDuration = TimeDuration::hours(12);
+/// Refresh cached leaves this far before expiry so slight guest/host clock skew cannot fail handshakes.
+const LEAF_REFRESH_SKEW: TimeDuration = TimeDuration::minutes(5);
 
 /// Cached leaf certificate bundle minted by [`CertAuthority`].
 #[derive(Debug)]
@@ -598,7 +600,8 @@ impl CertAuthority {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(existing) = cache.entries.get(&host).cloned() {
-                    if now < existing.not_after && now < self.ca_not_after {
+                    let refresh_cutoff = (now + LEAF_REFRESH_SKEW).min(self.ca_not_after);
+                    if existing.not_after > refresh_cutoff && now < self.ca_not_after {
                         cache.touch(&host);
                         return Ok(existing);
                     }
@@ -675,7 +678,8 @@ impl CertAuthority {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(existing) = cache.entries.get(&host).cloned() {
-                    if now < existing.not_after && now < self.ca_not_after {
+                    let refresh_cutoff = (now + LEAF_REFRESH_SKEW).min(self.ca_not_after);
+                    if existing.not_after > refresh_cutoff && now < self.ca_not_after {
                         cache.touch(&host);
                         LookupAction::Hit(existing)
                     } else {
