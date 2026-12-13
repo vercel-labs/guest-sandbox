@@ -531,9 +531,11 @@ fn handle_unpack_vsock_client(
 
     match req {
         VsockUnpackRpcRequest::GetPlan => {
+            let mut payload = Vec::with_capacity(plan_json.len() + 1);
+            payload.extend_from_slice(plan_json);
+            payload.push(b'\n');
             writer
-                .write_all(plan_json)
-                .and_then(|()| writer.write_all(b"\n"))
+                .write_all(&payload)
                 .and_then(|()| writer.flush())
                 .map_err(|err| format!("write unpack plan response: {err}"))?;
             let _ = writer.shutdown(Shutdown::Write);

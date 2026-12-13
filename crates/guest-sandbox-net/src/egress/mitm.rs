@@ -2324,12 +2324,16 @@ mod tests {
         let (up_addr, up_roots, server_task) = spawn_test_upstream_server().await;
         let (_authority, policies, mut proxy, connector) = make_test_mitm_proxy(up_addr, up_roots);
 
+        let dial_started = Arc::new(AtomicBool::new(false));
+        let dial_started_clone = Arc::clone(&dial_started);
         let dial_completed = Arc::new(AtomicBool::new(false));
         let dial_completed_clone = Arc::clone(&dial_completed);
         proxy.use_dialer(Arc::new(move |_net, _addr, _timeout| {
+            let started = Arc::clone(&dial_started_clone);
             let done = Arc::clone(&dial_completed_clone);
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
                 let (client, _server) = tokio::io::duplex(4096);
                 Ok(Box::new(client) as BoxedAsyncStream)
@@ -2337,7 +2341,33 @@ mod tests {
         }));
 
         let grants = GrantStore::new();
-        let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(80))
+        let scb_ca = Arc::new(guest_sandbox_scb::CertAuthority::generate().unwrap());
+        let scb_dialer = Arc::new(
+            crate::egress::NetUpstreamDialer::with_native_roots(
+                Arc::clone(&policies),
+                Arc::new(ConnectionRegistry::new()),
+            )
+            .unwrap(),
+        );
+        let scb = Arc::new(ScbProxy::new(grants.clone(), scb_ca, scb_dialer));
+        let hybrid = Arc::new(ScbHybridConnections::new());
+        proxy.use_scb(scb, hybrid, Arc::new(AtomicBool::new(true)));
+
+        let (client, mut proxy_side) = tokio::io::duplex(32 * 1024);
+        let snap = policies.current();
+        let proxy_task = tokio::spawn(async move {
+            let class = classify(&mut proxy_side).await.unwrap();
+            let plan = plan_flow(&snap, class.class, &class.host, None, 443);
+            proxy.execute(proxy_side, class, &plan).await
+        });
+        let mut tls = connector
+            .connect(ServerName::try_from("api.github.com").unwrap(), client)
+            .await
+            .unwrap();
+
+        // Install the short-lived grant *after* CA generation, native root loading, and
+        // TLS handshake so slow CI runners never expire the grant before `evaluate_request`.
+        let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(200))
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         grants
@@ -2360,29 +2390,7 @@ mod tests {
                 }
             })])
             .unwrap();
-        let scb_ca = Arc::new(guest_sandbox_scb::CertAuthority::generate().unwrap());
-        let scb_dialer = Arc::new(
-            crate::egress::NetUpstreamDialer::with_native_roots(
-                Arc::clone(&policies),
-                Arc::new(ConnectionRegistry::new()),
-            )
-            .unwrap(),
-        );
-        let scb = Arc::new(ScbProxy::new(grants, scb_ca, scb_dialer));
-        let hybrid = Arc::new(ScbHybridConnections::new());
-        proxy.use_scb(scb, hybrid, Arc::new(AtomicBool::new(true)));
 
-        let (client, mut proxy_side) = tokio::io::duplex(32 * 1024);
-        let snap = policies.current();
-        let proxy_task = tokio::spawn(async move {
-            let class = classify(&mut proxy_side).await.unwrap();
-            let plan = plan_flow(&snap, class.class, &class.host, None, 443);
-            proxy.execute(proxy_side, class, &plan).await
-        });
-        let mut tls = connector
-            .connect(ServerName::try_from("api.github.com").unwrap(), client)
-            .await
-            .unwrap();
         tls.write_all(b"GET /v1/data HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
             .await
             .unwrap();
@@ -2396,6 +2404,10 @@ mod tests {
         assert!(head_str.starts_with("HTTP/1.1 403"), "got: {head_str}");
         assert!(head_str.contains("scb_grant_expired"), "got: {head_str}");
         assert!(!head_str.contains("must-not-leak-hybrid"));
+        assert!(
+            dial_started.load(std::sync::atomic::Ordering::SeqCst),
+            "custom dialer should have been entered before grant expiry"
+        );
         assert!(
             !dial_completed.load(std::sync::atomic::Ordering::SeqCst),
             "delayed dial should have been aborted on grant expiry"
