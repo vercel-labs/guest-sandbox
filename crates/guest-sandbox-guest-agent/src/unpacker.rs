@@ -357,12 +357,16 @@ fn fetch_unpack_plan_from_stream<S: Read + Write>(stream: &mut S) -> Result<Unpa
         .context("failed writing get_plan request")?;
     stream.flush().context("failed flushing get_plan request")?;
 
-    let mut limited = stream.take(MAX_UNPACK_PLAN_BYTES);
-    let plan = serde_json::Deserializer::from_reader(&mut limited)
-        .into_iter::<UnpackPlan>()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("empty response from vsock get_plan"))?
-        .context("failed parsing unpack plan from vsock get_plan")?;
+    let mut buf = Vec::new();
+    stream
+        .take(MAX_UNPACK_PLAN_BYTES)
+        .read_to_end(&mut buf)
+        .context("failed reading unpack plan from vsock get_plan")?;
+    if buf.is_empty() {
+        anyhow::bail!("empty response from vsock get_plan");
+    }
+    let plan: UnpackPlan =
+        serde_json::from_slice(&buf).context("failed parsing unpack plan from vsock get_plan")?;
     validate_unpack_plan(&plan)?;
     Ok(plan)
 }
@@ -2265,9 +2269,11 @@ mod tests {
                 let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
                 match req["op"].as_str().unwrap() {
                     "get_plan" => {
-                        let plan_json = r#"{"schema_version":1,"label":"vsock-test","layers":["sha256-layer0",{"path":"sha256-layer1","compression":"auto"},{"path":"02-final.tar","compression":"none"}],"oci_config":{"working_dir":"/workspace"}}"#;
+                        let plan_json = concat!(
+                            r#"{"schema_version":1,"label":"vsock-test","layers":["sha256-layer0",{"path":"sha256-layer1","compression":"auto"},{"path":"02-final.tar","compression":"none"}],"oci_config":{"working_dir":"/workspace"}}"#,
+                            "\n"
+                        );
                         stream.write_all(plan_json.as_bytes()).unwrap();
-                        stream.write_all(b"\n").unwrap();
                     }
                     "read_layer" => {
                         let idx = usize::try_from(req["index"].as_u64().unwrap()).unwrap();
@@ -2283,6 +2289,7 @@ mod tests {
                     other => panic!("unexpected op {other:?}"),
                 }
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 

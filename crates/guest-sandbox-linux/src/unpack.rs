@@ -450,12 +450,12 @@ fn handle_unpack_rpc_connection(
 
     match req {
         VsockUnpackRpcRequest::GetPlan => {
+            let mut payload = Vec::with_capacity(plan_json.len() + 1);
+            payload.extend_from_slice(plan_json);
+            payload.push(b'\n');
             stream
-                .write_all(plan_json)
-                .map_err(|err| format!("failed writing get_plan payload: {err}"))?;
-            stream
-                .write_all(b"\n")
-                .map_err(|err| format!("failed writing get_plan newline: {err}"))?;
+                .write_all(&payload)
+                .map_err(|err| format!("failed writing get_plan response: {err}"))?;
             let _ = stream.flush();
             let _ = stream.shutdown(Shutdown::Write);
             Ok(())
