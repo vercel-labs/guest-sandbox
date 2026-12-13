@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RuntimePrepSpec {
     /// Human/machine label for the VMM or runner binary (`"vz_runner"` or `"vmm_binary"`).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) binary_label: &'static str,
     /// CLI flag used to override the VMM/runner binary (`"--vz-runner"` or `"--vmm-binary"`).
     pub(crate) binary_cli_flag: &'static str,
