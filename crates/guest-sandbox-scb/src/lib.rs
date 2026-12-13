@@ -43,7 +43,9 @@ pub use authoring::{
     RefreshReport, RenderedGuestEnv, RenderedGuestFile, ResolvedSecretMaterial, SecretRef,
     SecretResolverRegistry, SecretSource,
 };
-pub use ca::CertAuthority;
+pub use ca::{
+    CertAuthority, LeafCert, CA_VALIDITY, LEAF_CACHE_LIMIT, LEAF_VALIDITY, MAX_CA_KEYPAIR_BYTES,
+};
 pub use connect::ConnectServer;
 pub use dial::{is_non_public_reserved, DialPolicy, IpCidr, PolicyAwareDialer};
 pub use error::{ErrorBody, ErrorCode, ScbError};
