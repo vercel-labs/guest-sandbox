@@ -6,6 +6,7 @@
 //! inter-sandbox service revocation to [`ManagedSandboxProvider`].
 
 pub mod agent;
+pub mod checkpoint;
 pub mod disk;
 pub mod egress_trust;
 mod engine;

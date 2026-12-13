@@ -16,7 +16,6 @@ guest-sandbox-oci = { path = "../guest-sandbox-oci" }
 guest-sandbox-scb = { path = "../guest-sandbox-scb" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing.workspace = true

@@ -3,12 +3,12 @@
 
 use crate::{
     checkpoint::{
-        create_unique_checkpoint_dir, file_sha256_hex, load_and_validate_manifest,
-        overlay_sparse_diff_extents, prepare_active_base_mem, prepare_restore_disk,
-        prune_stale_checkpoints, remove_regular_file_if_exists, resolve_egress_ca_metadata,
-        write_manifest_atomic, VmStateManifest, ACTIVE_BASE_MEM_FILE, CHECKPOINTS_DIR,
-        CHECKPOINT_DIFF_MEM_FILE, CHECKPOINT_DISK_FILE, CHECKPOINT_MEM_FILE, CHECKPOINT_STATE_FILE,
-        VM_STATE_MANIFEST_FILE, VM_STATE_MANIFEST_VERSION,
+        create_unique_checkpoint_dir, discard_checkpoint_artifacts, file_sha256_hex,
+        load_and_validate_manifest, overlay_sparse_diff_extents, prepare_active_base_mem,
+        prepare_restore_disk, prune_stale_checkpoints, remove_regular_file_if_exists,
+        resolve_egress_ca_metadata, write_manifest_atomic, VmStateManifest, ACTIVE_BASE_MEM_FILE,
+        CHECKPOINTS_DIR, CHECKPOINT_DIFF_MEM_FILE, CHECKPOINT_DISK_FILE, CHECKPOINT_MEM_FILE,
+        CHECKPOINT_STATE_FILE, VM_STATE_MANIFEST_FILE, VM_STATE_MANIFEST_VERSION,
     },
     config::{host_native_architecture, validate_ext4_disk_image},
 };
@@ -1536,33 +1536,11 @@ impl ProcessSpawner for FirecrackerSpawner {
     }
 
     fn discard_saved_state(&self, sandbox_dir: &Path) -> SandboxResult<()> {
-        let manifest_path = sandbox_dir.join(VM_STATE_MANIFEST_FILE);
-        match fs::remove_file(&manifest_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(SandboxError::provider(format!(
-                    "failed to remove saved VM state manifest {}: {error}",
-                    manifest_path.display()
-                )));
-            }
-        }
-        let checkpoints_root = sandbox_dir.join(CHECKPOINTS_DIR);
-        match fs::remove_dir_all(&checkpoints_root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(SandboxError::provider(format!(
-                    "failed to remove saved VM checkpoints {}: {error}",
-                    checkpoints_root.display()
-                )));
-            }
-        }
+        discard_checkpoint_artifacts(sandbox_dir)
         // Intentionally leave `<sandbox_dir>/active-base.mem` untouched:
         // `ManagedSandboxProvider` calls `discard_saved_state` immediately after
         // a restored VM enters `Running`, while the live Firecracker process
         // still relies on `active-base.mem` for any future `Diff` pause.
-        Ok(())
     }
 }
 

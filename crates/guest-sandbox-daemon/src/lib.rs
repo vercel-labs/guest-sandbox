@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 mod linux_runtime;
 mod pty_ws;
+mod runtime_prep;
 mod sandbox_sdk;
 mod scb;
 mod startup;
@@ -602,10 +603,10 @@ async fn ensure_runtime_and_image_with_cancel(
     initrd: Option<&FsPath>,
     offline: bool,
     startup: &Startup,
-) -> anyhow::Result<vz_runtime::DaemonRuntimePrep> {
+) -> anyhow::Result<runtime_prep::DaemonRuntimePrep> {
     let runtime_pull_phase = startup.phase("ensure_runtime_artifacts")?;
     let cancel_token = startup.cancellation();
-    let ensure_future = vz_runtime::ensure_daemon_runtime_and_image(
+    let ensure_future = vz_runtime::ensure_vz_daemon_runtime_and_image(
         explicit_image,
         vz_runner,
         kernel,
@@ -689,7 +690,7 @@ async fn ensure_linux_runtime_and_image_with_cancel(
     initrd: Option<&FsPath>,
     offline: bool,
     startup: &Startup,
-) -> anyhow::Result<linux_runtime::LinuxDaemonRuntimePrep> {
+) -> anyhow::Result<runtime_prep::DaemonRuntimePrep> {
     let runtime_pull_phase = startup.phase("ensure_runtime_artifacts")?;
     let cancel_token = startup.cancellation();
     let ensure_future = linux_runtime::ensure_linux_daemon_runtime_and_image(
@@ -772,7 +773,7 @@ async fn ensure_windows_runtime_and_image_with_cancel(
     initrd: Option<&FsPath>,
     offline: bool,
     startup: &Startup,
-) -> anyhow::Result<windows_runtime::WindowsDaemonRuntimePrep> {
+) -> anyhow::Result<runtime_prep::DaemonRuntimePrep> {
     let runtime_pull_phase = startup.phase("ensure_runtime_artifacts")?;
     let cancel_token = startup.cancellation();
     let ensure_future = windows_runtime::ensure_windows_daemon_runtime_and_image(
@@ -970,7 +971,7 @@ async fn run_owned_macos(
         &instance,
         pinned_image,
         vz_runner,
-        prep.cached_vz_runner,
+        prep.cached_vmm_binary,
         kernel,
         prep.cached_kernel,
         initrd,
