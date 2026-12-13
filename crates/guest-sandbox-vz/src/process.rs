@@ -7,14 +7,16 @@ use crate::{
     runner::{VzRunnerSession, VzShareSpec},
 };
 #[cfg(target_os = "macos")]
+use guest_sandbox_core::runtime::checkpoint::file_sha256_hex;
+#[cfg(target_os = "macos")]
 use guest_sandbox_core::runtime::{NetworkAttachment, VmResources};
 #[cfg(target_os = "macos")]
 use guest_sandbox_core::SandboxArchitecture;
 use guest_sandbox_core::{
     runtime::{
         checkpoint::{
-            create_unique_checkpoint_dir, discard_checkpoint_artifacts, file_sha256_hex,
-            prepare_restore_disk, prune_stale_checkpoints, read_manifest, resolve_checkpoint_path,
+            create_unique_checkpoint_dir, discard_checkpoint_artifacts, prepare_restore_disk,
+            prune_stale_checkpoints, read_manifest, resolve_checkpoint_path,
             resolve_egress_ca_metadata, validate_kernel_and_initrd_digests,
             validate_manifest_egress_ca, write_manifest_atomic, CHECKPOINTS_DIR,
             CHECKPOINT_DISK_FILE, VM_STATE_MANIFEST_FILE, VM_STATE_MANIFEST_VERSION,

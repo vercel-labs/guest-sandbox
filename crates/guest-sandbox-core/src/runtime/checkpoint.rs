@@ -84,6 +84,7 @@ pub fn create_unique_checkpoint_dir(checkpoints_root: &Path) -> SandboxResult<(S
     create_private_dir_all(checkpoints_root)?;
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
     let checkpoint_dir = checkpoints_root.join(&checkpoint_id);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
