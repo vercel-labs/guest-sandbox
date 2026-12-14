@@ -1985,7 +1985,9 @@ fn append_dir_no_symlinks_unix<W: io::Write>(
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
-            header.set_mode(u32::from(st.st_mode) & 0o7777);
+            #[allow(clippy::useless_conversion)]
+            let dir_mode = u32::from(st.st_mode) & 0o7777;
+            header.set_mode(dir_mode);
             header.set_mtime(u64::try_from(st.st_mtime).unwrap_or(0));
             header.set_cksum();
             tar.append_data(&mut header, &child_dst, io::empty())
