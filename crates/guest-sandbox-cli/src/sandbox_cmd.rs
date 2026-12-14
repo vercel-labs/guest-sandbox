@@ -1557,6 +1557,7 @@ fn append_workspace_dir<W: io::Write>(
                     tar,
                     &git_dir,
                     &git_dst,
+                    Path::new(""),
                     &canonical_root,
                     &mut skipped_symlinks,
                 )?;
@@ -1596,6 +1597,7 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     dst_prefix: &Path,
+    git_rel_prefix: &Path,
     canonical_root: &Path,
     skipped_symlinks: &mut Vec<String>,
 ) -> anyhow::Result<()> {
@@ -1619,6 +1621,7 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
             continue;
         }
         let child_dst = dst_prefix.join(&file_name);
+        let child_git_rel = git_rel_prefix.join(&file_name);
         if file_type.is_dir() {
             tar.append_dir(&child_dst, &child_src)
                 .with_context(|| format!("archive dir {}", child_src.display()))?;
@@ -1626,6 +1629,7 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 tar,
                 &child_src,
                 &child_dst,
+                &child_git_rel,
                 canonical_root,
                 skipped_symlinks,
             )?;
@@ -1638,9 +1642,9 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 continue;
             }
             let is_git_config = file_name == "config"
-                && (child_dst == Path::new(".git/config")
-                    || child_dst.starts_with(Path::new(".git/modules"))
-                    || child_dst.starts_with(Path::new(".git/worktrees")));
+                && (child_git_rel == Path::new("config")
+                    || child_git_rel.starts_with(Path::new("modules"))
+                    || child_git_rel.starts_with(Path::new("worktrees")));
             if is_git_config {
                 let raw = std::fs::read_to_string(&child_src)
                     .with_context(|| format!("read git config {}", child_src.display()))?;
@@ -2222,5 +2226,51 @@ mod tests {
                 "networkPolicy": { "mode": "allow-all" },
             })
         );
+    }
+
+    #[test]
+    fn workspace_copy_sanitizes_git_config_under_destination_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://user:supersecret@github.com/acme/demo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[http]\n\textraHeader = Authorization: Basic c2VjcmV0\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("FETCH_HEAD"), "secret-fetch-head\n").unwrap();
+        std::fs::write(tmp.path().join("README.md"), "hello\n").unwrap();
+
+        let gz = build_upload_tar_gz(
+            tmp.path(),
+            "/vercel/sandbox",
+            UploadWalkOptions {
+                workspace_copy: true,
+                include_git: true,
+            },
+        )
+        .unwrap();
+        let decoder = flate2::read::GzDecoder::new(gz.as_slice());
+        let mut archive = tar::Archive::new(decoder);
+        let mut git_config = None;
+        let mut saw_fetch_head = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            if path == "vercel/sandbox/.git/config" {
+                let mut contents = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut contents).unwrap();
+                git_config = Some(contents);
+            }
+            if path.ends_with("FETCH_HEAD") {
+                saw_fetch_head = true;
+            }
+        }
+        assert!(!saw_fetch_head, "FETCH_HEAD must be omitted");
+        let cfg = git_config.expect("sanitized .git/config must be present");
+        assert!(cfg.contains("https://github.com/acme/demo.git"), "{cfg}");
+        assert!(!cfg.contains("supersecret"), "{cfg}");
+        assert!(!cfg.contains("extraHeader"), "{cfg}");
+        assert!(!cfg.contains("c2VjcmV0"), "{cfg}");
     }
 }
