@@ -56,6 +56,7 @@ eval "$(guest-sandbox env --start)"
 For isolated CI runs or orchestrator-owned lifecycles, start a standalone daemon with its own private state directory:
 
 ```sh
+mkdir -p -m 700 ~/.guest-sandbox
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
@@ -81,11 +82,11 @@ Guests have no host network interface. All outbound TCP, UDP, and DNS traffic tr
 
 ## Workspace Layout
 
-| Area                      | Crates / Packages                                                                                                                                  |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Core & networking         | `guest-sandbox-core`, `guest-sandbox-net`, `guest-sandbox-scb`, `guest-sandbox-oci`, `guest-sandbox-protocol`                                      |
-| Guest & hypervisors       | `guest-sandbox-guest-agent`, `guest-sandbox-vz` + `tools/guest-sandbox-vz`, `guest-sandbox-linux`, `guest-sandbox-windows` + `guest-sandbox-win32` |
-| Binaries, packages & docs | `guest-sandbox-daemon`, `guest-sandbox-cli`, `guest-sandbox-xtask`, `packages/npm/guest-sandbox`, `packages/guest-sandbox-client`, `apps/docs`     |
+| Area | Crates / Packages |
+| --- | --- |
+| Core & networking | `guest-sandbox-core`, `guest-sandbox-net`, `guest-sandbox-scb`, `guest-sandbox-oci`, `guest-sandbox-protocol` |
+| Guest & hypervisors | `guest-sandbox-guest-agent`, `guest-sandbox-vz` + `tools/guest-sandbox-vz`, `guest-sandbox-linux`, `guest-sandbox-windows` + `guest-sandbox-win32` |
+| Binaries, packages & docs | `guest-sandbox-daemon`, `guest-sandbox-cli`, `guest-sandbox-xtask`, `packages/npm/guest-sandbox`, `packages/guest-sandbox-client`, `apps/docs` |
 
 ## Development
 
