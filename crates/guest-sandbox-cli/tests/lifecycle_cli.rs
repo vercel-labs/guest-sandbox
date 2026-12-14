@@ -162,7 +162,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     );
     assert!(env_ps.contains("$env:GUEST_SANDBOX_ENDPOINT = 'http://127.0.0.1:"));
 
-    // 4. `create --name demo --persistent -p 3000 --json`
+    // 4. `create --name demo --persistent --vcpus 2 --memory-mib 2048 -p 3000 --json`
     let create_out = run_cli(
         &[
             "create",
@@ -171,6 +171,10 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "--name",
             "demo",
             "--persistent",
+            "--vcpus",
+            "2",
+            "--memory-mib",
+            "2048",
             "-p",
             "3000",
             "--json",
@@ -286,7 +290,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     );
     assert_ok(&snap_rm, "snapshot rm");
 
-    // 8b. `fork` from running sandbox + verify cloned file + fork from stopped sandbox
+    // 8b. `fork` from running sandbox (partial resource override inherits source memory) + verify cloned file
     let fork_running_out = run_cli(
         &[
             "fork",
@@ -295,6 +299,8 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             "demo",
             "--name",
             "demo-fork",
+            "--vcpus",
+            "4",
             "--json",
         ],
         &base_env,
@@ -304,6 +310,8 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
             .expect("fork running json");
     assert_eq!(fork_running_json["sandbox"]["name"], "demo-fork");
     assert_eq!(fork_running_json["sandbox"]["persistent"], true);
+    assert_eq!(fork_running_json["sandbox"]["resources"]["vcpus"], 4);
+    assert_eq!(fork_running_json["sandbox"]["resources"]["memoryMib"], 2048);
 
     let fork_dst = tmp.path().join("fork-hello.txt");
     let cp_fork_down = run_cli(

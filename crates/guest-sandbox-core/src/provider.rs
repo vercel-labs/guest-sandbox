@@ -781,7 +781,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                 persistent,
                 persist_processes: false,
                 labels: request.labels.unwrap_or_else(|| source.info.labels.clone()),
-                resources: request.resources.unwrap_or(source.info.resources),
+                resources: source.info.resources.merge_override(request.resources),
                 status: SandboxStatus::Created,
                 status_updated_at_unix_ms: now,
                 architecture: source.info.architecture,

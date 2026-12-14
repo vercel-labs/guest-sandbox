@@ -440,7 +440,7 @@ impl ManagedSandboxProvider {
             return Err(SandboxError::unsupported("persistent_processes"));
         }
 
-        let requested_resources = request.resources.unwrap_or(source_info.resources);
+        let requested_resources = source_info.resources.merge_override(request.resources);
         let effective = VmResources::from_request(Some(requested_resources))?;
         let route_requests = request.routes.clone().unwrap_or(source_routes);
         let timeout_ms = request.timeout_ms.or(source_info.timeout_ms);
