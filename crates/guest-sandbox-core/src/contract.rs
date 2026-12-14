@@ -673,38 +673,46 @@ pub fn validate_host_mount_specs(specs: &[HostMountSpec]) -> SandboxResult<Vec<H
     for spec in specs {
         validated.push(validate_host_mount_spec(spec)?);
     }
-    for (idx, left) in validated.iter().enumerate() {
-        for right in &validated[idx + 1..] {
-            if guest_paths_overlap(&left.guest_path, &right.guest_path) {
-                return Err(SandboxError::invalid_request(format!(
-                    "mount guestPath {:?} overlaps with {:?}",
-                    right.guest_path, left.guest_path
-                )));
-            }
-            // Reject overlapping host paths whenever either mount is writable so an
-            // untrusted guest cannot replace a nested mount source with a symlink
-            // through a parent writable share across stop/resume.
-            if (!left.read_only || !right.read_only)
-                && host_paths_overlap(Path::new(&left.host_path), Path::new(&right.host_path))
-            {
-                return Err(SandboxError::invalid_request(format!(
-                    "mount hostPath {:?} overlaps with writable mount {:?}",
-                    right.host_path, left.host_path
-                )));
-            }
-        }
-    }
+    check_host_mount_overlaps(&validated)?;
     Ok(validated)
 }
 
 /// Re-validate already-canonicalized persisted [`HostMountSpec`]s on sandbox resume,
 /// refusing any mount whose `host_path` (or ancestor) has been replaced by a symlink
 /// redirecting to a different canonical location.
+///
+/// Unlike [`validate_host_mount_specs`], this never recanonicalizes a persisted
+/// `host_path` into a new accepted path after checking it: it validates every stored
+/// path in-place against its exact persisted canonical path and checks overlap
+/// invariants directly on the verified specs.
 pub fn revalidate_persisted_host_mount_specs(
     specs: &[HostMountSpec],
 ) -> SandboxResult<Vec<HostMountSpec>> {
+    let mut validated = Vec::with_capacity(specs.len());
     for spec in specs {
+        if spec.host_path.trim().is_empty() {
+            return Err(SandboxError::invalid_request(
+                "mount hostPath must not be empty",
+            ));
+        }
+        if spec.host_path.contains('\0') {
+            return Err(SandboxError::invalid_request(
+                "mount hostPath must not contain NUL",
+            ));
+        }
         let stored = Path::new(&spec.host_path);
+        if !stored.is_absolute() {
+            return Err(SandboxError::invalid_request(format!(
+                "persisted mount hostPath {:?} must be an absolute path",
+                spec.host_path
+            )));
+        }
+        if stored.parent().is_none() {
+            return Err(SandboxError::invalid_request(format!(
+                "mount hostPath {:?} must not be the host root directory",
+                spec.host_path
+            )));
+        }
         let meta = std::fs::symlink_metadata(stored).map_err(|error| {
             SandboxError::invalid_request(format!(
                 "persisted mount hostPath {:?} could not be inspected on resume: {error}",
@@ -729,8 +737,63 @@ pub fn revalidate_persisted_host_mount_specs(
                 spec.host_path
             )));
         }
+        let guest_path = validate_host_mount_guest_path(&spec.guest_path)?;
+        validated.push(HostMountSpec {
+            host_path: spec.host_path.clone(),
+            guest_path,
+            read_only: spec.read_only,
+        });
     }
-    validate_host_mount_specs(specs)
+    check_host_mount_overlaps(&validated)?;
+    Ok(validated)
+}
+
+fn check_host_mount_overlaps(validated: &[HostMountSpec]) -> SandboxResult<()> {
+    for (idx, left) in validated.iter().enumerate() {
+        for right in &validated[idx + 1..] {
+            if guest_paths_overlap(&left.guest_path, &right.guest_path) {
+                return Err(SandboxError::invalid_request(format!(
+                    "mount guestPath {:?} overlaps with {:?}",
+                    right.guest_path, left.guest_path
+                )));
+            }
+            // Reject overlapping host paths whenever either mount is writable so an
+            // untrusted guest cannot replace a nested mount source with a symlink
+            // through a parent writable share across stop/resume.
+            if (!left.read_only || !right.read_only)
+                && host_paths_overlap(Path::new(&left.host_path), Path::new(&right.host_path))
+            {
+                return Err(SandboxError::invalid_request(format!(
+                    "mount hostPath {:?} overlaps with writable mount {:?}",
+                    right.host_path, left.host_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject any host-path overlap between `candidate` mounts and `existing` mounts
+/// from another sandbox whenever either mount is writable, preventing a guest with
+/// a writable parent directory share from replacing another sandbox's nested mount
+/// source with a symlink.
+pub fn check_cross_sandbox_host_mount_overlaps(
+    candidate: &[HostMountSpec],
+    existing: &[HostMountSpec],
+) -> SandboxResult<()> {
+    for left in candidate {
+        for right in existing {
+            if (!left.read_only || !right.read_only)
+                && host_paths_overlap(Path::new(&left.host_path), Path::new(&right.host_path))
+            {
+                return Err(SandboxError::conflict(format!(
+                    "mount hostPath {:?} overlaps with writable mount {:?} on another sandbox",
+                    left.host_path, right.host_path
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn host_paths_overlap(a: &Path, b: &Path) -> bool {
@@ -1920,5 +1983,66 @@ mod tests {
             },
         ])
         .is_err());
+    }
+
+    #[test]
+    fn revalidates_persisted_host_mounts_and_rejects_cross_sandbox_writable_overlaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        let child = dir_a.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let canonical_parent = std::fs::canonicalize(&dir_a).unwrap().display().to_string();
+        let canonical_child = std::fs::canonicalize(&child).unwrap().display().to_string();
+
+        // Cross-sandbox overlap rejects writable parent + nested child, while allowing read-only overlaps.
+        assert!(check_cross_sandbox_host_mount_overlaps(
+            &[HostMountSpec {
+                host_path: canonical_child.clone(),
+                guest_path: "/mnt/child".to_string(),
+                read_only: true,
+            }],
+            &[HostMountSpec {
+                host_path: canonical_parent.clone(),
+                guest_path: "/mnt/parent".to_string(),
+                read_only: false,
+            }],
+        )
+        .is_err());
+        assert!(check_cross_sandbox_host_mount_overlaps(
+            &[HostMountSpec {
+                host_path: canonical_child.clone(),
+                guest_path: "/mnt/child".to_string(),
+                read_only: true,
+            }],
+            &[HostMountSpec {
+                host_path: canonical_parent,
+                guest_path: "/mnt/parent".to_string(),
+                read_only: true,
+            }],
+        )
+        .is_ok());
+
+        // Revalidation preserves exact persisted canonical path and rejects symlink replacement.
+        let revalidated = revalidate_persisted_host_mount_specs(&[HostMountSpec {
+            host_path: canonical_child.clone(),
+            guest_path: "/mnt/child".to_string(),
+            read_only: true,
+        }])
+        .unwrap();
+        assert_eq!(revalidated[0].host_path, canonical_child);
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&child).unwrap();
+            std::os::unix::fs::symlink(&dir_b, &child).unwrap();
+            assert!(revalidate_persisted_host_mount_specs(&[HostMountSpec {
+                host_path: canonical_child,
+                guest_path: "/mnt/child".to_string(),
+                read_only: true,
+            }])
+            .is_err());
+        }
     }
 }

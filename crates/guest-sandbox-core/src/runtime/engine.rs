@@ -1056,6 +1056,17 @@ impl ManagedSandboxProvider {
                 let disk = record.disk.clone().ok_or_else(|| {
                     SandboxError::provider(format!("sandbox has no disk: {sandbox_id}"))
                 })?;
+                if !record.spec.local_mounts.is_empty() {
+                    for (other_id, other) in &state.sandboxes {
+                        if *other_id == sandbox_id || other.spec.local_mounts.is_empty() {
+                            continue;
+                        }
+                        crate::check_cross_sandbox_host_mount_overlaps(
+                            &record.spec.local_mounts,
+                            &other.spec.local_mounts,
+                        )?;
+                    }
+                }
                 (
                     record.info.clone(),
                     disk,
@@ -2019,6 +2030,17 @@ impl ManagedSandboxProvider {
         spec: RetainedSpec,
     ) -> SandboxResult<(u64, Arc<Mutex<()>>)> {
         let mut state = self.lock_state()?;
+        if !spec.local_mounts.is_empty() {
+            for other in state.sandboxes.values() {
+                if other.spec.local_mounts.is_empty() {
+                    continue;
+                }
+                crate::check_cross_sandbox_host_mount_overlaps(
+                    &spec.local_mounts,
+                    &other.spec.local_mounts,
+                )?;
+            }
+        }
         let sandbox_id = info.id;
         let incarnation = state.insert(SandboxRecord::new(info, spec))?;
         let op = Arc::clone(&state.record(sandbox_id)?.op);
