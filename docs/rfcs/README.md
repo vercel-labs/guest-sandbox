@@ -39,15 +39,16 @@ interfaces, and failure semantics.
   (`run`, `create`, `ls`/`list`, `exec`, `connect`, `stop`, `rm`, `cp`,
   `snapshot {create, ls, rm}`, `grants`, `daemon`, `env`, `doctor`, `runtime`,
   `image`), `.gitignore`-aware `--copy` with fail-closed `.git/config`
-  sanitization, built-in `--grant` SCB presets, and protocol v6 interactive PTY
-  support over `GET /v1/local/sandboxes/{sandbox_id}/pty` (Phase 2B `--mount`
-  deferred post-`v0.1.0`).
+  sanitization, built-in `--grant` SCB presets, protocol v6 interactive PTY
+  support over `GET /v1/local/sandboxes/{sandbox_id}/pty`, and opt-in host
+  directory mounts (`--mount` on macOS VirtioFS, Phase 2B).
 - [RFC 0016: Cross-Platform `Sandbox.fork()`](stage-2/0016-sandbox-fork.md) (Stage 2):
   Implementing `@vercel/sandbox`-compatible `Sandbox.fork()`
-  (`POST /v2/sandboxes/{sandbox_name}/fork`) with crash-consistent
-  `FIFREEZE`/`FITHAW` quiescence, CoW disk branching across macOS, Linux, and
-  Windows, atomic staging, and fail-closed `NetworkPolicy::deny_all()` and SCB
-  isolation (with live-process fork deferred to Phase 2).
+  (`POST /v2/sandboxes/{sandbox_name}/fork`) and the `guest-sandbox fork` CLI
+  command with crash-consistent `FIFREEZE`/`FITHAW` quiescence, CoW disk
+  branching across macOS, Linux, and Windows, atomic staging, and fail-closed
+  `NetworkPolicy::deny_all()` and SCB isolation (with live-process fork deferred
+  to Phase 2).
 
 ## Superseded RFCs
 
