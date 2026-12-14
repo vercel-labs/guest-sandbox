@@ -26,12 +26,13 @@ Common flags: `--copy <PATH>`, `--no-git`, `--mount <HOST>:<GUEST>[:ro|rw]`, `-i
 
 `--mount <HOST>:<GUEST>[:ro|rw]` (repeatable on `run` and `create`) shares an existing host directory into the guest via macOS VirtioFS (`guest-sandbox-vz`). Mounts default to read-only (`:ro`) when the mode suffix is omitted, refuse `/` and reserved guest system directories (`/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`), and cannot overlap `--copy`. Live host mounts are incompatible with `--persistent-processes` (`persistent: "processes"`). On Linux and Windows, `--mount` fails fast with an error recommending `--copy`.
 
-### `guest-sandbox create`, `ls`, `exec`, `connect`, `cp`, `snapshot`, `stop`, `rm`
+### `guest-sandbox create`, `fork`, `ls`, `exec`, `connect`, `cp`, `snapshot`, `stop`, `rm`
 
 Manage sandboxes on the auto-managed default daemon (or pass `--runtime-config` / `--endpoint` + `--token` to target a private daemon).
 
 ```bash
 guest-sandbox create --name dev -p 3000 --persistent --grant ai-gateway
+guest-sandbox fork dev --name dev-branch --grant ai-gateway
 guest-sandbox ls
 guest-sandbox exec dev -- node -v
 guest-sandbox exec -it dev

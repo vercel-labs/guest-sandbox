@@ -695,12 +695,14 @@ implementation + live nested-WHP qualification (`whp_e2e` on Windows 11 LTSC
   `whp: { state: "ready" }`, `sparseStorage: { state: "supported", filesystem: "NTFS" }`,
   and the Windows 11 Dev Drive tip.
 
-One operational question remains open ahead of Phase 1 external beta:
+One operational item remains in flight ahead of Phase 1 external beta:
 
-1. **Authenticode signing publisher selection:** Does Vercel already hold a
-   cloud-backed HSM Authenticode certificate with existing SmartScreen
-   publisher reputation, or should we provision Azure Artifact Signing via
-   GitHub Actions OIDC ahead of Phase 1 external beta?
+1. **Authenticode signing rollout:** Selected Vercel's existing Azure Artifact
+   Signing account (`vercel-cli-signing`, `vercel-cli` certificate profile) via
+   GitHub Actions OIDC (`windows-code-signing` environment, staged in
+   [#31](https://github.com/vercel-labs/guest-sandbox/pull/31)); awaiting IT
+   app-registration provisioning (`AZURE_CLIENT_ID`) before republishing signed
+   `openvmm.exe` and Windows daemon/CLI release binaries.
 
 ## Future possibilities
 

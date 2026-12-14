@@ -65,6 +65,8 @@ enum Command {
     Run(run_cmd::RunArgs),
     /// Create a new sandbox on the local daemon.
     Create(sandbox_cmd::CreateArgs),
+    /// Fork an existing running or stopped sandbox into an independent child sandbox.
+    Fork(sandbox_cmd::ForkArgs),
     /// List sandboxes on the local daemon.
     #[command(alias = "list")]
     Ls(sandbox_cmd::ListArgs),
@@ -244,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Create(create_args) => sandbox_cmd::run_create(create_args, offline).await?,
+        Command::Fork(fork_args) => sandbox_cmd::run_fork(fork_args, offline).await?,
         Command::Ls(list_args) => sandbox_cmd::run_list(list_args, offline).await?,
         Command::Exec(exec_args) => {
             let code = sandbox_cmd::run_exec(exec_args, offline).await?;

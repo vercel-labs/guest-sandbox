@@ -1,5 +1,5 @@
-//! High-level developer CLI commands (`daemon`, `env`, `create`, `ls`, `exec`, `connect`,
-//! `stop`, `rm`, `cp`, `snapshot`) backed by `guest-sandbox-daemon` (RFC 0015 Phase 1).
+//! High-level developer CLI commands (`daemon`, `env`, `create`, `fork`, `ls`, `exec`, `connect`,
+//! `stop`, `rm`, `cp`, `snapshot`) backed by `guest-sandbox-daemon` (RFC 0015 / RFC 0016).
 
 use crate::{
     daemon_client::{
@@ -224,6 +224,56 @@ pub(crate) struct CreateArgs {
     #[arg(long = "grants-file", value_name = "PATH")]
     pub(crate) grants_file: Option<PathBuf>,
     /// Network policy mode (`allow-all`, `deny-all`, `allow-list`).
+    #[arg(long, value_enum)]
+    pub(crate) network_policy: Option<NetworkPolicyArg>,
+    /// Allowed egress domains (repeatable; implies `allow-list` if `--network-policy` is omitted).
+    #[arg(long = "allowed-domain")]
+    pub(crate) allowed_domains: Vec<String>,
+    /// Emit full JSON response.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// `guest-sandbox fork` arguments.
+#[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct ForkArgs {
+    #[command(flatten)]
+    pub(crate) target: DaemonTargetArgs,
+    /// Source sandbox ID or name to fork from (may be running or stopped).
+    pub(crate) source: String,
+    /// Optional unique name for the forked sandbox.
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+    /// Number of vCPUs to allocate (inherits source resources if omitted).
+    #[arg(long)]
+    pub(crate) vcpus: Option<u16>,
+    /// Memory in MiB to allocate (inherits source resources if omitted).
+    #[arg(long)]
+    pub(crate) memory_mib: Option<u64>,
+    /// Timeout in seconds (inherits source timeout if omitted).
+    #[arg(long)]
+    pub(crate) timeout_secs: Option<u64>,
+    /// Guest port(s) to publish onto host loopback (repeatable; overrides source ports).
+    #[arg(short = 'p', long = "publish-port")]
+    pub(crate) ports: Vec<u16>,
+    /// Persist forked sandbox disk across stops (`persistent: true`).
+    #[arg(long, conflicts_with_all = ["persistent_processes", "ephemeral"])]
+    pub(crate) persistent: bool,
+    /// Persist live guest processes across stops (`persistent: "processes"`).
+    #[arg(long, conflicts_with_all = ["persistent", "ephemeral"])]
+    pub(crate) persistent_processes: bool,
+    /// Force the forked sandbox to be ephemeral (`persistent: false`), overriding source persistence.
+    #[arg(long, conflicts_with_all = ["persistent", "persistent_processes"])]
+    pub(crate) ephemeral: bool,
+    /// Bind a built-in SCB credential preset (`ai-gateway`, `anthropic`, `openai`, `github`),
+    /// optionally overriding its secret source (`<preset>=env://VAR` or `<preset>=op://...`).
+    #[arg(long = "grant", value_name = "PRESET[=URI]")]
+    pub(crate) grants: Vec<String>,
+    /// Path to a custom SCB v0.1 authoring grants JSON array file.
+    #[arg(long = "grants-file", value_name = "PATH")]
+    pub(crate) grants_file: Option<PathBuf>,
+    /// Network policy mode (`allow-all`, `deny-all`, `allow-list`; defaults to fail-closed `deny-all`).
     #[arg(long, value_enum)]
     pub(crate) network_policy: Option<NetworkPolicyArg>,
     /// Allowed egress domains (repeatable; implies `allow-list` if `--network-policy` is omitted).
@@ -525,6 +575,86 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
         println!("{}", parsed.sandbox.name);
     }
     Ok(())
+}
+
+pub(crate) async fn run_fork(args: ForkArgs, offline: bool) -> anyhow::Result<()> {
+    validate_path_segment(&args.source, "source")?;
+    let conn = resolve_or_start_daemon(&args.target, offline).await?;
+    let (all_grants, allowed_domains) = compile_cli_grants_and_domains(
+        &args.grants,
+        args.grants_file.as_deref(),
+        args.timeout_secs,
+        args.network_policy,
+        &args.allowed_domains,
+    )?;
+    let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
+    let body = build_fork_payload(&args, network_policy);
+    let path = format!("/v2/sandboxes/{}/fork", args.source);
+    let resp = request_json(
+        &conn,
+        Method::POST,
+        &path,
+        Some(Bytes::from(body.to_string())),
+    )
+    .await?;
+    let parsed: SdkCreateSandboxResponse =
+        serde_json::from_value(resp.clone()).context("parse fork sandbox response")?;
+    if !all_grants.is_empty() {
+        let grants_path = format!(
+            "/v1/local/sandboxes/{}/grants",
+            parsed.sandbox.current_session_id
+        );
+        let payload = serde_json::to_vec(&all_grants).context("serialize SCB grants")?;
+        let _ = request_json(&conn, Method::PUT, &grants_path, Some(Bytes::from(payload)))
+            .await
+            .context("install SCB credential grants")?;
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("{}", parsed.sandbox.name);
+    }
+    Ok(())
+}
+
+fn build_fork_payload(args: &ForkArgs, network_policy: Option<Value>) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(name) = &args.name {
+        obj.insert("name".to_owned(), Value::String(name.clone()));
+    }
+    if !args.ports.is_empty() {
+        obj.insert("ports".to_owned(), json!(args.ports));
+    }
+    if let Some(timeout_secs) = args.timeout_secs {
+        obj.insert(
+            "timeout".to_owned(),
+            Value::Number(timeout_secs.saturating_mul(1000).into()),
+        );
+    }
+    if args.vcpus.is_some() || args.memory_mib.is_some() {
+        let mut resources = serde_json::Map::new();
+        if let Some(vcpus) = args.vcpus {
+            resources.insert("vcpus".to_owned(), Value::Number(vcpus.into()));
+        }
+        if let Some(mem) = args.memory_mib {
+            resources.insert("memoryMib".to_owned(), Value::Number(mem.into()));
+        }
+        obj.insert("resources".to_owned(), Value::Object(resources));
+    }
+    if args.persistent_processes {
+        obj.insert(
+            "persistent".to_owned(),
+            Value::String("processes".to_owned()),
+        );
+    } else if args.persistent {
+        obj.insert("persistent".to_owned(), Value::Bool(true));
+    } else if args.ephemeral {
+        obj.insert("persistent".to_owned(), Value::Bool(false));
+    }
+    if let Some(policy) = network_policy {
+        obj.insert("networkPolicy".to_owned(), policy);
+    }
+    Value::Object(obj)
 }
 
 async fn fetch_routes_by_sandbox(conn: &DaemonConnection) -> BTreeMap<String, String> {
@@ -2047,6 +2177,50 @@ mod tests {
                 "guestPath": "/mnt/data",
                 "readOnly": true,
             }])
+        );
+    }
+
+    #[test]
+    fn builds_fork_payload_omitting_inherited_fields_and_encoding_overrides() {
+        let minimal = ForkArgs {
+            target: DaemonTargetArgs::default(),
+            source: "demo".to_owned(),
+            name: None,
+            vcpus: None,
+            memory_mib: None,
+            timeout_secs: None,
+            ports: Vec::new(),
+            persistent: false,
+            persistent_processes: false,
+            ephemeral: false,
+            grants: Vec::new(),
+            grants_file: None,
+            network_policy: None,
+            allowed_domains: Vec::new(),
+            json: false,
+        };
+        assert_eq!(build_fork_payload(&minimal, None), json!({}));
+
+        let overridden = ForkArgs {
+            name: Some("demo-fork".to_owned()),
+            vcpus: Some(4),
+            memory_mib: Some(2048),
+            timeout_secs: Some(600),
+            ports: vec![3000, 8080],
+            ephemeral: true,
+            ..minimal
+        };
+        let policy = Some(json!({ "mode": "allow-all" }));
+        assert_eq!(
+            build_fork_payload(&overridden, policy),
+            json!({
+                "name": "demo-fork",
+                "ports": [3000, 8080],
+                "timeout": 600_000,
+                "resources": { "vcpus": 4, "memoryMib": 2048 },
+                "persistent": false,
+                "networkPolicy": { "mode": "allow-all" },
+            })
         );
     }
 }

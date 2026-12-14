@@ -394,6 +394,22 @@ pub struct SandboxResources {
     pub disk_mib: Option<u64>,
 }
 
+impl SandboxResources {
+    /// Merge an optional partial override onto a base resource allocation,
+    /// preserving any omitted fields from `self`.
+    #[must_use]
+    pub fn merge_override(self, override_resources: Option<Self>) -> Self {
+        let Some(override_resources) = override_resources else {
+            return self;
+        };
+        Self {
+            vcpus: override_resources.vcpus.or(self.vcpus),
+            memory_mib: override_resources.memory_mib.or(self.memory_mib),
+            disk_mib: override_resources.disk_mib.or(self.disk_mib),
+        }
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
