@@ -1075,6 +1075,9 @@ pub(crate) fn ensure_mounts_do_not_collide_with_copy(
     mounts: &[guest_sandbox_core::HostMountSpec],
     copy_target_dir: &str,
 ) -> anyhow::Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
     let normalized_target = normalize_posix_abs_path(copy_target_dir)?;
     for mount in mounts {
         if guest_sandbox_core::guest_paths_overlap(&mount.guest_path, &normalized_target) {
