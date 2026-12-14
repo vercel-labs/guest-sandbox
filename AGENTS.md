@@ -23,15 +23,25 @@ invariants for contributors and coding agents working in `guest-sandbox`.
 - `crates/guest-sandbox-vz`: Apple Silicon macOS `Virtualization.framework`
   hypervisor adapter (supervising `tools/guest-sandbox-vz` and the air-gapped
   OCI-to-ext4 unpacker).
+- `crates/guest-sandbox-linux`: Rootless Linux KVM Firecracker hypervisor
+  adapter.
+- `crates/guest-sandbox-windows`: Windows 11 WHP / OpenVMM hypervisor adapter.
+- `crates/guest-sandbox-win32`: Quarantined Windows FFI primitives (`acl`,
+  `console`, `path`, `process`, `sparse`).
 - `crates/guest-sandbox-daemon`: Unified HTTP daemon serving `/health`,
-  `/capabilities`, `/v3/sandboxes`, and `/v2/sandboxes`.
-- `crates/guest-sandbox-cli`: CLI for host VZ capabilities, OCI-to-ext4 image
-  unpacking, ext4 verification, runtime disk bundles, and daemon grants.
+  `/capabilities`, `/v3/sandboxes`, `/v2/sandboxes`, and `/v1/local/sandboxes`.
+- `crates/guest-sandbox-cli`: Developer CLI (`run`, `create`, `exec`, `connect`,
+  `ls`, `cp`, `snapshot`, `stop`, `rm`, `daemon`, `env`, `grants`, `doctor`,
+  `image`, `runtime`).
+- `crates/guest-sandbox-xtask`: Build, release, and compliance notice tooling.
 - `tools/guest-sandbox-vz`: First-party Swift `Virtualization.framework` runner
-  with direct kernel boot, vsock bridging, socketpair networking, Rosetta, and
-  save/restore.
+  with direct kernel boot, vsock bridging, socketpair networking, Rosetta,
+  directory shares, and save/restore.
+- `packages/npm/guest-sandbox`: Cross-platform npm binary wrapper
+  (`optionalDependencies`).
 - `packages/guest-sandbox-client`: TypeScript client targeting `/health`,
-  `/capabilities`, and `/v2/sandboxes`.
+  `/capabilities`, `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants`.
+- `apps/docs`: Geistdocs documentation site (`guest-sandbox.labs.vercel.dev`).
 - `docs/rfcs/`: Architecture RFCs.
 - `docs/specs/`: Protocol/proxy specifications and declarative conformance
   fixtures (including `sandbox-credential-binding-v0.1.md` and `conformance/v0.1/`).

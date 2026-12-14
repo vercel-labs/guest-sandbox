@@ -1,187 +1,95 @@
 # guest-sandbox
 
-`guest-sandbox` is a local virtual machine substrate implementing a
-Vercel Sandbox-compatible (`/v3/sandboxes` and `/v2/sandboxes`) HTTP API. It
-runs isolated Linux sandboxes on a developer machine with commands, file I/O,
-port routes, snapshots, and a host-side authenticating egress proxy so real API
-credentials never live inside guest VMs.
+Run real Linux microVMs on your own machine behind a [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox)-compatible HTTP API.
 
-## Architecture
+`guest-sandbox` boots a pinned Linux kernel directly on your host hypervisor with no Docker Desktop, no `sudo`, and no host TAP devices. Every VM runs behind a host-side [Sandbox Credential Binding](https://sandbox-credential-binding.labs.vercel.dev) egress proxy so real API keys stay on your machine and never enter guest memory, logs, or snapshots.
 
-- **Sandbox-compatible HTTP API (`/v3/sandboxes`, `/v2/sandboxes`)**: Compatible
-  with `@vercel/sandbox` 5.x and the included `@vercel-labs/guest-sandbox-client`
-  TypeScript client, plus `/health` and `/capabilities`.
-- **Stage B authenticating egress proxy**: Guest VMs run behind an in-process
-  pure-Rust `smoltcp` userspace network stack (`guest-sandbox-net`) embedding
-  the Sandbox Credential Binding proxy (`guest-sandbox-scb`). Guests hold
-  sentinel placeholder tokens; the host proxy enforces allow-lists and subnets,
-  terminates TLS using a guest-trusted local CA only for matched hosts with
-  transform/match/forwarding or grant rules, injects real headers on the wire
-  under bounded leases, and brokers explicit sandbox-to-sandbox HTTP services.
-- **Native macOS `Virtualization.framework` backend (`guest-sandbox-vz`)**:
-  Apple Silicon macOS boots a pinned Linux kernel directly (`VZLinuxBootLoader`)
-  via the first-party `guest-sandbox-vz` Swift runner with a minimal initramfs
-  PID 1 guest agent, pure OCI ext4 root filesystems, `virtio-vsock` RPCs,
-  inherited `socketpair(AF_UNIX, SOCK_DGRAM)` networking into
-  `guest-sandbox-net`, and live VM memory save/restore (`persistent: "processes"`).
-- **Rootless Linux KVM Firecracker backend (`guest-sandbox-linux`)**: Linux
-  hosts (`x86_64`, `arm64`, and Windows 11 WSL2 with nested virtualization) boot
-  the same pinned Linux kernel, initramfs PID 1 guest agent, and pure OCI ext4
-  root filesystems under Firecracker without `sudo`, host `TAP` devices, or
-  unprivileged user namespaces. PID 1 bridges guest `eth0` (`IFF_TAP`) over
-  `AF_VSOCK` into `guest-sandbox-net`, pulls OCI layers over `AF_VSOCK` in an
-  air-gapped unpacker microVM, clones disks via `FICLONE` or sparse
-  `SEEK_DATA`/`SEEK_HOLE` copy, and supports `persistent: "processes"` using
-  sparse `Diff` snapshots with `SEEK_DATA` overlay.
-- **Backend-agnostic runtime abstraction**: `guest-sandbox-core::runtime`
-  separates VM lifecycle, disk management, networking, command execution, and
-  routing behind provider-neutral traits and contracts, ready for future Windows
-  backends.
-
-## Workspace Layout
-
-### Rust Crates
-
-- `crates/guest-sandbox-core`: Provider-neutral sandbox contract types,
-  network policy validation, backend-agnostic VM runtime
-  (`guest-sandbox-core::runtime`), and an in-memory test provider.
-- `crates/guest-sandbox-scb`: Pure-Rust Sandbox Credential Binding (SCB v0.1)
-  grant validator, Stage B HTTP/TLS credential proxy, and conformance suite.
-- `crates/guest-sandbox-net`: Pure-Rust in-process `smoltcp` userspace network
-  stack implementing `NetworkManager` / `NetworkSession` over socketpair fds and
-  embedding `guest-sandbox-scb`.
-- `crates/guest-sandbox-oci`: Native Rust OCI Distribution v2 client and pinned
-  GHCR runtime artifact installer (`runtime-lock.json`).
-- `crates/guest-sandbox-protocol`: Shared host/guest wire protocol over vsock.
-- `crates/guest-sandbox-guest-agent`: Static Linux PID 1 guest agent and
-  initramfs OCI-to-ext4 unpacker running inside sandbox microVMs for command
-  execution, file I/O, health probes, clock sync, and guest CA trust
-  bootstrapping.
-- `crates/guest-sandbox-vz`: Apple Silicon macOS `Virtualization.framework`
-  hypervisor adapter (supervising `tools/guest-sandbox-vz` over JSON-lines and
-  providing the air-gapped microVM OCI-to-ext4 unpacker), delegating lifecycle,
-  persistence, guest-agent RPC, and port proxying to
-  `guest-sandbox-core::runtime` and networking to `guest-sandbox-net`.
-- `crates/guest-sandbox-linux`: Rootless Linux KVM Firecracker hypervisor
-  adapter (driving Firecracker over its Unix API socket, `vsock`-streamed OCI
-  unpacking, sparse `Diff` + `SEEK_DATA` process persistence, and `/dev/kvm` /
-  WSL2 host readiness diagnostics), sharing `guest-sandbox-core::runtime` and
-  `guest-sandbox-net`.
-- `crates/guest-sandbox-daemon`: Unified HTTP daemon exposing `/health`,
-  `/capabilities`, `/v3/sandboxes`, and `/v2/sandboxes` (including sessions,
-  commands, logs, filesystem read/write/mkdir, snapshots, network policy,
-  credential-binding grants, and services) across macOS and Linux.
-- `crates/guest-sandbox-cli`: Command-line tooling for running and managing
-  local sandboxes (`run`, `create`, `ls`, `exec`, `connect`, `cp`, `snapshot`,
-  `stop`, `rm`), interactive PTY sessions, host diagnostics and capabilities
-  (`guest-sandbox doctor`), pulling pinned runtime artifacts, pulling/unpacking
-  OCI images into pure ext4 disks, validating ext4 images, and managing daemon
-  grants.
-
-### Virtualization Runner & Client
-
-- `tools/guest-sandbox-vz`: First-party Swift `Virtualization.framework` runner
-  exposing direct kernel boot, vsock bridging, inherited socketpair networking,
-  Rosetta, directory shares, and VM state save/restore over JSON-lines.
-- `packages/guest-sandbox-client`: Zero-dependency TypeScript client
-  (`@vercel-labs/guest-sandbox-client`) targeting `/health`, `/capabilities`,
-  `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants`.
+**[Documentation](https://guest-sandbox.labs.vercel.dev)** · **[Run a Coding Agent](https://guest-sandbox.labs.vercel.dev/docs/quickstart-coding-agent)** · **[Security & Credential Binding](https://guest-sandbox.labs.vercel.dev/docs/security)** · **[Architecture RFCs](docs/rfcs/README.md)**
 
 ## Quickstart
 
-### Run the daemon (in-memory provider)
+Install the prebuilt native binaries for macOS (Apple Silicon), Linux (x64 and arm64), or Windows (x64):
 
 ```sh
-mkdir -p -m 700 ~/.local/state/guest-sandbox
-cargo run -p guest-sandbox-daemon -- \
-  --instance-dir ~/.local/state/guest-sandbox/in-memory \
-  --in-memory
+npm install --global guest-sandbox
+guest-sandbox doctor
 ```
 
-The daemon prints a `guest-sandbox-daemon-ready` JSON event with its loopback
-endpoint URL.
+On your first `guest-sandbox run`, the CLI starts a per-user background daemon and pulls the pinned Linux kernel, hypervisor runner, and `node24` rootfs (verified by SHA-256 against `runtime-lock.json`).
 
-### Run the daemon on Apple Silicon macOS (`guest-sandbox-vz`)
+### Run a command or coding agent in a microVM
 
-On first run, `guest-sandbox-daemon` and `guest-sandbox` automatically pull and
-verify the pinned GHCR runtime artifacts (`guest-sandbox-vz`, `vmlinux-arm64`,
-`initrd-arm64.cpio.gz`, and the default `node24` pure-ext4 image) into
-`~/.cache/guest-sandbox/`:
+Start with an ephemeral one-shot run, or copy your repo (respecting `.gitignore` and stripping credentials from `.git/config`) and bind an API key at the host egress proxy for an interactive coding agent:
 
 ```sh
-mkdir -p -m 700 ~/.local/state/guest-sandbox
-cargo run -p guest-sandbox-daemon -- \
-  --instance-dir ~/.local/state/guest-sandbox/vz
+# Ephemeral one-shot command in a fresh Linux microVM
+guest-sandbox run --copy . -- node -e "console.log(process.platform, process.version)"
+
+# Interactive coding agent with host-side credential binding (keeps sandbox on exit)
+export AI_GATEWAY_API_KEY="vck_..."
+
+guest-sandbox run -it \
+  --copy . \
+  --grant ai-gateway \
+  --allowed-domain fx.sh \
+  --allowed-domain releases.fx.sh \
+  -- sh -c 'curl -fsSL https://fx.sh/setup.sh | bash && exec "$HOME/.local/bin/fx"'
 ```
 
-You can also pre-populate or inspect the runtime cache and arbitrary OCI images:
+On Apple Silicon macOS, you can also attach opt-in live host directory shares (`--mount <host>:<guest>[:ro|rw]`, read-only by default):
 
 ```sh
-cargo run -p guest-sandbox-cli -- runtime pull
-cargo run -p guest-sandbox-cli -- runtime status
-cargo run -p guest-sandbox-cli -- doctor --json
-cargo run -p guest-sandbox-cli -- image pull alpine:3.21
-cargo run -p guest-sandbox-cli -- image ls
-cargo run -p guest-sandbox-cli -- image rm alpine:3.21
+guest-sandbox run --mount ./datasets:/mnt/data:ro -- ls /mnt/data
 ```
 
-Pass `--offline` (or `GUEST_SANDBOX_OFFLINE=1`) to run strictly from pre-cached
-or explicitly provided files without network pulls. Sandboxes created with an
-OCI `image` (for example `alpine:3.21`, `node:24-slim`, or `caddy:2-alpine`)
-pull, unpack into a 30 GiB sparse ext4 disk under
-`~/.cache/guest-sandbox/images/oci/`, inherit OCI `WORKDIR`/`USER`/`ENV`, and
-support `x86_64` / `amd64` execution via Apple Rosetta when available.
+See the [coding-agent quickstart](https://guest-sandbox.labs.vercel.dev/docs/quickstart-coding-agent) for credential presets (`ai-gateway`, `anthropic`, `openai`, `github`), 1Password (`op://`) references, and copying edits back out.
 
-### Run the daemon on Linux KVM (`guest-sandbox-linux`)
+### Use with `@vercel/sandbox`
 
-On Linux (`x86_64`, `arm64`, or Windows 11 WSL2 with nested virtualization), the
-only host prerequisite is read/write access to `/dev/kvm` (typically via the
-`kvm` group: `sudo usermod -aG kvm "$USER"`, then open a new login shell). Check
-host readiness first:
+Start the local daemon if needed and export its endpoint and bearer token into your shell, then pass them to `@vercel/sandbox` (see the [SDK guide](https://guest-sandbox.labs.vercel.dev/docs/vercel-sandbox-sdk)):
 
 ```sh
-cargo run -p guest-sandbox-cli -- doctor
+eval "$(guest-sandbox env --start)"
+# PowerShell: guest-sandbox env --start --shell powershell | Invoke-Expression
 ```
 
-On first run, `guest-sandbox-daemon` and `guest-sandbox` automatically pull and
-verify the pinned multi-arch GHCR runtime artifacts (`firecracker`,
-`vmlinux-<arch>`, `initrd-<arch>.cpio.gz`, and the default `node24` pure-ext4
-image) into `~/.cache/guest-sandbox/`:
+For isolated CI runs or orchestrator-owned lifecycles, start a standalone daemon with its own private state directory:
 
 ```sh
-mkdir -p -m 700 ~/.local/state/guest-sandbox
-cargo run -p guest-sandbox-daemon -- \
-  --instance-dir ~/.local/state/guest-sandbox/kvm
+guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
-On WSL2, keep `--instance-dir` and `~/.cache/guest-sandbox` on the native Linux
-`ext4` filesystem (not `/mnt/c`).
+## Platforms
 
-### Use the TypeScript client
+- **macOS (Apple Silicon, arm64)**: Apple Virtualization.framework via `guest-sandbox-vz`, APFS copy-on-write disks, live process persistence (`persistent: "processes"`), optional Rosetta amd64 execution, and opt-in VirtioFS `--mount`.
+- **Linux (x86_64, arm64, and Windows 11 WSL2)**: Rootless Firecracker KVM (requires `/dev/kvm`), FICLONE / sparse disks, and live process persistence via sparse Diff snapshots.
+- **Windows 11 (x86_64)**: Static-CRT OpenVMM on Windows Hypervisor Platform (WHP), ReFS / NTFS sparse disks, and full disk persistence (`persistent: true`).
 
-```ts
-import { GuestSandboxClient } from "@vercel-labs/guest-sandbox-client";
+## How It Works
 
-const client = new GuestSandboxClient({
-  endpoint: process.env.GUEST_SANDBOX_ENDPOINT,
-  token: process.env.GUEST_SANDBOX_TOKEN,
-});
+### Isolated compute and filesystem
 
-const sandbox = await client.create({
-  runtime: "node24",
-  networkPolicy: "deny-all",
-});
+Every sandbox boots a pinned Kata Linux kernel with a static Rust PID 1 guest agent over vsock. Commands and interactive PTY sessions run inside per-command cgroup v2 leaves with `cgroup.kill` enforcement so backgrounded or `setsid` descendants cannot outlive timeouts or disconnects. Arbitrary OCI images (`alpine:3.21`, `node:24-slim`, and others) are unpacked inside an air-gapped microVM into pure ext4 disks.
 
-const cmd = await sandbox.runCommand({
-  cmd: "node",
-  args: ["--version"],
-  logs: true,
-});
-console.log(await cmd.stdout());
-await sandbox.stop();
-```
+### Zero-host-NIC networking and credential binding
+
+Guests have no host network interface. All outbound TCP, UDP, and DNS traffic traverses an in-process pure-Rust smoltcp network stack embedding the Sandbox Credential Binding v0.1 proxy. Guests receive opaque `scb_ph_v1_...` placeholders; the host proxy enforces network policy allow-lists, verifies TLS SNI against the HTTP Host header, checks grant TTLs on every request and active stream, and substitutes real secrets only on the wire.
+
+### Unified loopback daemon
+
+`guest-sandbox-daemon` binds `127.0.0.1` with per-instance bearer authentication and serves a Vercel Sandbox-compatible HTTP API (`/v2/sandboxes` and `/v3/sandboxes`) covering sandbox lifecycles, commands, streaming NDJSON logs, filesystem reads and writes, loopback port forwarding, snapshots, `fork`, network policy, and sandbox-to-sandbox services, alongside local endpoints for credential grants and interactive PTYs.
+
+## Workspace Layout
+
+| Area                      | Crates / Packages                                                                                                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Core & networking         | `guest-sandbox-core`, `guest-sandbox-net`, `guest-sandbox-scb`, `guest-sandbox-oci`, `guest-sandbox-protocol`                                      |
+| Guest & hypervisors       | `guest-sandbox-guest-agent`, `guest-sandbox-vz` + `tools/guest-sandbox-vz`, `guest-sandbox-linux`, `guest-sandbox-windows` + `guest-sandbox-win32` |
+| Binaries, packages & docs | `guest-sandbox-daemon`, `guest-sandbox-cli`, `guest-sandbox-xtask`, `packages/npm/guest-sandbox`, `packages/guest-sandbox-client`, `apps/docs`     |
 
 ## Development
+
+See [AGENTS.md](AGENTS.md) for workspace lint policy and security invariants.
 
 ```sh
 pnpm format:check
@@ -191,10 +99,6 @@ pnpm typecheck
 pnpm test
 ```
 
-## Design Documents
-
-See [docs/rfcs/README.md](docs/rfcs/README.md) for active architecture RFCs.
-
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
