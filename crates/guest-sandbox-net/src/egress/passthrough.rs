@@ -3,6 +3,9 @@
 use crate::egress::classify::{
     extract_uri_authority, extract_uri_scheme, find_header_terminator, Classification,
 };
+use crate::egress::http_relay::{
+    relay_http_response, GuestCloseMode, HttpResponseRelayOptions, HttpResponseRelayOutcome,
+};
 use crate::egress::mitm::{extract_origin_target, write_scb_error_response};
 use crate::egress::plan::{Plan, REASON_ALLOW_ALL, REASON_SUBNET_ALLOWED};
 use crate::egress::EgressProxy;
@@ -290,103 +293,46 @@ where
     }
 
     let mut up_reader = WireReader::new(up_rd);
-    let Some((raw_resp_head, parsed_resp)) = read_passthrough_response_head(
-        &mut up_reader,
-        &mut guest_wr,
-        &mut cancel_rx,
-        proxy.timeouts().upstream_header_timeout,
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-
-    if parsed_resp.status == 101 {
-        handle_passthrough_upgrade(
-            guest_reader,
-            guest_wr,
-            up_reader,
-            up_wr,
-            &req.headers,
-            &parsed_resp.headers,
-            &raw_resp_head,
-            upgrade,
-            cancel_rx,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    relay_passthrough_response(
-        &req.method,
-        parsed_resp,
-        &mut up_reader,
-        &mut guest_wr,
-        &mut cancel_rx,
-    )
-    .await
-}
-
-async fn relay_passthrough_response<R, W>(
-    req_method: &str,
-    parsed_resp: ParsedResponseHead,
-    up_reader: &mut WireReader<R>,
-    guest_wr: &mut W,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> NetResult<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let resp_body_mode =
-        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers).map_err(
-            |()| NetError::Backend("egress: malformed upstream response framing".to_string()),
-        )?;
-    let mut resp_headers = parsed_resp.headers;
-    strip_hop_by_hop_vec(&mut resp_headers, false);
-    resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("connection"));
-    if resp_body_mode == BodyMode::Chunked {
-        resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-        resp_headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
-    }
-    resp_headers.push(("Connection".to_string(), "close".to_string()));
-
-    let serialized = serialize_response_head(
-        parsed_resp.version,
-        parsed_resp.status,
-        &parsed_resp.reason,
-        &resp_headers,
-    );
-
-    let relay_fut = async {
-        guest_wr.write_all(&serialized).await?;
-        match resp_body_mode {
-            BodyMode::None => {}
-            BodyMode::ContentLength(len) => {
-                Box::pin(up_reader.stream_exact_to(guest_wr, len, false)).await?;
-            }
-            BodyMode::Chunked => {
-                Box::pin(up_reader.stream_chunked_to(guest_wr, false)).await?;
-            }
-            BodyMode::UntilEof => {
-                Box::pin(up_reader.stream_until_eof_to(guest_wr, false)).await?;
+    let relay_outcome = {
+        let relay_fut = relay_http_response(
+            &mut up_reader,
+            &mut guest_wr,
+            HttpResponseRelayOptions {
+                req_method: &req.method,
+                req_headers: &req.headers,
+                upgrade,
+                close_mode: GuestCloseMode::CloseAndShutdown,
+                header_timeout: Some(proxy.timeouts().upstream_header_timeout),
+                flush_each: false,
+                headers_sent: None,
+            },
+        );
+        tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => return Ok(()),
+            res = relay_fut => match res {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    let _ = guest_wr.shutdown().await;
+                    return Err(err);
+                }
             }
         }
-        guest_wr.flush().await?;
-        guest_wr.shutdown().await
     };
 
-    tokio::select! {
-        biased;
-        () = wait_cancelled(cancel_rx) => Ok(()),
-        res = relay_fut => {
-            if let Err(err) = res {
-                let _ = guest_wr.shutdown().await;
-                return Err(NetError::Backend(format!("egress: guest response write failed: {err}")));
-            }
-            Ok(())
-        }
+    if matches!(relay_outcome, HttpResponseRelayOutcome::Upgraded) {
+        let guest_joined = SplitStream {
+            rd: guest_reader.into_prefixed(),
+            wr: guest_wr,
+        };
+        let up_joined = SplitStream {
+            rd: up_reader.into_prefixed(),
+            wr: up_wr,
+        };
+        copy_bidirectional_cancellable(guest_joined, up_joined, cancel_rx).await;
     }
+
+    Ok(())
 }
 
 fn build_passthrough_request_head(
@@ -422,95 +368,6 @@ fn build_passthrough_request_head(
     }
     head_bytes.extend_from_slice(b"\r\n");
     head_bytes
-}
-
-async fn read_passthrough_response_head<R, W>(
-    up_reader: &mut WireReader<R>,
-    guest_wr: &mut W,
-    cancel_rx: &mut watch::Receiver<bool>,
-    upstream_header_timeout: Duration,
-) -> NetResult<Option<(Vec<u8>, ParsedResponseHead)>>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut remaining_hdr = crate::egress::MAX_UPSTREAM_RESPONSE_HEADER_BYTES;
-    loop {
-        let raw_head = tokio::select! {
-            biased;
-            () = wait_cancelled(cancel_rx) => return Ok(None),
-            res = up_reader.read_head_bounded(remaining_hdr, Some(upstream_header_timeout)) => {
-                let Ok(bytes) = res else {
-                    let _ = guest_wr.shutdown().await;
-                    return Err(NetError::Backend("egress: upstream response parse failed".to_string()));
-                };
-                bytes
-            }
-        };
-        remaining_hdr = remaining_hdr.saturating_sub(raw_head.len());
-        let Some(parsed) = parse_response_head(&raw_head) else {
-            let _ = guest_wr.shutdown().await;
-            return Err(NetError::Backend(
-                "egress: upstream response parse failed".to_string(),
-            ));
-        };
-        if (100..200).contains(&parsed.status) && parsed.status != 101 {
-            guest_wr.write_all(&raw_head).await.map_err(|err| {
-                NetError::Backend(format!("egress: guest response write failed: {err}"))
-            })?;
-            guest_wr.flush().await.map_err(|err| {
-                NetError::Backend(format!("egress: guest response write failed: {err}"))
-            })?;
-            continue;
-        }
-        return Ok(Some((raw_head, parsed)));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_passthrough_upgrade<GR, GW, UR, UW>(
-    guest_reader: WireReader<GR>,
-    mut guest_wr: GW,
-    up_reader: WireReader<UR>,
-    up_wr: UW,
-    req_headers: &[(String, String)],
-    resp_headers: &[(String, String)],
-    raw_resp_head: &[u8],
-    upgrade: bool,
-    cancel_rx: watch::Receiver<bool>,
-) -> NetResult<()>
-where
-    GR: AsyncRead + Unpin,
-    GW: AsyncWrite + Unpin,
-    UR: AsyncRead + Unpin,
-    UW: AsyncWrite + Unpin,
-{
-    let req_upgrade = header_first_ci(req_headers, "upgrade").unwrap_or("");
-    let resp_upgrade = header_first_ci(resp_headers, "upgrade").unwrap_or("");
-    if !upgrade || req_upgrade.is_empty() || !req_upgrade.eq_ignore_ascii_case(resp_upgrade) {
-        let _ = guest_wr.shutdown().await;
-        return Err(NetError::Backend(
-            "egress: upstream upgrade does not match the request".to_string(),
-        ));
-    }
-    guest_wr
-        .write_all(raw_resp_head)
-        .await
-        .map_err(|err| NetError::Backend(format!("egress: guest response write failed: {err}")))?;
-    guest_wr
-        .flush()
-        .await
-        .map_err(|err| NetError::Backend(format!("egress: guest response write failed: {err}")))?;
-    let guest_joined = SplitStream {
-        rd: guest_reader.into_prefixed(),
-        wr: guest_wr,
-    };
-    let up_joined = SplitStream {
-        rd: up_reader.into_prefixed(),
-        wr: up_wr,
-    };
-    copy_bidirectional_cancellable(guest_joined, up_joined, cancel_rx).await;
-    Ok(())
 }
 
 pub(crate) fn plan_dial_target(plan: &Plan) -> (String, u16, Option<IpAddr>) {

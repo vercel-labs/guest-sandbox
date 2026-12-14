@@ -3,18 +3,17 @@
 
 use crate::egress::classify::{extract_uri_scheme, Classification};
 use crate::egress::connections::DialContext;
+use crate::egress::http_relay::{
+    relay_http_response, GuestCloseMode, HttpResponseRelayOptions, HttpResponseRelayOutcome,
+};
 use crate::egress::passthrough::{
-    boxed_stream, detect_request_body_mode, detect_response_body_mode, header_first_ci,
-    is_upgrade_header_pair, parse_response_head, serialize_response_head, strip_hop_by_hop_vec,
-    strip_hop_by_hop_vec_protected, version_str, wait_cancelled, BodyMode, HeadReadError,
-    PrefixedStream, SplitStream, WireReader,
+    boxed_stream, detect_request_body_mode, is_upgrade_header_pair, strip_hop_by_hop_vec_protected,
+    version_str, wait_cancelled, BodyMode, HeadReadError, PrefixedStream, SplitStream, WireReader,
 };
 use crate::egress::plan::{normalize_host_name, plan_request, Plan};
 use crate::egress::service_conns::{ServiceContext, ServiceKey};
 use crate::egress::service_tls::authenticate_service;
-use crate::egress::{
-    EgressProxy, MAX_MITM_REQUEST_HEADER_BYTES, MAX_UPSTREAM_RESPONSE_HEADER_BYTES,
-};
+use crate::egress::{EgressProxy, MAX_MITM_REQUEST_HEADER_BYTES};
 use crate::error::{NetError, NetResult};
 use crate::policy::{valid_token, ForwardTarget, HeaderOp, HostRule, RequestFacts};
 use guest_sandbox_scb::proxy::BoxedAsyncStream;
@@ -63,13 +62,13 @@ where
         None
     };
 
-    let Some((mut rev_cancel_rx, _rev_reg)) =
+    let Some((rev_cancel_rx, _rev_reg)) =
         proxy.connections().add_cancel_for_revision(plan.revision)
     else {
         return Ok(());
     };
 
-    let (mut svc_cancel_rx, _svc_reg) = if let Some(ref key) = svc_key {
+    let (svc_cancel_rx, _svc_reg) = if let Some(ref key) = svc_key {
         let svc_store = proxy.services().expect("checked above");
         let svc_conns = proxy.service_conns().expect("checked above");
         let Some((rx, reg)) = svc_conns.add_cancel_if_active(key.clone(), || {
@@ -82,32 +81,22 @@ where
         (None, None)
     };
 
-    let mut dial_ctx = proxy.connections().dial_context(plan.revision);
+    let dial_ctx = proxy.connections().dial_context(plan.revision);
+    let mut cancel = MitmCancel::new(dial_ctx, rev_cancel_rx, svc_cancel_rx);
     let Some(tls_stream) = accept_mitm_tls(
         authority,
         guest,
         classification.prefix,
         plan,
         proxy.timeouts().handshake_timeout,
-        &mut dial_ctx,
-        &mut rev_cancel_rx,
-        &mut svc_cancel_rx,
+        &mut cancel,
     )
     .await?
     else {
         return Ok(());
     };
 
-    serve_mitm_loop(
-        proxy,
-        tls_stream,
-        plan,
-        svc_key.as_ref(),
-        &mut dial_ctx,
-        &mut rev_cancel_rx,
-        &mut svc_cancel_rx,
-    )
-    .await
+    serve_mitm_loop(proxy, tls_stream, plan, svc_key.as_ref(), &mut cancel).await
 }
 
 async fn run_scb_intercept<S>(
@@ -138,16 +127,57 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bundles the cancellation sources that can tear down an active MITM connection
+/// (policy revision, local `.internal` service registration, and hybrid SCB grant
+/// revocation), with optional per-request SCB grant expiry deadlines.
+struct MitmCancel {
+    dial_ctx: DialContext,
+    rev_cancel_rx: watch::Receiver<bool>,
+    svc_cancel_rx: Option<watch::Receiver<bool>>,
+    hybrid_cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+impl MitmCancel {
+    const fn new(
+        dial_ctx: DialContext,
+        rev_cancel_rx: watch::Receiver<bool>,
+        svc_cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Self {
+        Self {
+            dial_ctx,
+            rev_cancel_rx,
+            svc_cancel_rx,
+            hybrid_cancel_rx: None,
+        }
+    }
+
+    fn set_hybrid_cancel(&mut self, rx: Option<watch::Receiver<bool>>) {
+        self.hybrid_cancel_rx = rx;
+    }
+
+    async fn cancelled(&mut self) {
+        self.cancelled_or_deadline(None).await;
+    }
+
+    async fn cancelled_or_deadline(&mut self, deadline: Option<tokio::time::Instant>) {
+        tokio::select! {
+            biased;
+            () = self.dial_ctx.cancelled() => {}
+            () = wait_cancelled(&mut self.rev_cancel_rx) => {}
+            () = wait_optional_cancelled(&mut self.svc_cancel_rx) => {}
+            () = wait_optional_cancelled(&mut self.hybrid_cancel_rx) => {}
+            () = wait_optional_deadline(deadline) => {}
+        }
+    }
+}
+
 async fn accept_mitm_tls<S>(
     authority: &Arc<crate::egress::ca::EgressAuthority>,
     guest: S,
     prefix: Vec<u8>,
     plan: &Plan,
     handshake_timeout: Duration,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<Option<tokio_rustls::server::TlsStream<PrefixedStream<S>>>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -159,9 +189,7 @@ where
     );
     let start = tokio::select! {
         biased;
-        () = dial_ctx.cancelled() => return Ok(None),
-        () = wait_cancelled(rev_cancel_rx) => return Ok(None),
-        () = wait_optional_cancelled(svc_cancel_rx) => return Ok(None),
+        () = cancel.cancelled() => return Ok(None),
         res = acceptor_fut => {
             res.map_err(|_| NetError::Backend("egress: guest TLS handshake failed".to_string()))?
                 .map_err(|_| NetError::Backend("egress: guest TLS handshake failed".to_string()))?
@@ -182,9 +210,7 @@ where
     let hs_fut = tokio::time::timeout(handshake_timeout, start.into_stream(server_cfg));
     let tls_stream = tokio::select! {
         biased;
-        () = dial_ctx.cancelled() => return Ok(None),
-        () = wait_cancelled(rev_cancel_rx) => return Ok(None),
-        () = wait_optional_cancelled(svc_cancel_rx) => return Ok(None),
+        () = cancel.cancelled() => return Ok(None),
         res = hs_fut => {
             res.map_err(|_| NetError::Backend("egress: guest TLS handshake failed".to_string()))?
                 .map_err(|_| NetError::Backend("egress: guest TLS handshake failed".to_string()))?
@@ -231,20 +257,19 @@ async fn serve_mitm_loop<S>(
     tls_stream: tokio_rustls::server::TlsStream<PrefixedStream<S>>,
     plan: &Plan,
     svc_key: Option<&ServiceKey>,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (hybrid_conn_id, mut hybrid_cancel_rx, _hybrid_guard) =
+    let (hybrid_conn_id, hybrid_cancel_rx, _hybrid_guard) =
         if let Some(hybrid) = proxy.hybrid_conns() {
             let (id, rx, guard) = hybrid.register();
             (Some(id), Some(rx), Some(guard))
         } else {
             (None, None, None)
         };
+    cancel.set_hybrid_cancel(hybrid_cancel_rx);
 
     let (guest_rd, mut guest_wr) = tokio::io::split(tls_stream);
     let mut guest_reader = WireReader::new(guest_rd);
@@ -254,10 +279,7 @@ where
             &mut guest_reader,
             &mut guest_wr,
             proxy.timeouts().request_read_timeout,
-            dial_ctx,
-            rev_cancel_rx,
-            svc_cancel_rx,
-            &mut hybrid_cancel_rx,
+            cancel,
         )
         .await?
         {
@@ -273,10 +295,7 @@ where
             hybrid_conn_id,
             &mut guest_reader,
             &mut guest_wr,
-            dial_ctx,
-            rev_cancel_rx,
-            svc_cancel_rx,
-            &mut hybrid_cancel_rx,
+            cancel,
         )
         .await?;
         match turn {
@@ -302,10 +321,7 @@ where
                 copy_bidirectional_mitm_upgrade(
                     guest_joined,
                     up_joined,
-                    dial_ctx,
-                    rev_cancel_rx,
-                    svc_cancel_rx,
-                    &mut hybrid_cancel_rx,
+                    cancel,
                     scb_expiry_deadline,
                 )
                 .await;
@@ -337,10 +353,7 @@ async fn serve_mitm_one_request<S>(
         tokio::io::ReadHalf<tokio_rustls::server::TlsStream<PrefixedStream<S>>>,
     >,
     guest_wr: &mut tokio::io::WriteHalf<tokio_rustls::server::TlsStream<PrefixedStream<S>>>,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<MitmTurn>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -383,10 +396,7 @@ where
         &bound_grant_revisions,
         scb_expiry_deadline,
         guest_wr,
-        dial_ctx,
-        rev_cancel_rx,
-        svc_cancel_rx,
-        hybrid_cancel_rx,
+        cancel,
     )
     .await?
     else {
@@ -397,16 +407,7 @@ where
         serialize_request_head(&req.method, &out_target, req.version, &out_headers);
     let (up_rd, mut up_wr) = tokio::io::split(upstream_stream);
 
-    if let Err(err) = write_all_cancellable(
-        &mut up_wr,
-        &req_head_bytes,
-        dial_ctx,
-        rev_cancel_rx,
-        svc_cancel_rx,
-        hybrid_cancel_rx,
-    )
-    .await
-    {
+    if let Err(err) = write_all_cancellable(&mut up_wr, &req_head_bytes, cancel).await {
         if !proxy.stale_plan(plan) {
             let _ = write_rejection(guest_wr, StatusCode::BAD_GATEWAY).await;
         }
@@ -422,10 +423,7 @@ where
         guest_wr,
         up_rd,
         &mut up_wr,
-        dial_ctx,
-        rev_cancel_rx,
-        svc_cancel_rx,
-        hybrid_cancel_rx,
+        cancel,
         scb_expiry_deadline,
     )
     .await
@@ -456,10 +454,7 @@ async fn read_mitm_request_head<R, W>(
     guest_reader: &mut WireReader<R>,
     guest_wr: &mut W,
     request_read_timeout: Duration,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<ReadHeadOutcome>
 where
     R: AsyncRead + Unpin,
@@ -467,10 +462,7 @@ where
 {
     tokio::select! {
         biased;
-        () = dial_ctx.cancelled() => Ok(ReadHeadOutcome::Cancelled),
-        () = wait_cancelled(rev_cancel_rx) => Ok(ReadHeadOutcome::Cancelled),
-        () = wait_optional_cancelled(svc_cancel_rx) => Ok(ReadHeadOutcome::Cancelled),
-        () = wait_optional_cancelled(hybrid_cancel_rx) => Ok(ReadHeadOutcome::Cancelled),
+        () = cancel.cancelled() => Ok(ReadHeadOutcome::Cancelled),
         res = guest_reader.read_head_bounded(MAX_MITM_REQUEST_HEADER_BYTES, Some(request_read_timeout)) => {
             match res {
                 Ok(bytes) => Ok(ReadHeadOutcome::Ready(bytes)),
@@ -761,10 +753,7 @@ async fn dial_and_validate_mitm_upstream<W: AsyncWrite + Unpin>(
     bound_grant_revisions: &[(String, u64)],
     scb_expiry_deadline: Option<tokio::time::Instant>,
     guest_wr: &mut W,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<
     Option<(
         BoxedAsyncStream,
@@ -784,16 +773,7 @@ async fn dial_and_validate_mitm_upstream<W: AsyncWrite + Unpin>(
             }
             return Ok(None);
         }
-        dial_res = dial_mitm_upstream(
-            proxy,
-            plan,
-            svc_key,
-            upstream_target,
-            dial_ctx,
-            rev_cancel_rx,
-            svc_cancel_rx,
-            hybrid_cancel_rx,
-        ) => match dial_res {
+        dial_res = dial_mitm_upstream(proxy, plan, svc_key, upstream_target, cancel) => match dial_res {
             Ok(bundle) => bundle,
             Err(err) => {
                 if !proxy.stale_plan(plan) {
@@ -839,10 +819,7 @@ async fn relay_mitm_exchange<GR, GW>(
     guest_wr: &mut GW,
     up_rd: tokio::io::ReadHalf<BoxedAsyncStream>,
     up_wr: &mut tokio::io::WriteHalf<BoxedAsyncStream>,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
     scb_expiry_deadline: Option<tokio::time::Instant>,
 ) -> RelayOutcome
 where
@@ -854,210 +831,103 @@ where
     let req_body_mode = req.body_mode;
     let headers_sent = AtomicBool::new(false);
 
-    let req_body_fut = async {
-        match req_body_mode {
-            BodyMode::ContentLength(len) => {
-                Box::pin(guest_reader.stream_exact_to(up_wr, len, false)).await?;
-                up_wr.flush().await
-            }
-            BodyMode::Chunked => {
-                Box::pin(guest_reader.stream_chunked_to(up_wr, false)).await?;
-                up_wr.flush().await
-            }
-            BodyMode::None | BodyMode::UntilEof => Ok(()),
-        }
-    };
-
-    let resp_relay_fut = relay_mitm_response(
-        &req.method,
-        &req.headers,
-        req.keep_alive,
-        upgrade,
-        is_service,
-        upstream_header_timeout,
-        &headers_sent,
-        &mut up_reader,
-        guest_wr,
-    );
-
-    tokio::pin!(req_body_fut);
-    tokio::pin!(resp_relay_fut);
-
-    let mut req_body_done = false;
-    loop {
-        tokio::select! {
-            biased;
-            () = dial_ctx.cancelled() => return RelayOutcome::Cancelled,
-            () = wait_cancelled(rev_cancel_rx) => return RelayOutcome::Cancelled,
-            () = wait_optional_cancelled(svc_cancel_rx) => return RelayOutcome::Cancelled,
-            () = wait_optional_cancelled(hybrid_cancel_rx) => return RelayOutcome::Cancelled,
-            () = wait_optional_deadline(scb_expiry_deadline) => return RelayOutcome::Cancelled,
-            res = &mut req_body_fut, if !req_body_done => {
-                if let Ok(()) = res {
-                    req_body_done = true;
-                } else {
-                    let err = NetError::Backend(
-                        "egress: upstream request write failed".to_string(),
-                    );
-                    return if headers_sent.load(Ordering::Acquire) {
-                        RelayOutcome::ErrAfterHeaders(err)
-                    } else {
-                        RelayOutcome::ErrBeforeHeaders(err)
-                    };
+    let loop_outcome = {
+        let req_body_fut = async {
+            match req_body_mode {
+                BodyMode::ContentLength(len) => {
+                    Box::pin(guest_reader.stream_exact_to(up_wr, len, false)).await?;
+                    up_wr.flush().await
                 }
+                BodyMode::Chunked => {
+                    Box::pin(guest_reader.stream_chunked_to(up_wr, false)).await?;
+                    up_wr.flush().await
+                }
+                BodyMode::None | BodyMode::UntilEof => Ok(()),
             }
-            res = &mut resp_relay_fut => {
-                match res {
-                    Ok(RelayStep::Completed { keep_alive }) => {
-                        return RelayOutcome::Step(RelayStep::Completed {
-                            keep_alive: keep_alive && req_body_done,
-                        });
-                    }
-                    Ok(step @ RelayStep::Upgraded(_)) => return RelayOutcome::Step(step),
-                    Err(err) => {
-                        return if headers_sent.load(Ordering::Acquire) {
+        };
+
+        let resp_relay_fut = relay_http_response(
+            &mut up_reader,
+            guest_wr,
+            HttpResponseRelayOptions {
+                req_method: &req.method,
+                req_headers: &req.headers,
+                upgrade,
+                close_mode: if req.keep_alive {
+                    GuestCloseMode::KeepAliveIfFramed
+                } else {
+                    GuestCloseMode::Close
+                },
+                header_timeout: (!is_service).then_some(upstream_header_timeout),
+                flush_each: is_service,
+                headers_sent: Some(&headers_sent),
+            },
+        );
+
+        tokio::pin!(req_body_fut);
+        tokio::pin!(resp_relay_fut);
+
+        let mut req_body_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled_or_deadline(scb_expiry_deadline) => {
+                    break Err(RelayOutcome::Cancelled);
+                }
+                res = &mut req_body_fut, if !req_body_done => {
+                    if let Ok(()) = res {
+                        req_body_done = true;
+                    } else {
+                        let err = NetError::Backend(
+                            "egress: upstream request write failed".to_string(),
+                        );
+                        break Err(if headers_sent.load(Ordering::Acquire) {
                             RelayOutcome::ErrAfterHeaders(err)
                         } else {
                             RelayOutcome::ErrBeforeHeaders(err)
-                        };
+                        });
+                    }
+                }
+                res = &mut resp_relay_fut => {
+                    match res {
+                        Ok(HttpResponseRelayOutcome::Completed { keep_alive }) => {
+                            break Ok(HttpResponseRelayOutcome::Completed {
+                                keep_alive: keep_alive && req_body_done,
+                            });
+                        }
+                        Ok(HttpResponseRelayOutcome::Upgraded) => {
+                            break Ok(HttpResponseRelayOutcome::Upgraded);
+                        }
+                        Err(err) => {
+                            break Err(if headers_sent.load(Ordering::Acquire) {
+                                RelayOutcome::ErrAfterHeaders(err)
+                            } else {
+                                RelayOutcome::ErrBeforeHeaders(err)
+                            });
+                        }
                     }
                 }
             }
         }
+    };
+
+    match loop_outcome {
+        Ok(HttpResponseRelayOutcome::Completed { keep_alive }) => {
+            RelayOutcome::Step(RelayStep::Completed { keep_alive })
+        }
+        Ok(HttpResponseRelayOutcome::Upgraded) => {
+            RelayOutcome::Step(RelayStep::Upgraded(up_reader))
+        }
+        Err(outcome) => outcome,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn relay_mitm_response<W>(
-    req_method: &str,
-    req_headers: &[(String, String)],
-    guest_keep_alive: bool,
-    upgrade: bool,
-    is_service: bool,
-    upstream_header_timeout: Duration,
-    headers_sent: &AtomicBool,
-    up_reader: &mut WireReader<tokio::io::ReadHalf<BoxedAsyncStream>>,
-    guest_wr: &mut W,
-) -> NetResult<RelayStep>
-where
-    W: AsyncWrite + Unpin,
-{
-    let header_timeout = if is_service {
-        None
-    } else {
-        Some(upstream_header_timeout)
-    };
-    let mut remaining_hdr = MAX_UPSTREAM_RESPONSE_HEADER_BYTES;
-    let (raw_resp_head, parsed_resp) = loop {
-        let raw_head = up_reader
-            .read_head_bounded(remaining_hdr, header_timeout)
-            .await
-            .map_err(|_| NetError::Backend("egress: upstream response parse failed".to_string()))?;
-        remaining_hdr = remaining_hdr.saturating_sub(raw_head.len());
-        let parsed = parse_response_head(&raw_head).ok_or_else(|| {
-            NetError::Backend("egress: upstream response parse failed".to_string())
-        })?;
-
-        if (100..200).contains(&parsed.status) && parsed.status != 101 {
-            guest_wr.write_all(&raw_head).await.map_err(|_| {
-                NetError::Backend("egress: guest response write failed".to_string())
-            })?;
-            guest_wr.flush().await.map_err(|_| {
-                NetError::Backend("egress: guest response write failed".to_string())
-            })?;
-            continue;
-        }
-        break (raw_head, parsed);
-    };
-
-    if parsed_resp.status == 101 {
-        let req_upgrade = header_first_ci(req_headers, "upgrade").unwrap_or("");
-        let resp_upgrade = header_first_ci(&parsed_resp.headers, "upgrade").unwrap_or("");
-        if !upgrade || req_upgrade.is_empty() || !req_upgrade.eq_ignore_ascii_case(resp_upgrade) {
-            return Err(NetError::Backend(
-                "egress: upstream upgrade does not match the request".to_string(),
-            ));
-        }
-        headers_sent.store(true, Ordering::Release);
-        guest_wr
-            .write_all(&raw_resp_head)
-            .await
-            .map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-        guest_wr
-            .flush()
-            .await
-            .map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-        let dummy_reader = std::mem::replace(
-            up_reader,
-            WireReader::new(tokio::io::split(boxed_stream(tokio::io::empty())).0),
-        );
-        return Ok(RelayStep::Upgraded(dummy_reader));
-    }
-
-    let resp_body_mode =
-        detect_response_body_mode(req_method, parsed_resp.status, &parsed_resp.headers).map_err(
-            |()| NetError::Backend("egress: malformed upstream response framing".to_string()),
-        )?;
-    let close_guest = !guest_keep_alive || matches!(resp_body_mode, BodyMode::UntilEof);
-
-    let mut resp_headers = parsed_resp.headers;
-    strip_hop_by_hop_vec(&mut resp_headers, false);
-    resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("connection"));
-    if resp_body_mode == BodyMode::Chunked {
-        resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-        resp_headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
-    }
-    if close_guest {
-        resp_headers.push(("Connection".to_string(), "close".to_string()));
-    }
-
-    let head_bytes = serialize_response_head(
-        parsed_resp.version,
-        parsed_resp.status,
-        &parsed_resp.reason,
-        &resp_headers,
-    );
-    headers_sent.store(true, Ordering::Release);
-    guest_wr
-        .write_all(&head_bytes)
-        .await
-        .map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-    if is_service {
-        guest_wr
-            .flush()
-            .await
-            .map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-    }
-
-    let body_res = match resp_body_mode {
-        BodyMode::None => Ok(()),
-        BodyMode::ContentLength(len) => {
-            Box::pin(up_reader.stream_exact_to(guest_wr, len, is_service)).await
-        }
-        BodyMode::Chunked => Box::pin(up_reader.stream_chunked_to(guest_wr, is_service)).await,
-        BodyMode::UntilEof => Box::pin(up_reader.stream_until_eof_to(guest_wr, is_service)).await,
-    };
-    body_res.map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-    guest_wr
-        .flush()
-        .await
-        .map_err(|_| NetError::Backend("egress: guest response write failed".to_string()))?;
-
-    Ok(RelayStep::Completed {
-        keep_alive: !close_guest,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn dial_mitm_upstream(
     proxy: &EgressProxy,
     plan: &Plan,
     svc_key: Option<&ServiceKey>,
     target: &UpstreamTarget,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<(
     BoxedAsyncStream,
     crate::egress::connections::ConnRegistration,
@@ -1084,10 +954,10 @@ async fn dial_mitm_upstream(
         });
 
         let tcp = proxy
-            .dial_service_tcp(svc.loopback_port, dial_ctx, &mut svc_ctx)
+            .dial_service_tcp(svc.loopback_port, &mut cancel.dial_ctx, &mut svc_ctx)
             .await?;
 
-        if dial_ctx.is_cancelled() || svc_ctx.is_cancelled() {
+        if cancel.dial_ctx.is_cancelled() || svc_ctx.is_cancelled() {
             return Err(NetError::Backend(
                 "egress: upstream dial failed".to_string(),
             ));
@@ -1100,9 +970,8 @@ async fn dial_mitm_upstream(
             );
             let tls = tokio::select! {
                 biased;
-                () = dial_ctx.cancelled() => return Err(NetError::Backend("egress: upstream dial failed".to_string())),
+                () = cancel.cancelled() => return Err(NetError::Backend("egress: upstream dial failed".to_string())),
                 () = svc_ctx.cancelled() => return Err(NetError::Backend("egress: upstream dial failed".to_string())),
-                () = wait_optional_cancelled(hybrid_cancel_rx) => return Err(NetError::Backend("egress: upstream dial failed".to_string())),
                 res = tls_fut => {
                     res.map_err(|_| NetError::Backend("egress: upstream dial failed".to_string()))?
                         .map_err(|_| NetError::Backend("egress: upstream dial failed".to_string()))?
@@ -1127,14 +996,18 @@ async fn dial_mitm_upstream(
                 "egress: upstream dial failed".to_string(),
             ));
         };
-        let _ = (rev_cancel_rx, svc_cancel_rx);
         return Ok((stream, up_rev_reg, Some(up_svc_reg)));
     }
 
-    let dial_fut = proxy.dial_tls(plan.revision, &target.hostname, target.port, dial_ctx);
+    let dial_fut = proxy.dial_tls(
+        plan.revision,
+        &target.hostname,
+        target.port,
+        &mut cancel.dial_ctx,
+    );
     let stream = tokio::select! {
         biased;
-        () = wait_optional_cancelled(hybrid_cancel_rx) => {
+        () = wait_optional_cancelled(&mut cancel.hybrid_cancel_rx) => {
             return Err(NetError::Backend("egress: upstream dial cancelled by SCB revocation".to_string()));
         }
         res = dial_fut => res?,
@@ -1151,10 +1024,7 @@ async fn dial_mitm_upstream(
 async fn copy_bidirectional_mitm_upgrade<A, B>(
     mut a: A,
     mut b: B,
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
     scb_expiry_deadline: Option<tokio::time::Instant>,
 ) where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -1162,11 +1032,7 @@ async fn copy_bidirectional_mitm_upgrade<A, B>(
 {
     tokio::select! {
         biased;
-        () = dial_ctx.cancelled() => {}
-        () = wait_cancelled(rev_cancel_rx) => {}
-        () = wait_optional_cancelled(svc_cancel_rx) => {}
-        () = wait_optional_cancelled(hybrid_cancel_rx) => {}
-        () = wait_optional_deadline(scb_expiry_deadline) => {}
+        () = cancel.cancelled_or_deadline(scb_expiry_deadline) => {}
         _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {
             let _ = a.shutdown().await;
             let _ = b.shutdown().await;
@@ -1184,10 +1050,7 @@ async fn wait_optional_cancelled(rx: &mut Option<watch::Receiver<bool>>) {
 async fn write_all_cancellable<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
-    dial_ctx: &mut DialContext,
-    rev_cancel_rx: &mut watch::Receiver<bool>,
-    svc_cancel_rx: &mut Option<watch::Receiver<bool>>,
-    hybrid_cancel_rx: &mut Option<watch::Receiver<bool>>,
+    cancel: &mut MitmCancel,
 ) -> NetResult<()> {
     let write_fut = async {
         writer.write_all(bytes).await?;
@@ -1195,10 +1058,7 @@ async fn write_all_cancellable<W: AsyncWrite + Unpin>(
     };
     tokio::select! {
         biased;
-        () = dial_ctx.cancelled() => Err(NetError::Backend("egress: upstream request write failed".to_string())),
-        () = wait_cancelled(rev_cancel_rx) => Err(NetError::Backend("egress: upstream request write failed".to_string())),
-        () = wait_optional_cancelled(svc_cancel_rx) => Err(NetError::Backend("egress: upstream request write failed".to_string())),
-        () = wait_optional_cancelled(hybrid_cancel_rx) => Err(NetError::Backend("egress: upstream request write failed".to_string())),
+        () = cancel.cancelled() => Err(NetError::Backend("egress: upstream request write failed".to_string())),
         res = write_fut => res.map_err(|_| NetError::Backend("egress: upstream request write failed".to_string())),
     }
 }
