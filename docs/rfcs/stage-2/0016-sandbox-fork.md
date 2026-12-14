@@ -116,9 +116,11 @@ Phase 1 is implemented and verified on `main`:
 - **Why scope Phase 1 to disk fork and defer live-process fork to Phase 2?** `@vercel/sandbox@5.1.0` has no `mode` parameter on `Sandbox.fork()`, and live-process fork introduces four substantial hypervisor/security problems that do not exist for disk fork: (1) Firecracker `PUT /snapshot/create { "snapshot_type": "Diff" }` clears KVM's dirty-page bitmap, so resuming the source without atomically advancing `active-base.mem` to a new merged inode corrupts the source's next snapshot; (2) Linux `virtio-rng` feeds `hwrng` asynchronously rather than synchronously reseeding CRNG on `getrandom()`, requiring a host-driven `AgentRequest::ReseedRng` (`RNDADDENTROPY` + `RNDRESEEDCRNG`) to avoid duplicate TLS nonces/UUIDs across forks; (3) macOS `Virtualization.framework` requires concurrent VMs restored from `.vzstate` to share the exact `VZGenericMachineIdentifier` and `VZMACAddress`, which is empirically untested; and (4) live-process fork requires copying host-only `0600` egress CA keypairs (sharing a 14-day expiry cliff) and carefully handling `commands.json` and `PATCH /vm { "state": "Resumed" }` failures. Deferring Phase 2 lets Phase 1 ship cleanly and cross-platform with zero `ProcessSpawner` or `SandboxFeature` churn.
 - **Why a dedicated `fork_sandbox` method instead of composing `create_snapshot` + `create_sandbox`?** `create_snapshot` rejects `Stopped` sandboxes, pollutes `list_snapshots` / `snapshots/` with temporary artifacts, requires two clones + two fsync barriers, and does not inherit source sandbox configuration. Reusing `run_quiesced` + `boot_runtime` inside `ManagedSandboxProvider::fork_sandbox` avoids all of those issues with minimal code.
 
+- **CLI `guest-sandbox fork` verb** — exposes `guest-sandbox fork <source> [--name <name>] [--persistent|--persistent-processes|--ephemeral] [-p <port>] [--grant ...] [--network-policy ...] [--json]` backed by `POST /v2/sandboxes/{sandbox_name}/fork`.
+
 ## Unresolved questions
 
-1. **CLI `guest-sandbox fork` verb:** Add `guest-sandbox fork <source> [--name <name>] [--json]` (aligned with RFC 0015's `--name` flag convention) as a follow-up PR now that the daemon endpoint and SDK compatibility tests have landed.
+None for Phase 1.
 
 ## Future possibilities (Phase 2: Live-process fork)
 

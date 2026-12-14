@@ -286,6 +286,47 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     );
     assert_ok(&snap_rm, "snapshot rm");
 
+    // 8b. `fork` from running sandbox + verify cloned file + fork from stopped sandbox
+    let fork_running_out = run_cli(
+        &[
+            "fork",
+            "--runtime-config",
+            &runtime_cfg,
+            "demo",
+            "--name",
+            "demo-fork",
+            "--json",
+        ],
+        &base_env,
+    );
+    let fork_running_json: Value = serde_json::from_str(&assert_ok(
+        &fork_running_out,
+        "fork running sandbox",
+    ))
+    .expect("fork running json");
+    assert_eq!(fork_running_json["sandbox"]["name"], "demo-fork");
+    assert_eq!(fork_running_json["sandbox"]["persistent"], true);
+
+    let fork_dst = tmp.path().join("fork-hello.txt");
+    let cp_fork_down = run_cli(
+        &[
+            "cp",
+            "--runtime-config",
+            &runtime_cfg,
+            "demo-fork:hello.txt",
+            fork_dst.to_str().unwrap(),
+        ],
+        &base_env,
+    );
+    assert_ok(&cp_fork_down, "cp download from fork");
+    assert_eq!(std::fs::read(&fork_dst).unwrap(), b"hello from cli cp\n");
+
+    let rm_fork = run_cli(
+        &["rm", "--runtime-config", &runtime_cfg, "demo-fork"],
+        &base_env,
+    );
+    assert_ok(&rm_fork, "rm demo-fork");
+
     // 9. `run --copy <dir> -e FOO=bar` (skips node_modules, passes command env, cleans itself up)
     let work_dir = tmp.path().join("project");
     std::fs::create_dir_all(work_dir.join("node_modules/.bin")).unwrap();
@@ -307,12 +348,35 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     );
     assert_ok(&run_out, "run --copy -e");
 
-    // 10. `stop` + `rm`
+    // 10. `stop` + `fork` from stopped source + `rm`
     let stop_out = run_cli(
         &["stop", "--runtime-config", &runtime_cfg, "demo"],
         &base_env,
     );
     assert_ok(&stop_out, "stop");
+
+    let fork_stopped_out = run_cli(
+        &[
+            "fork",
+            "--runtime-config",
+            &runtime_cfg,
+            "demo",
+            "--name",
+            "demo-stopped-fork",
+            "--ephemeral",
+        ],
+        &base_env,
+    );
+    let fork_stopped_name = assert_ok(&fork_stopped_out, "fork stopped sandbox")
+        .trim()
+        .to_owned();
+    assert_eq!(fork_stopped_name, "demo-stopped-fork");
+
+    let rm_stopped_fork = run_cli(
+        &["rm", "--runtime-config", &runtime_cfg, "demo-stopped-fork"],
+        &base_env,
+    );
+    assert_ok(&rm_stopped_fork, "rm demo-stopped-fork");
 
     let rm_out = run_cli(&["rm", "--runtime-config", &runtime_cfg, "demo"], &base_env);
     assert_ok(&rm_out, "rm");
