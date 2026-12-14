@@ -299,11 +299,9 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         ],
         &base_env,
     );
-    let fork_running_json: Value = serde_json::from_str(&assert_ok(
-        &fork_running_out,
-        "fork running sandbox",
-    ))
-    .expect("fork running json");
+    let fork_running_json: Value =
+        serde_json::from_str(&assert_ok(&fork_running_out, "fork running sandbox"))
+            .expect("fork running json");
     assert_eq!(fork_running_json["sandbox"]["name"], "demo-fork");
     assert_eq!(fork_running_json["sandbox"]["persistent"], true);
 
