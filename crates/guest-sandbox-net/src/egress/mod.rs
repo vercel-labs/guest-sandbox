@@ -5,6 +5,7 @@ pub mod address;
 pub mod ca;
 pub mod classify;
 pub mod connections;
+pub(crate) mod http_relay;
 pub mod mitm;
 pub mod passthrough;
 pub mod plan;
