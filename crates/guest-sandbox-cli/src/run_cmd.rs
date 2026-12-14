@@ -393,8 +393,17 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
     let env = parse_env_pairs(&args.env)?;
     let local_mounts = parse_and_resolve_mount_specs(&args.mounts)?;
     if args.copy.is_some() && !local_mounts.is_empty() {
-        let anticipated_copy_target = args.cwd.as_deref().unwrap_or("/vercel/sandbox");
-        ensure_mounts_do_not_collide_with_copy(&local_mounts, anticipated_copy_target)?;
+        // Only run the pre-create collision check when the copy target is known upfront
+        // (explicit `--cwd`, or the default `node24` image whose WORKDIR is `/vercel/sandbox`).
+        // Custom images with a different WORKDIR are checked after create once `session.cwd`
+        // is known in `setup_sandbox_grants_and_workspace`.
+        if let Some(known_target) = args
+            .cwd
+            .as_deref()
+            .or_else(|| (args.image == "node24").then_some("/vercel/sandbox"))
+        {
+            ensure_mounts_do_not_collide_with_copy(&local_mounts, known_target)?;
+        }
     }
 
     let default_keep_for_interactive_copy =

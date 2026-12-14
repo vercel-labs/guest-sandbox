@@ -1068,7 +1068,7 @@ impl ManagedSandboxProvider {
                 )
             };
             let validated_mounts =
-                self.validate_host_mounts(&local_mounts, starting.persist_processes)?;
+                self.revalidate_persisted_host_mounts(&local_mounts, starting.persist_processes)?;
             let process_mounts = assign_process_mount_tags(&validated_mounts);
             let has_saved_state =
                 starting.persist_processes && self.process.has_saved_state(disk.path.as_path());
@@ -1191,6 +1191,27 @@ impl ManagedSandboxProvider {
             ));
         }
         validate_host_mount_specs(mounts)
+    }
+
+    fn revalidate_persisted_host_mounts(
+        &self,
+        mounts: &[HostMountSpec],
+        persist_processes: bool,
+    ) -> SandboxResult<Vec<HostMountSpec>> {
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.config.supports_host_mounts {
+            return Err(SandboxError::unsupported(
+                "host_mounts: live host directory mounts are not supported by this provider (use `--copy` to upload a local directory into the sandbox)",
+            ));
+        }
+        if persist_processes {
+            return Err(SandboxError::unsupported(
+                "persistent_processes_with_mounts: opt-in host directory mounts cannot be combined with `persistent: \"processes\"` because Apple Virtualization.framework forbids live VM memory save/restore with VirtioFS shares attached",
+            ));
+        }
+        crate::revalidate_persisted_host_mount_specs(mounts)
     }
 
     fn attach_disk(&self, sandbox_id: SandboxId, disk: &DiskHandle) -> SandboxResult<()> {

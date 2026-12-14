@@ -2,7 +2,7 @@
 
 use crate::{NetworkPolicy, SandboxError, SandboxResult};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, path::Path};
 use uuid::Uuid;
 
 macro_rules! id_type {
@@ -665,9 +665,60 @@ pub fn validate_host_mount_specs(specs: &[HostMountSpec]) -> SandboxResult<Vec<H
                     right.guest_path, left.guest_path
                 )));
             }
+            // Reject overlapping host paths whenever either mount is writable so an
+            // untrusted guest cannot replace a nested mount source with a symlink
+            // through a parent writable share across stop/resume.
+            if (!left.read_only || !right.read_only)
+                && host_paths_overlap(Path::new(&left.host_path), Path::new(&right.host_path))
+            {
+                return Err(SandboxError::invalid_request(format!(
+                    "mount hostPath {:?} overlaps with writable mount {:?}",
+                    right.host_path, left.host_path
+                )));
+            }
         }
     }
     Ok(validated)
+}
+
+/// Re-validate already-canonicalized persisted [`HostMountSpec`]s on sandbox resume,
+/// refusing any mount whose `host_path` (or ancestor) has been replaced by a symlink
+/// redirecting to a different canonical location.
+pub fn revalidate_persisted_host_mount_specs(
+    specs: &[HostMountSpec],
+) -> SandboxResult<Vec<HostMountSpec>> {
+    for spec in specs {
+        let stored = Path::new(&spec.host_path);
+        let meta = std::fs::symlink_metadata(stored).map_err(|error| {
+            SandboxError::invalid_request(format!(
+                "persisted mount hostPath {:?} could not be inspected on resume: {error}",
+                spec.host_path
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(SandboxError::invalid_request(format!(
+                "persisted mount hostPath {:?} is no longer a non-symlink directory",
+                spec.host_path
+            )));
+        }
+        let canonical = std::fs::canonicalize(stored).map_err(|error| {
+            SandboxError::invalid_request(format!(
+                "persisted mount hostPath {:?} could not be resolved on resume: {error}",
+                spec.host_path
+            ))
+        })?;
+        if canonical != stored {
+            return Err(SandboxError::invalid_request(format!(
+                "persisted mount hostPath {:?} changed canonical target on resume (refusing symlink redirection)",
+                spec.host_path
+            )));
+        }
+    }
+    validate_host_mount_specs(specs)
+}
+
+fn host_paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 /// Return `true` when two normalized absolute POSIX paths are equal or one is an ancestor of the other.

@@ -1041,18 +1041,47 @@ pub(crate) fn parse_and_resolve_mount_specs_from(
         .map_err(|err| anyhow::anyhow!("invalid --mount configuration: {err}"))
 }
 
+/// Normalize an absolute POSIX path lexically (collapsing `//`, `.`, `..`, and trailing `/`)
+/// so unnormalized `--cwd` values like `/mnt/data/./sub` or `/tmp/../mnt/data` cannot bypass
+/// `--copy` / `--mount` collision checks.
+fn normalize_posix_abs_path(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        bail!("--cwd must be an absolute path when combined with --copy and --mount (got {raw:?})");
+    }
+    if trimmed.contains('\0') {
+        bail!("--cwd must not contain NUL bytes");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
 /// Reject `--copy` + `--mount` combinations where any mountpoint collides with
 /// (equals, contains, or sits inside) the `--copy` destination directory.
 pub(crate) fn ensure_mounts_do_not_collide_with_copy(
     mounts: &[guest_sandbox_core::HostMountSpec],
     copy_target_dir: &str,
 ) -> anyhow::Result<()> {
+    let normalized_target = normalize_posix_abs_path(copy_target_dir)?;
     for mount in mounts {
-        if guest_sandbox_core::guest_paths_overlap(&mount.guest_path, copy_target_dir) {
+        if guest_sandbox_core::guest_paths_overlap(&mount.guest_path, &normalized_target) {
             bail!(
                 "--mount guest path {:?} collides with --copy destination {:?}; choose a non-overlapping mount path (for example /mnt/data)",
                 mount.guest_path,
-                copy_target_dir
+                normalized_target
             );
         }
     }
