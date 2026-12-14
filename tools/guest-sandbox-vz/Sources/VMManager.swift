@@ -49,6 +49,37 @@ final class VMManager: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         return URL(fileURLWithPath: path)
     }
 
+    private func requireNonSymlinkDirectory(at path: String, field: String) throws -> URL {
+        // Open with O_NOFOLLOW | O_DIRECTORY and verify the resolved path matches
+        // the exact expected canonical path so a concurrent symlink swap cannot
+        // redirect a VirtioFS share to an unshared host directory.
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if fd < 0 {
+            let code = errno
+            throw RunnerError(
+                .invalidRequest,
+                "\(field) must be an existing non-symlink directory: '\(path)' (errno=\(code))"
+            )
+        }
+        defer { Darwin.close(fd) }
+        var resolvedBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        if fcntl(fd, F_GETPATH, &resolvedBuf) != 0 {
+            throw RunnerError(
+                .ioError,
+                "failed to verify canonical path for \(field): '\(path)'"
+            )
+        }
+        let resolvedPath = String(cString: resolvedBuf)
+        let expectedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard resolvedPath == expectedPath else {
+            throw RunnerError(
+                .invalidRequest,
+                "\(field) resolved to '\(resolvedPath)' instead of expected '\(expectedPath)' (refusing symlink redirection)"
+            )
+        }
+        return URL(fileURLWithPath: resolvedPath, isDirectory: true)
+    }
+
     private func requireDirectory(at path: String, field: String) throws -> URL {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else {
@@ -256,7 +287,7 @@ final class VMManager: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
                     "invalid directory share tag '\(share.tag)': \(formatError(error))"
                 )
             }
-            let hostURL = try requireDirectory(at: share.hostPath, field: "shares[\(share.tag)].host_path")
+            let hostURL = try requireNonSymlinkDirectory(at: share.hostPath, field: "shares[\(share.tag)].host_path")
             let sharedDir = VZSharedDirectory(url: hostURL, readOnly: share.readOnly)
             let fsConfig = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
             fsConfig.share = VZSingleDirectoryShare(directory: sharedDir)

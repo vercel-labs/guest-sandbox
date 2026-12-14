@@ -1344,7 +1344,8 @@ pub(crate) async fn upload_workspace_copy(
     target_dir: &str,
     include_git: bool,
 ) -> anyhow::Result<()> {
-    let meta = std::fs::symlink_metadata(local_path)
+    let normalized = strip_trailing_path_separators(local_path);
+    let meta = std::fs::symlink_metadata(&normalized)
         .with_context(|| format!("stat --copy path {}", local_path.display()))?;
     if meta.file_type().is_symlink() {
         bail!(
@@ -1353,7 +1354,7 @@ pub(crate) async fn upload_workspace_copy(
         );
     }
     let remote_path = if meta.is_file() {
-        let name = local_path
+        let name = normalized
             .file_name()
             .and_then(|n| n.to_str())
             .context("invalid --copy filename")?;
@@ -1364,7 +1365,7 @@ pub(crate) async fn upload_workspace_copy(
     upload_path_with_options(
         conn,
         session_id,
-        local_path,
+        &normalized,
         &remote_path,
         UploadWalkOptions {
             workspace_copy: true,
@@ -1420,12 +1421,44 @@ pub(crate) async fn resolve_session_cwd(conn: &DaemonConnection, session_id: &st
     "/vercel/sandbox".to_owned()
 }
 
+/// Strip trailing `/` and `/.` segments from a non-root path so Unix `lstat` /
+/// `O_NOFOLLOW` inspect the link itself rather than dereferencing a directory
+/// symlink when the caller writes `input/` or `input/.`.
+fn strip_trailing_path_separators(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut components: Vec<Component<'_>> = path.components().collect();
+    while components.len() > 1 && matches!(components.last(), Some(Component::CurDir)) {
+        components.pop();
+    }
+    let mut rebuilt = PathBuf::new();
+    for component in components {
+        rebuilt.push(component.as_os_str());
+    }
+    if rebuilt.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        rebuilt
+    }
+}
+
+fn open_file_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 fn build_upload_tar_gz(
     local_path: &Path,
     remote_path: &str,
     walk_opts: UploadWalkOptions,
 ) -> anyhow::Result<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(local_path)
+    let local_path = strip_trailing_path_separators(local_path);
+    let meta = std::fs::symlink_metadata(&local_path)
         .with_context(|| format!("stat local path {}", local_path.display()))?;
     if meta.file_type().is_symlink() {
         bail!(
@@ -1443,18 +1476,26 @@ fn build_upload_tar_gz(
         let mut tar = tar::Builder::new(&mut encoder);
         tar.follow_symlinks(false);
         if meta.is_file() {
-            tar.append_path_with_name(local_path, rel_remote)
+            let mut file = open_file_nofollow(&local_path)
+                .with_context(|| format!("open file {}", local_path.display()))?;
+            let fmeta = file
+                .metadata()
+                .with_context(|| format!("fstat file {}", local_path.display()))?;
+            if !fmeta.is_file() {
+                bail!("unsupported local file type: {}", local_path.display());
+            }
+            tar.append_file(rel_remote, &mut file)
                 .with_context(|| format!("archive file {}", local_path.display()))?;
         } else if meta.is_dir() {
             if walk_opts.workspace_copy {
                 append_workspace_dir(
                     &mut tar,
-                    local_path,
+                    &local_path,
                     Path::new(rel_remote),
                     walk_opts.include_git,
                 )?;
             } else {
-                append_dir_no_symlinks(&mut tar, local_path, Path::new(rel_remote))?;
+                append_dir_no_symlinks(&mut tar, &local_path, Path::new(rel_remote))?;
             }
         } else {
             bail!("unsupported local file type: {}", local_path.display());
@@ -1806,35 +1847,191 @@ fn strip_url_userinfo(url: &str) -> String {
 
 /// Recursively archive `src_dir` into `tar` under `dst_prefix` for explicit `cp`, refusing
 /// any symlink entries so a malicious tree cannot exfiltrate host files outside `src_dir`.
+///
+/// On Unix, walks and opens every directory and regular file relative to verified directory
+/// file descriptors (`openat(..., O_NOFOLLOW)`) so a concurrent symlink swap cannot redirect
+/// archiving outside the verified directory tree.
 fn append_dir_no_symlinks<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     dst_prefix: &Path,
 ) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(src_dir)
-        .with_context(|| format!("read directory {}", src_dir.display()))?
+    #[cfg(unix)]
     {
-        let entry = entry.with_context(|| format!("read entry in {}", src_dir.display()))?;
-        let file_name = entry.file_name();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("inspect entry {}", entry.path().display()))?;
-        if file_type.is_symlink() {
+        let root_fd = open_dir_nofollow(src_dir)?;
+        append_dir_no_symlinks_unix(tar, &root_fd, src_dir, dst_prefix)
+    }
+    #[cfg(not(unix))]
+    {
+        for entry in std::fs::read_dir(src_dir)
+            .with_context(|| format!("read directory {}", src_dir.display()))?
+        {
+            let entry = entry.with_context(|| format!("read entry in {}", src_dir.display()))?;
+            let file_name = entry.file_name();
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("inspect entry {}", entry.path().display()))?;
+            if file_type.is_symlink() {
+                bail!(
+                    "refusing to upload symlink {} inside {}",
+                    entry.path().display(),
+                    src_dir.display()
+                );
+            }
+            let child_src = entry.path();
+            let child_dst = dst_prefix.join(&file_name);
+            if file_type.is_dir() {
+                tar.append_dir(&child_dst, &child_src)
+                    .with_context(|| format!("archive dir {}", child_src.display()))?;
+                append_dir_no_symlinks(tar, &child_src, &child_dst)?;
+            } else if file_type.is_file() {
+                tar.append_path_with_name(&child_src, &child_dst)
+                    .with_context(|| format!("archive file {}", child_src.display()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> anyhow::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(rustix::io::Errno::LOOP) => {
             bail!(
-                "refusing to upload symlink {} inside {}",
-                entry.path().display(),
-                src_dir.display()
+                "refusing to upload symlink {}: pass a regular file or directory",
+                path.display()
             );
         }
-        let child_src = entry.path();
-        let child_dst = dst_prefix.join(&file_name);
-        if file_type.is_dir() {
-            tar.append_dir(&child_dst, &child_src)
-                .with_context(|| format!("archive dir {}", child_src.display()))?;
-            append_dir_no_symlinks(tar, &child_src, &child_dst)?;
-        } else if file_type.is_file() {
-            tar.append_path_with_name(&child_src, &child_dst)
-                .with_context(|| format!("archive file {}", child_src.display()))?;
+        Err(err) => {
+            Err(io::Error::from(err)).with_context(|| format!("open directory {}", path.display()))
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn append_dir_no_symlinks_unix<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    dir_fd: &rustix::fd::OwnedFd,
+    display_dir: &Path,
+    dst_prefix: &Path,
+) -> anyhow::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let dup_fd = rustix::io::fcntl_dupfd_cloexec(dir_fd, 0)
+        .map_err(io::Error::from)
+        .with_context(|| format!("dup directory fd {}", display_dir.display()))?;
+    let mut dir = Dir::new(dup_fd)
+        .map_err(io::Error::from)
+        .with_context(|| format!("read directory {}", display_dir.display()))?;
+
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let entry = entry
+            .map_err(io::Error::from)
+            .with_context(|| format!("read entry in {}", display_dir.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    drop(dir);
+
+    for c_name in names {
+        let file_name = OsStr::from_bytes(c_name.as_bytes());
+        let child_display = display_dir.join(file_name);
+        let child_dst = dst_prefix.join(file_name);
+
+        let st = rustix::fs::statat(dir_fd, &c_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)
+            .with_context(|| format!("stat entry {}", child_display.display()))?;
+        let file_type = FileType::from_raw_mode(st.st_mode);
+        if file_type == FileType::Symlink {
+            bail!(
+                "refusing to upload symlink {} inside {}",
+                child_display.display(),
+                display_dir.display()
+            );
+        } else if file_type == FileType::Directory {
+            let child_fd = match rustix::fs::openat(
+                dir_fd,
+                &c_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP) => {
+                    bail!(
+                        "refusing to upload symlink {} inside {}",
+                        child_display.display(),
+                        display_dir.display()
+                    );
+                }
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("open directory {}", child_display.display()));
+                }
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            #[allow(clippy::useless_conversion)]
+            let dir_mode = u32::from(st.st_mode) & 0o7777;
+            header.set_mode(dir_mode);
+            header.set_mtime(u64::try_from(st.st_mtime).unwrap_or(0));
+            header.set_cksum();
+            tar.append_data(&mut header, &child_dst, io::empty())
+                .with_context(|| format!("archive dir {}", child_display.display()))?;
+            append_dir_no_symlinks_unix(tar, &child_fd, &child_display, &child_dst)?;
+        } else if file_type == FileType::RegularFile {
+            let child_fd = match rustix::fs::openat(
+                dir_fd,
+                &c_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP) => {
+                    bail!(
+                        "refusing to upload symlink {} inside {}",
+                        child_display.display(),
+                        display_dir.display()
+                    );
+                }
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("open file {}", child_display.display()));
+                }
+            };
+            let mut file = std::fs::File::from(child_fd);
+            let fmeta = file
+                .metadata()
+                .with_context(|| format!("fstat file {}", child_display.display()))?;
+            if !fmeta.is_file() {
+                bail!(
+                    "refusing to upload non-regular file {} inside {}",
+                    child_display.display(),
+                    display_dir.display()
+                );
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(fmeta.size());
+            header.set_mode(fmeta.mode() & 0o7777);
+            header.set_mtime(u64::try_from(fmeta.mtime()).unwrap_or(0));
+            header.set_cksum();
+            tar.append_data(&mut header, &child_dst, &mut file)
+                .with_context(|| format!("archive file {}", child_display.display()))?;
         }
     }
     Ok(())
@@ -2272,5 +2469,85 @@ mod tests {
         assert!(!cfg.contains("supersecret"), "{cfg}");
         assert!(!cfg.contains("extraHeader"), "{cfg}");
         assert!(!cfg.contains("c2VjcmV0"), "{cfg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cp_upload_rejects_directory_symlink_with_trailing_slash_or_dot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+
+        let link = tmp.path().join("input");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        for suffix in ["", "/", "//", "/.", "/./"] {
+            let candidate = PathBuf::from(format!("{}{suffix}", link.display()));
+            let err = build_upload_tar_gz(
+                &candidate,
+                "/vercel/sandbox/input",
+                UploadWalkOptions {
+                    workspace_copy: false,
+                    include_git: true,
+                },
+            )
+            .expect_err(&format!("expected symlink rejection for {candidate:?}"));
+            assert!(
+                err.to_string().contains("refusing to upload symlink"),
+                "unexpected error for {candidate:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cp_upload_archives_nested_regular_dir_and_rejects_nested_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let sub = src.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("hello.txt"), "world\n").unwrap();
+
+        let gz = build_upload_tar_gz(
+            &PathBuf::from(format!("{}/", src.display())),
+            "/vercel/sandbox/dst",
+            UploadWalkOptions {
+                workspace_copy: false,
+                include_git: true,
+            },
+        )
+        .unwrap();
+        let decoder = flate2::read::GzDecoder::new(gz.as_slice());
+        let mut archive = tar::Archive::new(decoder);
+        let mut found = None;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            if path == "vercel/sandbox/dst/sub/hello.txt" {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut buf).unwrap();
+                found = Some(buf);
+            }
+        }
+        assert_eq!(found.as_deref(), Some("world\n"));
+
+        // Adding a nested symlink must fail closed.
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, sub.join("leak.txt")).unwrap();
+        let err = build_upload_tar_gz(
+            &src,
+            "/vercel/sandbox/dst",
+            UploadWalkOptions {
+                workspace_copy: false,
+                include_git: true,
+            },
+        )
+        .expect_err("expected nested symlink rejection");
+        assert!(
+            err.to_string().contains("refusing to upload symlink"),
+            "{err}"
+        );
     }
 }
