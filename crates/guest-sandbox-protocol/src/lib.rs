@@ -44,7 +44,8 @@ pub const MAX_FRAME_SIZE_BYTES: u32 = 16 * 1024 * 1024;
 /// Version 5 adds `FreezeFilesystem` / `ThawFilesystem` (`FIFREEZE`/`FITHAW`)
 /// guest root quiescence with an auto-thaw watchdog for live disk forks and snapshots.
 /// Version 6 adds `StartPty` / `PtyReady` and binary PTY framing.
-pub const AGENT_PROTOCOL_VERSION: u16 = 6;
+/// Version 7 adds `MountShare` / `MountShareOk` for opt-in host virtio-fs mounts.
+pub const AGENT_PROTOCOL_VERSION: u16 = 7;
 
 /// Minimum version supporting the combined privileged public-trust contract.
 pub const BROKER_TRUST_PROTOCOL_VERSION: u16 = 4;
@@ -54,6 +55,9 @@ pub const FREEZE_FILESYSTEM_PROTOCOL_VERSION: u16 = 5;
 
 /// Minimum version supporting interactive PTY sessions (`StartPty` / `PtyReady`).
 pub const INTERACTIVE_PTY_PROTOCOL_VERSION: u16 = 6;
+
+/// Minimum version supporting opt-in host directory mounts (`MountShare` / `MountShareOk`).
+pub const HOST_MOUNTS_PROTOCOL_VERSION: u16 = 7;
 
 /// Maximum binary PTY frame payload size in bytes (excluding the 1-byte opcode).
 pub const MAX_PTY_FRAME_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -204,6 +208,15 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         term: Option<String>,
     },
+    /// Mount a hypervisor-exposed virtio-fs share into the guest filesystem.
+    MountShare {
+        /// Virtio-fs mount tag exposed by the hypervisor (for example `"mount-0"`).
+        tag: String,
+        /// Normalized absolute guest mountpoint path (for example `"/mnt/data"`).
+        guest_path: String,
+        /// Whether to mount the share read-only (`MS_RDONLY`).
+        read_only: bool,
+    },
 }
 
 /// File write entry transported over the guest-agent protocol.
@@ -287,6 +300,8 @@ pub enum AgentResponse {
     },
     /// PTY was allocated and the child process spawned; stream now switches to binary PTY frames.
     PtyReady,
+    /// Host virtio-fs share was mounted into the guest filesystem.
+    MountShareOk,
     /// Guest-agent operation failed.
     Error {
         /// Stable error code for host-side classification.
@@ -1098,5 +1113,42 @@ mod tests {
             PtyFrame::Resize { cols: 0, rows: 24 }.encode(),
             Err(PtyFrameError::InvalidDimensions { cols: 0, rows: 24 })
         ));
+    }
+
+    #[tokio::test]
+    async fn mount_share_request_and_response_round_trip() {
+        assert_eq!(HOST_MOUNTS_PROTOCOL_VERSION, 7);
+        const { assert!(AGENT_PROTOCOL_VERSION >= HOST_MOUNTS_PROTOCOL_VERSION) };
+
+        let request = AgentRequest::MountShare {
+            tag: "mount-0".to_string(),
+            guest_path: "/mnt/data".to_string(),
+            read_only: true,
+        };
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_reader, mut client_writer) = tokio::io::split(client);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server);
+
+        write_frame(&mut client_writer, &request).await.unwrap();
+        let received: AgentRequest = read_frame(&mut server_reader).await.unwrap();
+        assert_eq!(received, request);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "type": "mount_share",
+                "tag": "mount-0",
+                "guest_path": "/mnt/data",
+                "read_only": true,
+            })
+        );
+
+        let response = AgentResponse::MountShareOk;
+        write_frame(&mut server_writer, &response).await.unwrap();
+        let received_response: AgentResponse = read_frame(&mut client_reader).await.unwrap();
+        assert_eq!(received_response, response);
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({ "type": "mount_share_ok" })
+        );
     }
 }

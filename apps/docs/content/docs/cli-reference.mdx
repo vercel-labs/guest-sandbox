@@ -17,11 +17,14 @@ Create a sandbox (auto-starting the per-user default daemon if needed), optional
 guest-sandbox run --copy . --grant ai-gateway --allowed-domain registry.npmjs.org \
   -- npx -y your-coding-agent "summarize this repo"
 guest-sandbox run -it --copy . --grant anthropic=op://Private/Anthropic/api_key
+guest-sandbox run --mount ./data:/mnt/data -- bash -lc "ls -la /mnt/data"
 guest-sandbox run --name dev --copy . --no-git --grant github \
   -- bash -lc "npm test"
 ```
 
-Common flags: `--copy <PATH>`, `--no-git`, `-i` / `--interactive`, `-t` / `--tty`, `--grant <PRESET[=URI]>`, `--grants-file <PATH>`, `--allowed-domain <HOST>`, `--network-policy <allow-all|deny-all|allow-list>`, `-e <KEY=VALUE>`, `-p <PORT>`, `--cwd <PATH>`, `--image <REF>`, `--name <NAME>`, `--rm`, `--keep`, `--timeout-secs <N>`.
+Common flags: `--copy <PATH>`, `--no-git`, `--mount <HOST>:<GUEST>[:ro|rw]`, `-i` / `--interactive`, `-t` / `--tty`, `--grant <PRESET[=URI]>`, `--grants-file <PATH>`, `--allowed-domain <HOST>`, `--network-policy <allow-all|deny-all|allow-list>`, `-e <KEY=VALUE>`, `-p <PORT>`, `--cwd <PATH>`, `--image <REF>`, `--name <NAME>`, `--rm`, `--keep`, `--timeout-secs <N>`.
+
+`--mount <HOST>:<GUEST>[:ro|rw]` (repeatable on `run` and `create`) shares an existing host directory into the guest via macOS VirtioFS (`guest-sandbox-vz`). Mounts default to read-only (`:ro`) when the mode suffix is omitted, refuse `/` and reserved guest system directories (`/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`), and cannot overlap `--copy`. Live host mounts are incompatible with `--persistent-processes` (`persistent: "processes"`). On Linux and Windows, `--mount` fails fast with an error recommending `--copy`.
 
 ### `guest-sandbox create`, `ls`, `exec`, `connect`, `cp`, `snapshot`, `stop`, `rm`
 

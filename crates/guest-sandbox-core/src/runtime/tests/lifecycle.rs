@@ -2539,3 +2539,238 @@ async fn fork_and_snapshot_freeze_thaw_and_fail_closed_when_watchdog_expires() {
     let _ = provider.delete_sandbox(source.id).await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+struct MountRecordingAgent {
+    inner: InMemoryAgent,
+    mounted: Mutex<Vec<(SandboxId, String, String, bool)>>,
+}
+
+impl MountRecordingAgent {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryAgent::default(),
+            mounted: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SandboxAgent for MountRecordingAgent {
+    fn register(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.register(sandbox_id)
+    }
+    fn unregister(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.unregister(sandbox_id)
+    }
+    fn create_command(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateCommandRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner.create_command(sandbox_id, request, now_unix_ms)
+    }
+    fn get_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        wait: CommandWait,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .get_command(sandbox_id, command_id, wait, now_unix_ms)
+    }
+    fn cancel_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .cancel_command(sandbox_id, command_id, now_unix_ms)
+    }
+    fn write_files(
+        &self,
+        sandbox_id: SandboxId,
+        request: WriteFilesRequest,
+    ) -> AgentResult<WriteFilesResponse> {
+        self.inner.write_files(sandbox_id, request)
+    }
+    fn read_file(
+        &self,
+        sandbox_id: SandboxId,
+        request: ReadFileRequest,
+    ) -> AgentResult<ReadFileResponse> {
+        self.inner.read_file(sandbox_id, request)
+    }
+    fn create_snapshot(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateSnapshotRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<SnapshotInfo> {
+        self.inner.create_snapshot(sandbox_id, request, now_unix_ms)
+    }
+    fn probe_health(&self, sandbox_id: SandboxId) -> AgentHealth {
+        self.inner.probe_health(sandbox_id)
+    }
+    fn mount_share(
+        &self,
+        sandbox_id: SandboxId,
+        tag: String,
+        guest_path: String,
+        read_only: bool,
+    ) -> AgentResult<()> {
+        self.mounted
+            .lock()
+            .unwrap()
+            .push((sandbox_id, tag, guest_path, read_only));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn host_mounts_enforce_feature_flag_assign_tags_and_reattach_on_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_dir = tmp.path().join("shared");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let canonical_host = std::fs::canonicalize(&host_dir).unwrap();
+
+    // 1. Provider without supports_host_mounts fails fast with actionable `--copy` guidance.
+    let unsupported_provider = ManagedSandboxProvider::with_components(
+        RuntimeConfig {
+            supports_host_mounts: false,
+            ..RuntimeConfig::default()
+        },
+        RuntimeComponents {
+            disk: Arc::new(FakeDisk::default()),
+            network: Arc::new(FakeNetwork::default()),
+            process: Arc::new(FakeProcess::default()),
+            agent: Arc::new(InMemoryAgent::default()),
+            routes: Arc::new(FakeRoutes::default()),
+            proxy: Arc::new(FakePortProxy::default()),
+            clock: Arc::new(FixedClock { now: 1000 }),
+            images: None,
+        },
+    );
+    assert!(!unsupported_provider
+        .capabilities()
+        .await
+        .unwrap()
+        .features
+        .contains(&SandboxFeature::HostMounts));
+    let unsupported_err = unsupported_provider
+        .create_sandbox(CreateSandboxRequest {
+            local_mounts: vec![crate::HostMountSpec {
+                host_path: host_dir.display().to_string(),
+                guest_path: "/mnt/shared".to_string(),
+                read_only: true,
+            }],
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unsupported_err.code(), crate::SandboxErrorCode::Unsupported);
+    assert!(
+        unsupported_err.to_string().contains("--copy"),
+        "{unsupported_err}"
+    );
+
+    // 2. Provider with supports_host_mounts + process_persistence rejects combining both.
+    let config = disk_root_config();
+    let root = config.root_dir.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let base_img = root.join("base.ext4");
+    std::fs::write(&base_img, b"base-disk-bytes").unwrap();
+    let config = RuntimeConfig {
+        base_image_path: base_img,
+        supports_host_mounts: true,
+        process_persistence: true,
+        ..config
+    };
+    let process = Arc::new(SaveRestoreFakeProcess::default());
+    let agent = Arc::new(MountRecordingAgent::new());
+    let provider = disk_backed_parts(
+        config,
+        process.clone(),
+        Arc::new(FakeNetwork::default()),
+        agent.clone(),
+    );
+    assert!(provider
+        .capabilities()
+        .await
+        .unwrap()
+        .features
+        .contains(&SandboxFeature::HostMounts));
+
+    let proc_err = provider
+        .create_sandbox(CreateSandboxRequest {
+            persistent: true,
+            persist_processes: true,
+            local_mounts: vec![crate::HostMountSpec {
+                host_path: host_dir.display().to_string(),
+                guest_path: "/mnt/shared".to_string(),
+                read_only: true,
+            }],
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(proc_err.code(), crate::SandboxErrorCode::Unsupported);
+    assert!(
+        proc_err
+            .to_string()
+            .contains("persistent_processes_with_mounts"),
+        "{proc_err}"
+    );
+
+    // 3. Disk-persistent sandbox mounts share on create and re-attaches it on stop + resume.
+    let created = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("mounted-persistent".to_string()),
+            persistent: true,
+            local_mounts: vec![crate::HostMountSpec {
+                host_path: host_dir.display().to_string(),
+                guest_path: "/mnt/shared".to_string(),
+                read_only: false,
+            }],
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    {
+        let starts = process.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].mounts.len(), 1);
+        assert_eq!(starts[0].mounts[0].tag, "mount-0");
+        assert_eq!(starts[0].mounts[0].host_path, canonical_host);
+        assert_eq!(starts[0].mounts[0].guest_path, "/mnt/shared");
+        assert!(!starts[0].mounts[0].read_only);
+    }
+    {
+        let mounted = agent.mounted.lock().unwrap();
+        assert_eq!(mounted.len(), 1);
+        assert_eq!(
+            mounted[0],
+            (
+                created.id,
+                "mount-0".to_string(),
+                "/mnt/shared".to_string(),
+                false
+            )
+        );
+    }
+
+    provider.stop_sandbox(created.id).await.unwrap();
+    provider.resume_sandbox(created.id).await.unwrap();
+    {
+        let starts = process.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1].mounts.len(), 1);
+        assert_eq!(starts[1].mounts[0].tag, "mount-0");
+    }
+    assert_eq!(agent.mounted.lock().unwrap().len(), 2);
+
+    let _ = provider.delete_sandbox(created.id).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

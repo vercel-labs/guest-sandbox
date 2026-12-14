@@ -308,6 +308,8 @@ fn collect_provider_features(process_persistence: bool) -> Vec<SandboxFeature> {
         if process_persistence {
             features.push(SandboxFeature::ProcessPersistence);
         }
+        #[cfg(target_os = "macos")]
+        features.push(SandboxFeature::HostMounts);
         features
     }
 }

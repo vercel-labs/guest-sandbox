@@ -1769,6 +1769,7 @@ while running:
                 port: 1025,
             },
             vm_net_fd: None,
+            mounts: Vec::new(),
         };
 
         let handle = spawner.start(&spec).unwrap();
@@ -1988,6 +1989,7 @@ while running:
                 port: 1025,
             },
             vm_net_fd: None,
+            mounts: Vec::new(),
         };
         let handle1 = spawner.start(&cold_spec).expect("cold start");
         assert!(!spawner.has_saved_state(&sandbox_dir));
@@ -2043,6 +2045,7 @@ while running:
                 port: 1025,
             },
             vm_net_fd: None,
+            mounts: Vec::new(),
         };
         let handle2 = spawner.start(&restore_spec).expect("first restore");
         let active_base_path = sandbox_dir.join(ACTIVE_BASE_MEM_FILE);
@@ -2222,6 +2225,7 @@ while running:
                 port: 1025,
             },
             vm_net_fd: None,
+            mounts: Vec::new(),
         };
         let handle = spawner.start(&restore_spec).expect("restore");
         spawner.discard_saved_state(&sandbox_dir).unwrap();

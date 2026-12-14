@@ -2,18 +2,18 @@
 
 use crate::{
     list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity,
-    resolve_sandbox_reference, validate_file_path, validate_service_registration_specs, CommandId,
-    CommandInfo, CommandOutput, CommandStatus, CommandWait, CreateCommandRequest,
-    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest, GuestSandboxNetworkDiagnostics,
-    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
-    NetworkPolicy, NetworkPolicyMode, PersistenceMode, ReadFileRequest, ReadFileResponse,
-    RedactedNetworkPolicy, RedactedNetworkPolicyMode, SandboxArchitecture, SandboxCapabilities,
-    SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
-    SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
-    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
-    StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
-    MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
+    resolve_sandbox_reference, validate_file_path, validate_host_mount_specs,
+    validate_service_registration_specs, CommandId, CommandInfo, CommandOutput, CommandStatus,
+    CommandWait, CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest,
+    CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest,
+    GuestSandboxNetworkDiagnostics, HostMountSpec, ListSandboxesRequest, ListSandboxesResponse,
+    ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy, NetworkPolicyMode, PersistenceMode,
+    ReadFileRequest, ReadFileResponse, RedactedNetworkPolicy, RedactedNetworkPolicyMode,
+    SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
+    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus,
+    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
+    SnapshotInfo, SnapshotStatus, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest,
+    WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -541,6 +541,8 @@ struct SandboxRecord {
     info: SandboxInfo,
     commands: BTreeMap<CommandId, CommandInfo>,
     files: BTreeMap<String, FileWrite>,
+    #[allow(dead_code)]
+    local_mounts: Vec<HostMountSpec>,
     scb_proxy: Option<ScbProxy>,
     scb_dialer: Option<PolicyAwareDialer>,
 }
@@ -630,8 +632,17 @@ impl SandboxProvider for InMemorySandboxProvider {
             return provider_future(Err(SandboxError::unsupported("image")));
         }
         if request.persist_processes {
+            if !request.local_mounts.is_empty() {
+                return provider_future(Err(SandboxError::unsupported(
+                    "persistent_processes_with_mounts",
+                )));
+            }
             return provider_future(Err(SandboxError::unsupported("persistent_processes")));
         }
+        let local_mounts = match validate_host_mount_specs(&request.local_mounts) {
+            Ok(mounts) => mounts,
+            Err(error) => return provider_future(Err(error)),
+        };
         if let Err(error) = check_create_network_policy(request.network_policy.as_ref()) {
             return provider_future(Err(error));
         }
@@ -693,6 +704,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                     info: info.clone(),
                     commands: BTreeMap::new(),
                     files: BTreeMap::new(),
+                    local_mounts,
                     scb_proxy: Some(scb_proxy),
                     scb_dialer: Some(scb_dialer),
                 },
@@ -793,6 +805,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                     info: info.clone(),
                     commands: BTreeMap::new(),
                     files: cloned_files,
+                    local_mounts: Vec::new(),
                     scb_proxy: Some(scb_proxy),
                     scb_dialer: Some(scb_dialer),
                 },

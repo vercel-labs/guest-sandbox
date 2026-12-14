@@ -17,12 +17,12 @@ use guest_sandbox_core::{
     normalize_sandbox_identity, parse_sandbox_uuid, validate_file_path, validate_route_requests,
     CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
     CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite,
-    ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode, ReadFileRequest,
-    SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxResources, SandboxResult,
-    SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxServiceProtocol,
-    SandboxStatus, ServiceRegistrationSpec, SetNetworkPolicyRequest, SetSandboxServicesRequest,
-    SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest, WriteFilesRequest,
-    MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
+    HostMountSpec, ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode,
+    ReadFileRequest, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxResources,
+    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
+    SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SetNetworkPolicyRequest,
+    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest,
+    WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -158,6 +158,8 @@ struct SdkCreateSandboxRequest {
     failover_regions: Vec<String>,
     #[serde(default)]
     mounts: BTreeMap<String, Value>,
+    #[serde(default, rename = "localMounts")]
+    local_mounts: Vec<SdkHostMountSpec>,
     credentials: Option<Value>,
     #[serde(rename = "snapshotExpiration")]
     snapshot_expiration: Option<u64>,
@@ -167,6 +169,19 @@ struct SdkCreateSandboxRequest {
     keep_last_snapshots: Option<Value>,
     #[serde(default, rename = "__userlandSpawning")]
     userland_spawning: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SdkHostMountSpec {
+    host_path: String,
+    guest_path: String,
+    #[serde(default = "default_mount_read_only")]
+    read_only: bool,
+}
+
+const fn default_mount_read_only() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -1436,6 +1451,15 @@ fn sdk_create_sandbox_request(
         .map(NetworkPolicy::parse_sdk_value)
         .transpose()?;
     let resources = request.resources.map(sdk_sandbox_resources);
+    let local_mounts = request
+        .local_mounts
+        .into_iter()
+        .map(|mount| HostMountSpec {
+            host_path: mount.host_path,
+            guest_path: mount.guest_path,
+            read_only: mount.read_only,
+        })
+        .collect();
     Ok(CreateSandboxRequest {
         id,
         name,
@@ -1452,6 +1476,7 @@ fn sdk_create_sandbox_request(
         network_policy,
         env: request.env,
         labels: request.tags,
+        local_mounts,
     })
 }
 

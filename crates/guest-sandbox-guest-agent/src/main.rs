@@ -209,6 +209,7 @@ impl FreezeState {
             let mut arg: libc::c_int = 0;
             // SAFETY: `file` is a valid open directory fd for `/` and `LINUX_FIFREEZE`
             // takes a pointer to a `c_int` argument (ignored by kernel).
+            #[allow(clippy::cast_possible_truncation)]
             let rc = unsafe { libc::ioctl(file.as_raw_fd(), LINUX_FIFREEZE as _, &raw mut arg) };
             if rc == -1 {
                 let error = std::io::Error::last_os_error();
@@ -237,6 +238,7 @@ impl FreezeState {
             let mut arg: libc::c_int = 0;
             // SAFETY: `file` is a valid open directory fd for `/` and `LINUX_FITHAW`
             // takes a pointer to a `c_int` argument (ignored by kernel).
+            #[allow(clippy::cast_possible_truncation)]
             let rc = unsafe { libc::ioctl(file.as_raw_fd(), LINUX_FITHAW as _, &raw mut arg) };
             if rc == -1 {
                 let error = std::io::Error::last_os_error();
@@ -1549,6 +1551,253 @@ fn handle_set_clock(seconds: i64, nanos: u32) -> AgentResponse {
     }
 }
 
+/// Sensitive guest system directories that host directory mounts must never target
+/// (either directly or underneath them).
+const FORBIDDEN_MOUNT_GUEST_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/etc", "/run", "/bin", "/sbin", "/usr", "/lib", "/lib64",
+];
+
+/// Validate a virtio-fs share tag received in `AgentRequest::MountShare`.
+fn validate_mount_tag(tag: &str) -> Result<(), String> {
+    if tag.is_empty() || tag.len() > 64 {
+        return Err("mount tag must be between 1 and 64 ASCII characters".to_string());
+    }
+    if !tag
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "mount tag {tag:?} contains unsupported characters (allowed: [a-zA-Z0-9._-])"
+        ));
+    }
+    if matches!(tag, "oci-layers" | "vz-rosetta") {
+        return Err(format!("mount tag {tag:?} is reserved"));
+    }
+    Ok(())
+}
+
+/// Validate a guest mountpoint path received in `AgentRequest::MountShare`.
+///
+/// Requires a normalized absolute POSIX path with no trailing slash, no `..` or `.`
+/// components, no duplicate slashes, and no NUL bytes, and refuses `/` as well as
+/// sensitive system directories (`/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/bin`,
+/// `/sbin`, `/usr`, `/lib`, `/lib64` and anything underneath them).
+fn validate_mount_guest_path(guest_path: &str) -> Result<(), String> {
+    if guest_path.is_empty() {
+        return Err("mount guest_path must not be empty".to_string());
+    }
+    if guest_path.contains('\0') {
+        return Err("mount guest_path must not contain NUL".to_string());
+    }
+    if !guest_path.starts_with('/') {
+        return Err(format!(
+            "mount guest_path {guest_path:?} must be an absolute path"
+        ));
+    }
+    if guest_path == "/" {
+        return Err("mount guest_path must not be '/'".to_string());
+    }
+    if guest_path.ends_with('/') {
+        return Err(format!(
+            "mount guest_path {guest_path:?} must be normalized without a trailing slash"
+        ));
+    }
+    if guest_path.contains("//") {
+        return Err(format!(
+            "mount guest_path {guest_path:?} must be normalized without duplicate slashes"
+        ));
+    }
+    for segment in guest_path[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "mount guest_path {guest_path:?} must be a normalized path without '.' or '..' segments"
+            ));
+        }
+    }
+    for forbidden in FORBIDDEN_MOUNT_GUEST_PREFIXES {
+        if guest_path == *forbidden
+            || guest_path
+                .strip_prefix(forbidden)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(format!(
+                "mount guest_path {guest_path:?} targets reserved system directory {forbidden}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Safely create and verify a mountpoint directory without following any symlinks.
+#[cfg(unix)]
+fn create_mountpoint_no_symlinks(path: &Path) -> std::io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    let mut parts: Vec<CString> = Vec::new();
+    let mut is_absolute = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                is_absolute = true;
+            }
+            Component::Normal(name) => {
+                let cstr = CString::new(name.as_bytes()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+                })?;
+                parts.push(cstr);
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        }
+    }
+    if !is_absolute || parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mountpoint must be a non-root absolute path",
+        ));
+    }
+
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for part in &parts {
+        let next_fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    cur_dir.as_raw_fd(),
+                    part.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                let mk = unsafe { libc::mkdirat(cur_dir.as_raw_fd(), part.as_ptr(), 0o755) };
+                if mk == 0 {
+                    continue;
+                }
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() == std::io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(mk_err);
+            }
+            return Err(err);
+        };
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+async fn handle_mount_share(tag: String, guest_path: String, read_only: bool) -> AgentResponse {
+    if let Err(message) = validate_mount_tag(&tag) {
+        return AgentResponse::Error {
+            code: Some(AgentErrorCode::InvalidRequest),
+            message,
+        };
+    }
+    if let Err(message) = validate_mount_guest_path(&guest_path) {
+        return AgentResponse::Error {
+            code: Some(AgentErrorCode::InvalidRequest),
+            message,
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mount_path = PathBuf::from(&guest_path);
+        let tag_for_mount = tag.clone();
+        let guest_path_for_mount = guest_path.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), (Option<AgentErrorCode>, String)> {
+            create_mountpoint_no_symlinks(&mount_path).map_err(|error| {
+                let code = matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR | libc::EINVAL)
+                )
+                .then_some(AgentErrorCode::InvalidRequest);
+                (
+                    code,
+                    format!("prepare mountpoint {guest_path_for_mount}: {error}"),
+                )
+            })?;
+
+            let tag_cstr = std::ffi::CString::new(tag_for_mount.as_str()).map_err(|_| {
+                (
+                    Some(AgentErrorCode::InvalidRequest),
+                    "mount tag contains NUL byte".to_string(),
+                )
+            })?;
+            let target_cstr = std::ffi::CString::new(guest_path_for_mount.as_str()).map_err(|_| {
+                (
+                    Some(AgentErrorCode::InvalidRequest),
+                    "mount guest_path contains NUL byte".to_string(),
+                )
+            })?;
+            let flags = libc::MS_NOSUID
+                | libc::MS_NODEV
+                | if read_only { libc::MS_RDONLY } else { 0 };
+            let rc = unsafe {
+                libc::mount(
+                    tag_cstr.as_ptr(),
+                    target_cstr.as_ptr(),
+                    c"virtiofs".as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err((
+                    None,
+                    format!(
+                        "mount virtiofs share {tag_for_mount:?} on {guest_path_for_mount} failed: {error}"
+                    ),
+                ));
+            }
+            Ok(())
+        })
+        .await;
+
+        match res {
+            Ok(Ok(())) => AgentResponse::MountShareOk,
+            Ok(Err((code, message))) => AgentResponse::Error { code, message },
+            Err(error) => AgentResponse::Error {
+                code: None,
+                message: format!("mount share task failed for {guest_path}: {error}"),
+            },
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = read_only;
+        AgentResponse::Error {
+            code: None,
+            message: "MountShare requires a Linux guest".to_string(),
+        }
+    }
+}
+
 /// Relay bytes between an accepted agent stream and a local guest TCP socket.
 ///
 /// Unlike `tokio::io::copy_bidirectional`, this returns as soon as the guest
@@ -1732,6 +1981,11 @@ where
                 handle_freeze_filesystem(&runtime, timeout_ms)
             }
             AgentRequest::ThawFilesystem => handle_thaw_filesystem(&runtime),
+            AgentRequest::MountShare {
+                tag,
+                guest_path,
+                read_only,
+            } => handle_mount_share(tag, guest_path, read_only).await,
         };
 
         if write_frame(&mut writer, &response).await.is_err() {
@@ -1757,6 +2011,7 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
         AgentRequest::ThawFilesystem => "ThawFilesystem",
         AgentRequest::StartPty { .. } => "StartPty",
+        AgentRequest::MountShare { .. } => "MountShare",
     }
 }
 
@@ -3384,6 +3639,116 @@ mod tests {
         .await;
         assert_eq!(resp3, AgentResponse::WriteFilesOk);
         assert_eq!(std::fs::read(&normal_target).unwrap(), b"hello");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validate_mount_tag_accepts_safe_tags_and_rejects_reserved_or_invalid() {
+        assert!(validate_mount_tag("mount-0").is_ok());
+        assert!(validate_mount_tag("share_1.data").is_ok());
+        assert!(validate_mount_tag("A-Z_0.9").is_ok());
+
+        assert!(validate_mount_tag("").is_err());
+        assert!(validate_mount_tag(&"a".repeat(65)).is_err());
+        assert!(validate_mount_tag("oci-layers").is_err());
+        assert!(validate_mount_tag("vz-rosetta").is_err());
+        assert!(validate_mount_tag("mount/0").is_err());
+        assert!(validate_mount_tag("mount 0").is_err());
+        assert!(validate_mount_tag("mount:0").is_err());
+        assert!(validate_mount_tag("mount\0").is_err());
+    }
+
+    #[test]
+    fn validate_mount_guest_path_enforces_normalization_and_blocks_system_paths() {
+        for valid in [
+            "/mnt/data",
+            "/vercel/sandbox/data",
+            "/workspace/src",
+            "/tmp/shared",
+            "/home/vercel-sandbox/project",
+            "/opt/tools",
+            "/var/data",
+            "/srv/app",
+            "/etcetera/data",
+            "/usrlocal/data",
+        ] {
+            assert!(
+                validate_mount_guest_path(valid).is_ok(),
+                "expected valid guest mount path: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "mnt/data",
+            "/",
+            "/mnt/data/",
+            "/mnt//data",
+            "/mnt/../etc",
+            "/mnt/./data",
+            "/mnt/data\0",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/sys/fs",
+            "/dev",
+            "/dev/shm",
+            "/etc",
+            "/etc/hosts",
+            "/run",
+            "/run/guest-sandbox",
+            "/bin",
+            "/bin/sh",
+            "/sbin",
+            "/sbin/init",
+            "/usr",
+            "/usr/local/bin",
+            "/lib",
+            "/lib/modules",
+            "/lib64",
+            "/lib64/ld-linux.so",
+        ] {
+            assert!(
+                validate_mount_guest_path(invalid).is_err(),
+                "expected invalid guest mount path: {invalid:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_mountpoint_no_symlinks_creates_real_dirs_and_rejects_symlinks() {
+        let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = temp_root.join(format!(
+            "guest-sandbox-mountpoint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_mountpoint = dir.join("nested").join("mnt");
+        create_mountpoint_no_symlinks(&real_mountpoint).unwrap();
+        assert!(real_mountpoint.is_dir());
+
+        // Calling again on an existing real directory is idempotent.
+        create_mountpoint_no_symlinks(&real_mountpoint).unwrap();
+
+        // Symlink as final component must fail with ELOOP/ENOTDIR.
+        let target_dir = dir.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_leaf = dir.join("link-leaf");
+        std::os::unix::fs::symlink(&target_dir, &link_leaf).unwrap();
+        assert!(create_mountpoint_no_symlinks(&link_leaf).is_err());
+
+        // Symlink as intermediate component must fail.
+        let nested_under_link = link_leaf.join("child");
+        assert!(create_mountpoint_no_symlinks(&nested_under_link).is_err());
+        assert!(!target_dir.join("child").exists());
+
+        // Regular file at mountpoint must fail.
+        let regular_file = dir.join("regular");
+        std::fs::write(&regular_file, b"nope").unwrap();
+        assert!(create_mountpoint_no_symlinks(&regular_file).is_err());
 
         let _ = std::fs::remove_dir_all(dir);
     }

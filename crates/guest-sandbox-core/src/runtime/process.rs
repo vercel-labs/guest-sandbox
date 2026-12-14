@@ -2,7 +2,9 @@
 
 pub use crate::runtime::agent::{AgentSocketEndpoint, AgentSocketProtocol};
 use crate::runtime::network::NetworkAttachment;
-use crate::{SandboxArchitecture, SandboxError, SandboxId, SandboxResources, SandboxResult};
+use crate::{
+    HostMountSpec, SandboxArchitecture, SandboxError, SandboxId, SandboxResources, SandboxResult,
+};
 use std::{
     any::Any,
     path::{Path, PathBuf},
@@ -155,6 +157,37 @@ pub struct ProcessSpec {
     /// Optional VM peer file descriptor handed off from [`crate::runtime::NetworkHandle::take_vm_net_fd`].
     #[cfg(unix)]
     pub vm_net_fd: Option<Arc<Mutex<Option<OwnedFd>>>>,
+    /// Opt-in host directory mounts attached into the guest with deterministic hypervisor share tags.
+    pub mounts: Vec<ProcessMountSpec>,
+}
+
+/// Host directory share attached to a VM process with its assigned virtio-fs tag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessMountSpec {
+    /// Deterministic virtio-fs share tag (for example `"mount-0"`).
+    pub tag: String,
+    /// Canonicalized host directory path.
+    pub host_path: PathBuf,
+    /// Normalized absolute guest mountpoint path.
+    pub guest_path: String,
+    /// Whether the share is read-only.
+    pub read_only: bool,
+}
+
+/// Assign deterministic safe virtio-fs share tags (`"mount-0"`, `"mount-1"`, ...)
+/// to a validated list of [`HostMountSpec`]s.
+#[must_use]
+pub fn assign_process_mount_tags(mounts: &[HostMountSpec]) -> Vec<ProcessMountSpec> {
+    mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| ProcessMountSpec {
+            tag: format!("mount-{index}"),
+            host_path: PathBuf::from(&mount.host_path),
+            guest_path: mount.guest_path.clone(),
+            read_only: mount.read_only,
+        })
+        .collect()
 }
 
 impl ProcessSpec {

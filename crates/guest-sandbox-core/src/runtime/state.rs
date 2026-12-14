@@ -8,8 +8,8 @@ use crate::runtime::{
     proxy::ServiceEndpoint,
 };
 use crate::{
-    resolve_sandbox_reference, CreateSandboxRouteRequest, SandboxError, SandboxId, SandboxInfo,
-    SandboxResult, SandboxServiceBinding, SandboxServiceProtocol, SandboxStatus,
+    resolve_sandbox_reference, CreateSandboxRouteRequest, HostMountSpec, SandboxError, SandboxId,
+    SandboxInfo, SandboxResult, SandboxServiceBinding, SandboxServiceProtocol, SandboxStatus,
     SetNetworkPolicyRequest, SnapshotId, SnapshotInfo, SANDBOX_SERVICE_GUEST_PORT,
 };
 use std::{
@@ -107,6 +107,7 @@ pub(crate) struct RetainedSpec {
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) route_requests: Vec<CreateSandboxRouteRequest>,
     pub(crate) source_image_path: PathBuf,
+    pub(crate) local_mounts: Vec<HostMountSpec>,
 }
 
 /// Identity captured when an operation starts, checked again before any failure mutates state.

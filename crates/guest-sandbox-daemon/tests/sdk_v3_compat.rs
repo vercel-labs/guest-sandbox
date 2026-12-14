@@ -1224,3 +1224,72 @@ async fn fork_sandbox_clones_files_defaults_to_deny_all_and_supports_stopped_sou
     assert_eq!(fork3["session"]["id"], explicit_uuid);
     assert_eq!(fork3["sandbox"]["name"], explicit_uuid);
 }
+
+#[tokio::test]
+async fn v3_create_validates_local_mounts_and_rejects_invalid_paths_or_persistent_processes() {
+    let app = app();
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Valid localMounts (defaulting readOnly to true when omitted).
+    let created = send(
+        &app,
+        "POST",
+        "/v3/sandboxes",
+        Some(json!({
+            "name": "mounted-box",
+            "localMounts": [
+                {
+                    "hostPath": data_dir.display().to_string(),
+                    "guestPath": "/mnt/data"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    // Invalid guest paths (`/etc/foo`, `/`, `..`) return 400 InvalidRequest.
+    for bad_guest in ["/etc/foo", "/", "/mnt/../etc"] {
+        let resp = send(
+            &app,
+            "POST",
+            "/v3/sandboxes",
+            Some(json!({
+                "localMounts": [
+                    {
+                        "hostPath": data_dir.display().to_string(),
+                        "guestPath": bad_guest,
+                        "readOnly": true
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for guestPath={bad_guest}"
+        );
+    }
+
+    // Combining localMounts with persistent: "processes" returns 501 Unsupported.
+    let persistent_proc = send(
+        &app,
+        "POST",
+        "/v3/sandboxes",
+        Some(json!({
+            "persistent": "processes",
+            "localMounts": [
+                {
+                    "hostPath": data_dir.display().to_string(),
+                    "guestPath": "/mnt/data",
+                    "readOnly": false
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(persistent_proc.status(), StatusCode::NOT_IMPLEMENTED);
+}
