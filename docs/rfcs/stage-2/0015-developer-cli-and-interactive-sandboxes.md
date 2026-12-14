@@ -1,8 +1,8 @@
 # RFC 0015: Developer CLI, Ergonomic Credential Binding, and Interactive Sandboxes
 
-- **Status:** Stage 2 (Implemented: Phase 1 & Phase 2A; Phase 2B `--mount` deferred)
+- **Status:** Stage 2 (Implemented: Phase 1, Phase 2A, and Phase 2B `--mount` on macOS VirtioFS)
 - **Author:** Yehuda Katz
-- **Updated:** 2026-12-12
+- **Updated:** 2026-12-14
 - **Related RFCs:**
   - [RFC 0011: Direct Kernel Boot, Pure OCI Rootfs, and Native `Virtualization.framework`](0011-direct-kernel-boot-and-native-virtualization.md)
   - [RFC 0012: Credential Binding for Sandbox Egress](0012-credential-binding-for-sandbox-egress.md)
@@ -80,7 +80,7 @@ The shipped `v0.1.0` CLI exposes 15 top-level commands (removing internal/redund
 | `guest-sandbox runtime {pull, status}`              | Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`) verified against `runtime-lock.json`.                                                                                      |
 | `guest-sandbox image {pull, ls, rm, unpack, check}` | Pull, list, remove, unpack, or validate pure-OCI ext4 root filesystem images.                                                                                                                                                        |
 
-## 5. Workspace Modes (`--copy` Shipped; `--mount` Deferred to Phase 2B)
+## 5. Workspace Modes (`--copy` and Opt-In `--mount`)
 
 Coding agents need access to a project, and the right trust/ergonomics tradeoff depends on the user's workflow:
 
@@ -90,9 +90,12 @@ Coding agents need access to a project, and the right trust/ergonomics tradeoff 
   - Protects host credentials inside `.git/` by skipping `FETCH_HEAD` and sanitizing `.git/config` using a fail-closed allowlist (stripping credentials, embedded URL userinfo, credential helpers, and non-allowlisted sections before upload).
   - Host files are never touched while the agent runs.
   - Pair with `guest-sandbox cp <sandbox>:/vercel/sandbox <dir>` (or git patch export) to pull changes back after review.
-- **`--mount <host-dir>[:<guest-dir>[:ro|rw]]` (deferred post-`v0.1.0`, Phase 2B):**
-  - Opt-in live host directory share where the hypervisor supports it (Apple `Virtualization.framework` VirtioFS on macOS first; `virtiofsd` / Plan9 on Linux and Windows in follow-ups).
-  - Explicitly incompatible with `persistent: "processes"`, and fails fast with an actionable error suggesting `--copy` on platforms that do not yet support live directory shares.
+- **`--mount <host>:<guest>[:ro|rw]` (shipped on macOS VirtioFS, Phase 2B):**
+  - Repeatable opt-in live host directory share on `guest-sandbox run` and `guest-sandbox create`, defaulting to read-only (`:ro`) when `:ro`/`:rw` is omitted.
+  - Backed by Apple `Virtualization.framework` VirtioFS (`VZSingleDirectoryShare` via `guest-sandbox-vz`) and guest-agent protocol v7 (`AgentRequest::MountShare` / `AgentResponse::MountShareOk`, mounting with `MS_NOSUID | MS_NODEV` and optional `MS_RDONLY`, symlink-safe mountpoint creation, and refusing `/` and reserved system directories `/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`).
+  - Relative `<host>` paths are resolved and canonicalized by the CLI before sending `localMounts` to `POST /v3/sandboxes` / `POST /v2/sandboxes`; disk-persistent sandboxes re-attach their mounts on resume.
+  - Can be combined with `--copy` as long as mountpoints do not overlap the `--copy` destination directory.
+  - Explicitly incompatible with `persistent: "processes"` (Apple `Virtualization.framework` forbids live VM memory save/restore with VirtioFS shares attached), and fails fast on Linux and Windows with an actionable error recommending `--copy` until their directory-share backends land.
 
 ## 6. Ergonomic Credential Binding (`--grant`)
 
@@ -216,15 +219,18 @@ Frames with unknown opcodes, wrong lengths (`0x01` != 4 bytes, `0x03` != 4 bytes
   - `SandboxProvider::open_pty_stream` + `ProtocolAgent` PTY upgrade in `guest-sandbox-core`.
   - `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket relay + `SandboxFeature::InteractivePty` in `guest-sandbox-daemon` (keeping `POST /v2/sandboxes/sessions/{session_id}/interactive` reserved for upstream `@vercel/sandbox` parity).
   - Raw-mode `-it` on `run`/`exec` (with `run -it --copy` defaulting to `--keep`), `guest-sandbox connect`, and `guest-sandbox-win32::console` in `guest-sandbox-cli`.
-- **Phase 2B (Opt-in live `--mount`, deferred post-`v0.1.0`):**
-  - Opt-in `--mount <host>:<guest>[:ro|rw]` backed by macOS VirtioFS (`guest-sandbox-vz`), explicitly incompatible with `persistent: "processes"`, and failing fast with `--copy` guidance on Linux/Windows until their directory-share backends land.
+- **Phase 2B (Opt-in live `--mount`, macOS VirtioFS shipped):**
+  - `AgentRequest::MountShare` / `AgentResponse::MountShareOk` (`AGENT_PROTOCOL_VERSION = 7`, `HOST_MOUNTS_PROTOCOL_VERSION = 7`) in `guest-sandbox-protocol`, with symlink-safe `O_NOFOLLOW` mountpoint creation and `MS_NOSUID | MS_NODEV` (+ optional `MS_RDONLY`) VirtioFS mounting in `guest-sandbox-guest-agent`.
+  - `SandboxFeature::HostMounts`, `HostMountSpec`, deterministic `mount-N` VirtioFS tags on `ProcessSpec`, resume persistence, and `persistent: "processes"` incompatibility enforcement in `guest-sandbox-core` and `guest-sandbox-vz`.
+  - Optional `localMounts` support on `POST /v3/sandboxes` and `POST /v2/sandboxes` in `guest-sandbox-daemon`, plus repeatable `--mount <host>:<guest>[:ro|rw]` (default `:ro`) on `guest-sandbox run` and `guest-sandbox create`.
+  - Linux (`virtiofsd`) and Windows (Plan9) directory-share backends remain follow-ups and fail fast with `--copy` guidance.
 
-## 9. Open Questions (Resolved for Phase 2A; Remaining for Phase 2B)
+## 9. Open Questions (Resolved)
 
 - **Resolved for Phase 2A:**
   1. Default shell fallback lives in `guest-sandbox-guest-agent` (`/bin/bash -l` else `/bin/sh` when `cmd` is omitted).
   2. `guest-sandbox connect` and `exec -it` automatically inherit active SCB grant placeholders via daemon-side `state.scb.merged_env(sandbox_id)`.
   3. No `~.` escape parser in Phase 2A; Ctrl-C passes through to the guest and `guest-sandbox stop` handles hung guests.
-- **Remaining for Phase 2B (`--mount`):**
-  1. API schema placement for local-only directory mounts (extension field on `POST /v3/sandboxes` vs. local-only endpoint).
-  2. Guest-side mount descriptor transport (kernel cmdline vs. pre-command vsock RPC in `pid1.rs`).
+- **Resolved for Phase 2B (`--mount`):**
+  1. API schema placement: optional `localMounts` array extension on `POST /v3/sandboxes` and `POST /v2/sandboxes`, keeping upstream `mounts` reserved.
+  2. Guest-side mount descriptor transport: pre-ready vsock RPC (`AgentRequest::MountShare` / `AgentResponse::MountShareOk`, protocol v7) in `guest-sandbox-guest-agent`.

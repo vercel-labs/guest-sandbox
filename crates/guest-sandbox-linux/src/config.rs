@@ -105,6 +105,7 @@ impl LinuxConfig {
             base_image_path: self.base_image_path.clone(),
             base_image_architecture,
             process_persistence: true,
+            supports_host_mounts: false,
             supports_service_registration: true,
             network_backend_name: "smoltcp".to_string(),
         }

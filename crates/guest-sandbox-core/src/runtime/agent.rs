@@ -13,7 +13,7 @@ use guest_sandbox_protocol::{read_frame, write_frame};
 use guest_sandbox_protocol::{
     validate_pty_dimensions, AgentErrorCode, AgentFileEntry, AgentIdentity, AgentRequest,
     AgentResponse, BROKER_TRUST_PROTOCOL_VERSION, FREEZE_FILESYSTEM_PROTOCOL_VERSION,
-    INTERACTIVE_PTY_PROTOCOL_VERSION,
+    HOST_MOUNTS_PROTOCOL_VERSION, INTERACTIVE_PTY_PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -641,6 +641,17 @@ pub trait SandboxAgent: Send + Sync {
     ) -> SandboxResult<(AgentSocketHandle, StartPtyRequest)> {
         Err(SandboxError::unsupported("interactive_pty"))
     }
+
+    /// Mount a hypervisor-exposed virtio-fs share inside the guest filesystem.
+    fn mount_share(
+        &self,
+        _sandbox_id: SandboxId,
+        _tag: String,
+        _guest_path: String,
+        _read_only: bool,
+    ) -> AgentResult<()> {
+        Err(SandboxError::unsupported("host_mounts").into())
+    }
 }
 
 /// Guest-agent client that speaks the local sandbox protocol over Unix sockets.
@@ -905,6 +916,22 @@ impl SandboxAgent for DefaultAgent {
             self.protocol.prepare_pty_session(sandbox_id, request)
         } else {
             self.in_memory.prepare_pty_session(sandbox_id, request)
+        }
+    }
+
+    fn mount_share(
+        &self,
+        sandbox_id: SandboxId,
+        tag: String,
+        guest_path: String,
+        read_only: bool,
+    ) -> AgentResult<()> {
+        if self.protocol.has_client(sandbox_id)? {
+            self.protocol
+                .mount_share(sandbox_id, tag, guest_path, read_only)
+        } else {
+            self.in_memory
+                .mount_share(sandbox_id, tag, guest_path, read_only)
         }
     }
 }
@@ -1466,6 +1493,40 @@ impl SandboxAgent for ProtocolAgent {
         let trust = self.lock_egress_trust()?.get(&sandbox_id).cloned();
         request.env = command_env(request.env, trust.as_ref());
         Ok((socket, request))
+    }
+
+    fn mount_share(
+        &self,
+        sandbox_id: SandboxId,
+        tag: String,
+        guest_path: String,
+        read_only: bool,
+    ) -> AgentResult<()> {
+        let identity = self.client(sandbox_id)?.socket.expected_identity()?;
+        let observed_version = identity.as_ref().map_or(0, |id| id.protocol_version);
+        if observed_version < HOST_MOUNTS_PROTOCOL_VERSION {
+            return Err(SandboxError::unsupported(format!(
+                "host_mounts requires guest-agent protocol v{HOST_MOUNTS_PROTOCOL_VERSION}+ (running initrd reports v{observed_version}); run `guest-sandbox runtime pull --force` and `guest-sandbox daemon stop` to update the initrd"
+            ))
+            .into());
+        }
+        let response = self.send(
+            sandbox_id,
+            AgentRequest::MountShare {
+                tag,
+                guest_path,
+                read_only,
+            },
+        )?;
+        match response {
+            AgentResponse::MountShareOk => Ok(()),
+            AgentResponse::Error {
+                code: Some(AgentErrorCode::InvalidRequest),
+                message,
+            } => Err(SandboxError::invalid_request(message).into()),
+            AgentResponse::Error { message, .. } => Err(SandboxError::provider(message).into()),
+            other => Err(unexpected_agent_response(&other).into()),
+        }
     }
 }
 
@@ -2191,6 +2252,20 @@ impl SandboxAgent for InMemoryAgent {
     fn probe_health(&self, _sandbox_id: SandboxId) -> AgentHealth {
         AgentHealth::SameInstance { identity: None }
     }
+
+    fn mount_share(
+        &self,
+        sandbox_id: SandboxId,
+        _tag: String,
+        _guest_path: String,
+        _read_only: bool,
+    ) -> AgentResult<()> {
+        let state = self.lock_state()?;
+        if !state.sandboxes.contains_key(&sandbox_id) {
+            return Err(SandboxError::SandboxNotFound { sandbox_id }.into());
+        }
+        Ok(())
+    }
 }
 
 impl InMemoryAgent {
@@ -2528,6 +2603,7 @@ fn agent_request_kind(request: &AgentRequest) -> &'static str {
         AgentRequest::FreezeFilesystem { .. } => "FreezeFilesystem",
         AgentRequest::ThawFilesystem => "ThawFilesystem",
         AgentRequest::StartPty { .. } => "StartPty",
+        AgentRequest::MountShare { .. } => "MountShare",
     }
 }
 

@@ -12,8 +12,8 @@ use crate::runtime::{
     network::{NetworkHandle, NetworkManager},
     policy::{persisted_network_policy, restore_network_policy},
     process::{
-        host_process_definitely_dead, DiskBootMode, ProcessHandle, ProcessSpawner, ProcessSpec,
-        VmResources,
+        assign_process_mount_tags, host_process_definitely_dead, DiskBootMode, ProcessHandle,
+        ProcessMountSpec, ProcessSpawner, ProcessSpec, VmResources,
     },
     proxy::PortProxy,
     routes::RouteAllocator,
@@ -24,15 +24,16 @@ use crate::runtime::{
 };
 use crate::{
     list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, validate_file_path,
-    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
-    CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest,
-    ForkSandboxRequest, GuestSandboxNetworkDiagnostics, ListSandboxesRequest,
-    ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy,
-    ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse, SandboxArchitecture,
-    SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxProvider,
-    SandboxResources, SandboxResult, SandboxRoute, SandboxServiceBinding, SandboxStatus,
-    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
+    validate_host_mount_specs, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
+    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
+    ExtendSandboxTimeoutRequest, ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec,
+    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    NetworkPolicy, ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse,
+    SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
+    SandboxProvider, SandboxResources, SandboxResult, SandboxRoute, SandboxServiceBinding,
+    SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest,
+    SnapshotId, SnapshotInfo, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest,
+    WriteFilesResponse,
 };
 use std::{
     path::PathBuf,
@@ -67,6 +68,7 @@ struct CreateSelection {
     image: Option<String>,
     default_cwd: Option<String>,
     disk_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    local_mounts: Vec<HostMountSpec>,
 }
 
 struct BootPlan<'a> {
@@ -79,6 +81,7 @@ struct BootPlan<'a> {
     persist_processes: bool,
     routes: &'a [CreateSandboxRouteRequest],
     policy: Option<SetNetworkPolicyRequest>,
+    mounts: &'a [ProcessMountSpec],
 }
 
 impl ManagedSandboxProvider {
@@ -172,6 +175,7 @@ impl ManagedSandboxProvider {
                     timeout_ms: record.timeout_ms,
                     route_requests: record.routes,
                     source_image_path: self.config.base_image_path.clone(),
+                    local_mounts: record.local_mounts,
                 },
             );
             recovered.info.routes.clear();
@@ -254,6 +258,7 @@ impl ManagedSandboxProvider {
                 timeout_ms: request.timeout_ms,
                 route_requests: request.routes.clone(),
                 source_image_path: source_image_path.clone(),
+                local_mounts: selection.local_mounts.clone(),
             },
         )?;
         let _operation = self.lock_op(sandbox_id, incarnation, &op)?;
@@ -280,6 +285,7 @@ impl ManagedSandboxProvider {
             .network_policy
             .as_ref()
             .map(|policy| SetNetworkPolicyRequest::from_policy(policy.clone()));
+        let process_mounts = assign_process_mount_tags(&selection.local_mounts);
         self.boot_runtime(
             sandbox_id,
             &BootPlan {
@@ -292,6 +298,7 @@ impl ManagedSandboxProvider {
                 persist_processes: request.persist_processes,
                 routes: &request.routes,
                 policy: initial_policy,
+                mounts: &process_mounts,
             },
             Some(&disk),
         )
@@ -470,6 +477,7 @@ impl ManagedSandboxProvider {
                 timeout_ms,
                 route_requests: route_requests.clone(),
                 source_image_path: source_base_image.clone(),
+                local_mounts: Vec::new(),
             },
         )?;
         // Hold `fork_guard` continuously from reservation through `boot_runtime` so no
@@ -492,6 +500,7 @@ impl ManagedSandboxProvider {
                 expires_at_unix_ms: None,
             },
             launch_state: LaunchState::NotLaunched,
+            local_mounts: Vec::new(),
         };
         let stage_fork = || {
             self.disk
@@ -543,6 +552,7 @@ impl ManagedSandboxProvider {
                 persist_processes,
                 routes: &route_requests,
                 policy: initial_policy,
+                mounts: &[],
             },
             Some(&disk),
         );
@@ -620,6 +630,7 @@ impl ManagedSandboxProvider {
             vm_net_fd: vm_net_fd.map(|fd| Arc::new(std::sync::Mutex::new(Some(fd)))),
             disk_boot_mode: plan.boot_mode,
             persist_processes: plan.persist_processes,
+            mounts: plan.mounts.to_vec(),
         }) {
             Ok(process) => process,
             Err(error) => return Err(self.abort_runtime(sandbox_id, cleanup, error)),
@@ -648,6 +659,9 @@ impl ManagedSandboxProvider {
             }
         }
         if let Err(error) = self.bootstrap_egress(sandbox_id, &network) {
+            return Err(self.abort_runtime(sandbox_id, cleanup, error));
+        }
+        if let Err(error) = self.mount_guest_shares(sandbox_id, plan.mounts) {
             return Err(self.abort_runtime(sandbox_id, cleanup, error));
         }
         match self.advance(sandbox_id, SandboxStatus::Running, Some(&routes)) {
@@ -1019,6 +1033,7 @@ impl ManagedSandboxProvider {
                 route_requests,
                 policy,
                 persisted_policy,
+                local_mounts,
             ) = {
                 let state = self.lock_state()?;
                 let record = state.record(sandbox_id)?;
@@ -1049,8 +1064,12 @@ impl ManagedSandboxProvider {
                     record.spec.route_requests.clone(),
                     record.policy.clone(),
                     record.persisted_policy.clone(),
+                    record.spec.local_mounts.clone(),
                 )
             };
+            let validated_mounts =
+                self.validate_host_mounts(&local_mounts, starting.persist_processes)?;
+            let process_mounts = assign_process_mount_tags(&validated_mounts);
             let has_saved_state =
                 starting.persist_processes && self.process.has_saved_state(disk.path.as_path());
             if starting.persist_processes {
@@ -1103,6 +1122,7 @@ impl ManagedSandboxProvider {
                     persist_processes: starting.persist_processes,
                     routes: &route_requests,
                     policy,
+                    mounts: &process_mounts,
                 },
                 None,
             )
@@ -1126,6 +1146,51 @@ impl ManagedSandboxProvider {
             ));
         }
         Ok(())
+    }
+
+    fn mount_guest_shares(
+        &self,
+        sandbox_id: SandboxId,
+        mounts: &[ProcessMountSpec],
+    ) -> SandboxResult<()> {
+        for mount in mounts {
+            self.agent
+                .mount_share(
+                    sandbox_id,
+                    mount.tag.clone(),
+                    mount.guest_path.clone(),
+                    mount.read_only,
+                )
+                .map_err(|error| match error {
+                    AgentOperationError::Operation(err) => err,
+                    AgentOperationError::Control(err) => SandboxError::provider(format!(
+                        "failed mounting host share {} at {}: {err}",
+                        mount.tag, mount.guest_path
+                    )),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn validate_host_mounts(
+        &self,
+        mounts: &[HostMountSpec],
+        persist_processes: bool,
+    ) -> SandboxResult<Vec<HostMountSpec>> {
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.config.supports_host_mounts {
+            return Err(SandboxError::unsupported(
+                "host_mounts: live host directory mounts are not supported by this provider (use `--copy` to upload a local directory into the sandbox)",
+            ));
+        }
+        if persist_processes {
+            return Err(SandboxError::unsupported(
+                "persistent_processes_with_mounts: opt-in host directory mounts cannot be combined with `persistent: \"processes\"` because Apple Virtualization.framework forbids live VM memory save/restore with VirtioFS shares attached",
+            ));
+        }
+        validate_host_mount_specs(mounts)
     }
 
     fn attach_disk(&self, sandbox_id: SandboxId, disk: &DiskHandle) -> SandboxResult<()> {
@@ -1790,6 +1855,8 @@ impl ManagedSandboxProvider {
         if request.persist_processes && !self.config.process_persistence {
             return Err(SandboxError::unsupported("persistent_processes"));
         }
+        let local_mounts =
+            self.validate_host_mounts(&request.local_mounts, request.persist_processes)?;
         if request.image.is_some() && request.snapshot_id.is_some() {
             return Err(SandboxError::invalid_request(
                 "image and snapshot_id cannot both be specified",
@@ -1809,15 +1876,19 @@ impl ManagedSandboxProvider {
             .unwrap_or(SandboxArchitecture::Arm64);
 
         if let Some(image_ref) = request.image.as_deref() {
-            return self.resolve_image_selection(image_ref, request.architecture);
+            let mut selection = self.resolve_image_selection(image_ref, request.architecture)?;
+            selection.local_mounts = local_mounts;
+            return Ok(selection);
         }
 
         if let Some(snapshot_id) = request.snapshot_id {
-            return self.resolve_snapshot_selection(
+            let mut selection = self.resolve_snapshot_selection(
                 snapshot_id,
                 request.runtime.as_deref(),
                 request.architecture,
-            );
+            )?;
+            selection.local_mounts = local_mounts;
+            return Ok(selection);
         }
 
         let architecture = request.architecture.unwrap_or(default_arch);
@@ -1846,6 +1917,7 @@ impl ManagedSandboxProvider {
             image: None,
             default_cwd: None,
             disk_lease: None,
+            local_mounts,
         })
     }
 
@@ -1878,6 +1950,7 @@ impl ManagedSandboxProvider {
             image: Some(resolved.image_ref),
             default_cwd: resolved.default_cwd,
             disk_lease: resolved.disk_lease,
+            local_mounts: Vec::new(),
         })
     }
 
@@ -1915,6 +1988,7 @@ impl ManagedSandboxProvider {
             image: snapshot.as_ref().and_then(|s| s.image.clone()),
             default_cwd: snapshot.and_then(|s| s.default_cwd),
             disk_lease: None,
+            local_mounts: Vec::new(),
         })
     }
 
@@ -2005,6 +2079,9 @@ impl SandboxProvider for ManagedSandboxProvider {
         }
         if self.config.process_persistence {
             features.push(SandboxFeature::ProcessPersistence);
+        }
+        if self.config.supports_host_mounts {
+            features.push(SandboxFeature::HostMounts);
         }
         provider_future(Ok(SandboxCapabilities {
             provider: self.config.provider_name.clone(),
@@ -2308,6 +2385,7 @@ pub(crate) fn persisted_record(record: &SandboxRecord, info: &SandboxInfo) -> Di
             _ => record.launch,
         },
         network_policy,
+        local_mounts: record.spec.local_mounts.clone(),
     }
 }
 

@@ -105,6 +105,7 @@ pub(crate) struct CreateOptions {
     pub(crate) persistent: bool,
     pub(crate) persistent_processes: bool,
     pub(crate) network_policy: Option<Value>,
+    pub(crate) local_mounts: Vec<guest_sandbox_core::HostMountSpec>,
 }
 
 /// `guest-sandbox daemon` subcommands.
@@ -212,6 +213,9 @@ pub(crate) struct CreateArgs {
     /// Persist live guest processes across stops (`persistent: "processes"`).
     #[arg(long, conflicts_with = "persistent")]
     pub(crate) persistent_processes: bool,
+    /// Mount a host directory into the guest (`<HOST>:<GUEST>[:ro|rw]`, default `:ro`, repeatable).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro|rw]")]
+    pub(crate) mounts: Vec<String>,
     /// Bind a built-in SCB credential preset (`ai-gateway`, `anthropic`, `openai`, `github`),
     /// optionally overriding its secret source (`<preset>=env://VAR` or `<preset>=op://...`).
     #[arg(long = "grant", value_name = "PRESET[=URI]")]
@@ -480,6 +484,7 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
         &args.allowed_domains,
     )?;
     let env = parse_env_pairs(&args.env)?;
+    let local_mounts = parse_and_resolve_mount_specs(&args.mounts)?;
     let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
     let body = build_create_payload_from_parts(&CreateOptions {
         name: args.name.clone(),
@@ -493,6 +498,7 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
         persistent: args.persistent,
         persistent_processes: args.persistent_processes,
         network_policy,
+        local_mounts,
     });
     let resp = request_json(
         &conn,
@@ -869,6 +875,9 @@ pub(crate) fn build_create_payload_from_parts(opts: &CreateOptions) -> Value {
     if let Some(policy) = &opts.network_policy {
         obj.insert("networkPolicy".to_owned(), policy.clone());
     }
+    if !opts.local_mounts.is_empty() {
+        obj.insert("localMounts".to_owned(), json!(opts.local_mounts));
+    }
     Value::Object(obj)
 }
 
@@ -917,6 +926,137 @@ pub(crate) fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((left, right))
+}
+
+/// Raw parsed components of a `--mount <HOST>:<GUEST>[:ro|rw]` flag before host path canonicalization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RawMountSpec {
+    pub(crate) host_path: String,
+    pub(crate) guest_path: String,
+    pub(crate) read_only: bool,
+}
+
+/// Parse `<HOST>:<GUEST>[:ro|rw]`, handling Windows drive letters (`C:\foo:/mnt/foo:ro`)
+/// and defaulting to read-only (`read_only = true`) when the mode suffix is omitted.
+pub(crate) fn parse_mount_spec(raw: &str) -> anyhow::Result<RawMountSpec> {
+    if raw.trim().is_empty() {
+        bail!("invalid --mount {raw:?}: expected <HOST>:<GUEST>[:ro|rw]");
+    }
+    // Skip a leading Windows drive prefix (`C:\...` or `C:/...`) when finding the
+    // separator between `<HOST>` and `<GUEST>`.
+    let bytes = raw.as_bytes();
+    let search_start = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    let Some(rel_colon) = raw[search_start..].find(':') else {
+        bail!("invalid --mount {raw:?}: expected <HOST>:<GUEST>[:ro|rw]");
+    };
+    let first_colon = search_start + rel_colon;
+    let host_path = &raw[..first_colon];
+    if host_path.is_empty() {
+        bail!("invalid --mount {raw:?}: host path must not be empty");
+    }
+    let rest = &raw[first_colon + 1..];
+    if rest.is_empty() {
+        bail!("invalid --mount {raw:?}: guest path must not be empty");
+    }
+
+    let (guest_raw, read_only) = if let Some((guest, mode)) = rest.rsplit_once(':') {
+        let ro = match mode {
+            "ro" => true,
+            "rw" => false,
+            other => {
+                bail!("invalid --mount mode {other:?} in {raw:?}: expected `ro` or `rw`");
+            }
+        };
+        (guest, ro)
+    } else {
+        (rest, true)
+    };
+
+    if guest_raw.is_empty() {
+        bail!("invalid --mount {raw:?}: guest path must not be empty");
+    }
+    let guest_path = guest_sandbox_core::validate_host_mount_guest_path(guest_raw)
+        .map_err(|err| anyhow::anyhow!("invalid --mount {raw:?}: {err}"))?;
+
+    Ok(RawMountSpec {
+        host_path: host_path.to_owned(),
+        guest_path,
+        read_only,
+    })
+}
+
+/// Parse repeatable `--mount <HOST>:<GUEST>[:ro|rw]` flags, resolve relative host paths
+/// against the CLI's current working directory, canonicalize them, and validate against
+/// overlaps and reserved guest system paths.
+pub(crate) fn parse_and_resolve_mount_specs(
+    raw_specs: &[String],
+) -> anyhow::Result<Vec<guest_sandbox_core::HostMountSpec>> {
+    if raw_specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cwd = std::env::current_dir().context("resolve current working directory for --mount")?;
+    parse_and_resolve_mount_specs_from(raw_specs, &cwd)
+}
+
+pub(crate) fn parse_and_resolve_mount_specs_from(
+    raw_specs: &[String],
+    base_dir: &Path,
+) -> anyhow::Result<Vec<guest_sandbox_core::HostMountSpec>> {
+    let mut specs = Vec::with_capacity(raw_specs.len());
+    for raw in raw_specs {
+        let parsed = parse_mount_spec(raw)?;
+        let candidate = Path::new(&parsed.host_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base_dir.join(candidate)
+        };
+        let canonical = std::fs::canonicalize(&resolved).with_context(|| {
+            format!(
+                "resolve --mount host path {:?} (resolved to {})",
+                parsed.host_path,
+                resolved.display()
+            )
+        })?;
+        let host_path = canonical
+            .to_str()
+            .with_context(|| {
+                format!(
+                    "--mount host path {} is not valid UTF-8",
+                    canonical.display()
+                )
+            })?
+            .to_owned();
+        specs.push(guest_sandbox_core::HostMountSpec {
+            host_path,
+            guest_path: parsed.guest_path,
+            read_only: parsed.read_only,
+        });
+    }
+    guest_sandbox_core::validate_host_mount_specs(&specs)
+        .map_err(|err| anyhow::anyhow!("invalid --mount configuration: {err}"))
+}
+
+/// Reject `--copy` + `--mount` combinations where any mountpoint collides with
+/// (equals, contains, or sits inside) the `--copy` destination directory.
+pub(crate) fn ensure_mounts_do_not_collide_with_copy(
+    mounts: &[guest_sandbox_core::HostMountSpec],
+    copy_target_dir: &str,
+) -> anyhow::Result<()> {
+    for mount in mounts {
+        if guest_sandbox_core::guest_paths_overlap(&mount.guest_path, copy_target_dir) {
+            bail!(
+                "--mount guest path {:?} collides with --copy destination {:?}; choose a non-overlapping mount path (for example /mnt/data)",
+                mount.guest_path,
+                copy_target_dir
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct NdjsonCommandEmitter {
@@ -1788,6 +1928,93 @@ mod tests {
         assert!(
             !paths.contains("vercel/sandbox/escape-link.txt"),
             "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn parses_mount_specs_with_default_ro_explicit_rw_windows_drives_and_bad_modes() {
+        let default_ro = parse_mount_spec("./data:/mnt/data").unwrap();
+        assert_eq!(default_ro.host_path, "./data");
+        assert_eq!(default_ro.guest_path, "/mnt/data");
+        assert!(default_ro.read_only);
+
+        let explicit_ro = parse_mount_spec("/tmp/in:/mnt/in:ro").unwrap();
+        assert_eq!(explicit_ro.host_path, "/tmp/in");
+        assert_eq!(explicit_ro.guest_path, "/mnt/in");
+        assert!(explicit_ro.read_only);
+
+        let read_write = parse_mount_spec("/tmp/out:/workspace/out:rw").unwrap();
+        assert_eq!(read_write.host_path, "/tmp/out");
+        assert_eq!(read_write.guest_path, "/workspace/out");
+        assert!(!read_write.read_only);
+
+        let win_ro = parse_mount_spec(r"C:\Users\dev\repo:/mnt/repo:ro").unwrap();
+        assert_eq!(win_ro.host_path, r"C:\Users\dev\repo");
+        assert_eq!(win_ro.guest_path, "/mnt/repo");
+        assert!(win_ro.read_only);
+
+        let win_default = parse_mount_spec(r"D:\data:/mnt/data").unwrap();
+        assert_eq!(win_default.host_path, r"D:\data");
+        assert_eq!(win_default.guest_path, "/mnt/data");
+        assert!(win_default.read_only);
+
+        assert!(parse_mount_spec("./data:/mnt/data:rw2").is_err());
+        assert!(parse_mount_spec("./data:/mnt/data:read").is_err());
+        assert!(parse_mount_spec("./data").is_err());
+        assert!(parse_mount_spec(":/mnt/data").is_err());
+        assert!(parse_mount_spec("./data:/etc/passwd:ro").is_err());
+        assert!(parse_mount_spec("./data:/:ro").is_err());
+    }
+
+    #[test]
+    fn resolves_relative_mount_host_paths_and_detects_copy_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let expected_canonical = std::fs::canonicalize(&data_dir)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let resolved =
+            parse_and_resolve_mount_specs_from(&["./data:/mnt/data".to_owned()], tmp.path())
+                .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host_path, expected_canonical);
+        assert_eq!(resolved[0].guest_path, "/mnt/data");
+        assert!(resolved[0].read_only);
+
+        // Non-colliding --copy target passes.
+        assert!(ensure_mounts_do_not_collide_with_copy(&resolved, "/vercel/sandbox").is_ok());
+
+        // Exact, child, and parent collisions with --copy target fail.
+        assert!(ensure_mounts_do_not_collide_with_copy(&resolved, "/mnt/data").is_err());
+        assert!(ensure_mounts_do_not_collide_with_copy(&resolved, "/mnt/data/sub").is_err());
+        assert!(ensure_mounts_do_not_collide_with_copy(&resolved, "/mnt").is_err());
+
+        // Create payload includes localMounts when non-empty.
+        let payload = build_create_payload_from_parts(&CreateOptions {
+            name: None,
+            image: "node24".to_owned(),
+            vcpus: None,
+            memory_mib: None,
+            timeout_secs: None,
+            ports: Vec::new(),
+            env: BTreeMap::new(),
+            snapshot: None,
+            persistent: false,
+            persistent_processes: false,
+            network_policy: None,
+            local_mounts: resolved,
+        });
+        assert_eq!(
+            payload["localMounts"],
+            json!([{
+                "hostPath": expected_canonical,
+                "guestPath": "/mnt/data",
+                "readOnly": true,
+            }])
         );
     }
 }

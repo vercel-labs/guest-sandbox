@@ -8,7 +8,8 @@ use crate::{
         attach_interactive_tty, ensure_stdio_is_tty, validate_interactive_flags, PtyAttachOptions,
     },
     sandbox_cmd::{
-        build_create_payload_from_parts, build_network_policy_json, parse_env_pairs,
+        build_create_payload_from_parts, build_network_policy_json,
+        ensure_mounts_do_not_collide_with_copy, parse_and_resolve_mount_specs, parse_env_pairs,
         resolve_session_cwd, upload_workspace_copy, CreateOptions, NdjsonCommandEmitter,
         NetworkPolicyArg, SdkCreateSandboxResponse,
     },
@@ -124,6 +125,9 @@ pub(crate) struct RunArgs {
     /// Exclude `.git` when copying a local directory with `--copy` (`.git` is preserved by default).
     #[arg(long = "no-git")]
     pub(crate) no_git: bool,
+    /// Mount a host directory into the guest (`<HOST>:<GUEST>[:ro|rw]`, default `:ro`, repeatable).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro|rw]")]
+    pub(crate) mounts: Vec<String>,
     /// Working directory inside the sandbox.
     #[arg(long)]
     pub(crate) cwd: Option<String>,
@@ -387,6 +391,11 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
 
     let network_policy = build_network_policy_json(args.network_policy, &allowed_domains)?;
     let env = parse_env_pairs(&args.env)?;
+    let local_mounts = parse_and_resolve_mount_specs(&args.mounts)?;
+    if args.copy.is_some() && !local_mounts.is_empty() {
+        let anticipated_copy_target = args.cwd.as_deref().unwrap_or("/vercel/sandbox");
+        ensure_mounts_do_not_collide_with_copy(&local_mounts, anticipated_copy_target)?;
+    }
 
     let default_keep_for_interactive_copy =
         interactive_pty && args.copy.is_some() && args.name.is_none();
@@ -407,6 +416,7 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
         persistent: args.name.is_some() && !auto_remove,
         persistent_processes: false,
         network_policy,
+        local_mounts: local_mounts.clone(),
     });
 
     let created_val = request_json(
@@ -424,7 +434,7 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
     let mut copy_target_dir: Option<String> = None;
     let run_result = if interactive_pty {
         let setup_res = tokio::select! {
-            res = setup_sandbox_grants_and_workspace(&conn, &session_id, &all_grants, &args) => Some(res),
+            res = setup_sandbox_grants_and_workspace(&conn, &session_id, &all_grants, &args, &local_mounts) => Some(res),
             _ = tokio::signal::ctrl_c() => None,
         };
         match setup_res {
@@ -460,7 +470,7 @@ pub(crate) async fn run_command(args: RunArgs, offline: bool) -> anyhow::Result<
         }
     } else {
         tokio::select! {
-            res = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env) => res,
+            res = execute_in_sandbox(&conn, &session_id, &all_grants, &args, &env, &local_mounts) => res,
             _ = tokio::signal::ctrl_c() => Ok(130),
         }
     };
@@ -494,6 +504,7 @@ async fn setup_sandbox_grants_and_workspace(
     session_id: &str,
     all_grants: &[Value],
     args: &RunArgs,
+    local_mounts: &[guest_sandbox_core::HostMountSpec],
 ) -> anyhow::Result<Option<String>> {
     if !all_grants.is_empty() {
         let grants_path = format!("/v1/local/sandboxes/{session_id}/grants");
@@ -508,6 +519,7 @@ async fn setup_sandbox_grants_and_workspace(
             Some(cwd) => cwd.clone(),
             None => resolve_session_cwd(conn, session_id).await,
         };
+        ensure_mounts_do_not_collide_with_copy(local_mounts, &target_dir)?;
         upload_workspace_copy(conn, session_id, copy_src, &target_dir, !args.no_git).await?;
         return Ok(Some(target_dir));
     }
@@ -520,8 +532,10 @@ async fn execute_in_sandbox(
     all_grants: &[Value],
     args: &RunArgs,
     env: &std::collections::BTreeMap<String, String>,
+    local_mounts: &[guest_sandbox_core::HostMountSpec],
 ) -> anyhow::Result<i32> {
-    let _ = setup_sandbox_grants_and_workspace(conn, session_id, all_grants, args).await?;
+    let _ = setup_sandbox_grants_and_workspace(conn, session_id, all_grants, args, local_mounts)
+        .await?;
 
     let (cmd, cmd_args) = args
         .command

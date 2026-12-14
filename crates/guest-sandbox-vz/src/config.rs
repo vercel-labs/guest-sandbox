@@ -82,6 +82,7 @@ impl VzConfig {
             base_image_path: self.base_image_path.clone(),
             base_image_architecture: SandboxArchitecture::Arm64,
             process_persistence: self.save_restore_supported,
+            supports_host_mounts: cfg!(target_os = "macos"),
             supports_service_registration: true,
             network_backend_name: "smoltcp".to_string(),
         }

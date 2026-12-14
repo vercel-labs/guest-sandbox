@@ -152,6 +152,7 @@ impl WindowsConfig {
             // RFC 0014 Phase 1 ships `persistent: true` (disk persistence) matching
             // production `@vercel/sandbox`; `persistent: "processes"` is deferred.
             process_persistence: false,
+            supports_host_mounts: false,
             supports_service_registration: true,
             network_backend_name: "smoltcp".to_string(),
         }

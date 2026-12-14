@@ -443,6 +443,7 @@ impl VzProcessSpawner {
 
 impl ProcessSpawner for VzProcessSpawner {
     #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_lines)]
     fn start(&self, spec: &ProcessSpec) -> SandboxResult<ProcessHandle> {
         if spec.disk_boot_mode == DiskBootMode::RestoreFromState {
             return self.start_from_saved_state(spec);
@@ -497,6 +498,15 @@ impl ProcessSpawner for VzProcessSpawner {
         let session =
             VzRunnerSession::spawn(&self.vz_runner_binary, Some(vm_net_fd), Some(&runner_log))?;
 
+        let shares: Vec<VzShareSpec> = spec
+            .mounts
+            .iter()
+            .map(|mount| VzShareSpec {
+                tag: mount.tag.clone(),
+                host_path: mount.host_path.clone(),
+                read_only: mount.read_only,
+            })
+            .collect();
         let cmdline = build_kernel_cmdline(spec.sandbox_id, use_rosetta, console_log.is_some());
         let vm_config = VzVmConfig {
             kernel: self.kernel_path.clone(),
@@ -511,7 +521,7 @@ impl ProcessSpawner for VzProcessSpawner {
             vsock_socket: Some(vsock_sock.clone()),
             console_log: console_log.clone(),
             rosetta: use_rosetta,
-            shares: Vec::new(),
+            shares: shares.clone(),
         };
 
         let start_result = match session.start(&vm_config) {
@@ -540,7 +550,7 @@ impl ProcessSpawner for VzProcessSpawner {
             memory_mib: resources.memory_mib,
             cmdline,
             console_attached: console_log.is_some(),
-            shares: Vec::new(),
+            shares,
         };
 
         Ok(ProcessHandle::new(Arc::new(VzProcess::new(
@@ -1025,6 +1035,7 @@ for line in sys.stdin:
             resources: None,
             network_attachment: NetworkAttachment::SocketPair,
             vm_net_fd: Some(make_fd()),
+            mounts: Vec::new(),
         };
         let x86_err = spawner.start(&x86_spec).unwrap_err();
         assert_eq!(
@@ -1044,6 +1055,7 @@ for line in sys.stdin:
             resources: None,
             network_attachment: NetworkAttachment::SocketPair,
             vm_net_fd: Some(make_fd()),
+            mounts: Vec::new(),
         };
         let handle = spawner.start(&start_spec).expect("initial start");
         assert!(!spawner.has_saved_state(&sandbox_dir));
@@ -1131,6 +1143,7 @@ for line in sys.stdin:
             resources: None,
             network_attachment: NetworkAttachment::SocketPair,
             vm_net_fd: Some(make_fd()),
+            mounts: Vec::new(),
         };
         let restored = spawner.start(&restore_spec).expect("restore start");
 

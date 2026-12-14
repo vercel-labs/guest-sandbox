@@ -147,6 +147,8 @@ pub enum SandboxFeature {
     ProcessPersistence,
     /// Open interactive PTY sessions inside a sandbox.
     InteractivePty,
+    /// Opt-in live host directory mounts (for example virtio-fs on macOS).
+    HostMounts,
 }
 
 /// Capabilities supported by the current provider.
@@ -507,6 +509,180 @@ pub struct CreateSandboxRequest {
     /// Optional outbound network policy applied when the sandbox is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_policy: Option<NetworkPolicy>,
+    /// Opt-in host directory mounts attached into the guest filesystem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_mounts: Vec<HostMountSpec>,
+}
+
+/// Opt-in host directory mount attached into a sandbox guest filesystem.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMountSpec {
+    /// Canonicalized absolute host directory path to share into the guest.
+    pub host_path: String,
+    /// Normalized absolute POSIX mountpoint path inside the guest.
+    pub guest_path: String,
+    /// Whether the guest sees a read-only mount (`true` by default).
+    #[serde(default = "default_read_only_true")]
+    pub read_only: bool,
+}
+
+const fn default_read_only_true() -> bool {
+    true
+}
+
+/// Sensitive guest system directories that host directory mounts must never target.
+pub const FORBIDDEN_MOUNT_GUEST_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/etc", "/run", "/bin", "/sbin", "/usr", "/lib", "/lib64",
+];
+
+/// Validate and normalize a guest mountpoint path for an opt-in host directory mount.
+///
+/// Requires a normalized absolute POSIX path with no trailing slash, no `..` or `.`
+/// components, no duplicate slashes, and no NUL bytes, and refuses `/` as well as
+/// sensitive system directories (`/proc`, `/sys`, `/dev`, `/etc`, `/run`, `/bin`,
+/// `/sbin`, `/usr`, `/lib`, `/lib64` and anything underneath them).
+pub fn validate_host_mount_guest_path(guest_path: &str) -> SandboxResult<String> {
+    if guest_path.is_empty() {
+        return Err(SandboxError::invalid_request(
+            "mount guestPath must not be empty",
+        ));
+    }
+    if guest_path.contains('\0') {
+        return Err(SandboxError::invalid_request(
+            "mount guestPath must not contain NUL",
+        ));
+    }
+    if !guest_path.starts_with('/') {
+        return Err(SandboxError::invalid_request(format!(
+            "mount guestPath {guest_path:?} must be an absolute POSIX path"
+        )));
+    }
+    if guest_path == "/" {
+        return Err(SandboxError::invalid_request(
+            "mount guestPath must not be '/'",
+        ));
+    }
+    let normalized = guest_path.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(SandboxError::invalid_request(
+            "mount guestPath must not be '/'",
+        ));
+    }
+    if normalized.contains("//") {
+        return Err(SandboxError::invalid_request(format!(
+            "mount guestPath {guest_path:?} must not contain duplicate slashes"
+        )));
+    }
+    if normalized.contains('\\') {
+        return Err(SandboxError::invalid_request(format!(
+            "mount guestPath {guest_path:?} must use POSIX '/' separators"
+        )));
+    }
+    for segment in normalized[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(SandboxError::invalid_request(format!(
+                "mount guestPath {guest_path:?} must not contain '.' or '..' segments"
+            )));
+        }
+    }
+    for forbidden in FORBIDDEN_MOUNT_GUEST_PREFIXES {
+        if normalized == *forbidden
+            || normalized
+                .strip_prefix(forbidden)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(SandboxError::invalid_request(format!(
+                "mount guestPath {guest_path:?} targets reserved system directory {forbidden}"
+            )));
+        }
+    }
+    Ok(normalized.to_string())
+}
+
+/// Validate and canonicalize one [`HostMountSpec`].
+///
+/// Canonicalizes `host_path`, verifies it is an existing directory, refuses the
+/// host filesystem root (`/` or Windows drive root), and validates `guest_path`.
+pub fn validate_host_mount_spec(spec: &HostMountSpec) -> SandboxResult<HostMountSpec> {
+    if spec.host_path.trim().is_empty() {
+        return Err(SandboxError::invalid_request(
+            "mount hostPath must not be empty",
+        ));
+    }
+    if spec.host_path.contains('\0') {
+        return Err(SandboxError::invalid_request(
+            "mount hostPath must not contain NUL",
+        ));
+    }
+    let canonical_host = std::fs::canonicalize(&spec.host_path).map_err(|error| {
+        SandboxError::invalid_request(format!(
+            "mount hostPath {:?} could not be resolved: {error}",
+            spec.host_path
+        ))
+    })?;
+    if !canonical_host.is_dir() {
+        return Err(SandboxError::invalid_request(format!(
+            "mount hostPath {:?} must be an existing directory",
+            spec.host_path
+        )));
+    }
+    if canonical_host.parent().is_none() {
+        return Err(SandboxError::invalid_request(format!(
+            "mount hostPath {:?} must not be the host root directory",
+            spec.host_path
+        )));
+    }
+    let host_path = canonical_host
+        .to_str()
+        .ok_or_else(|| {
+            SandboxError::invalid_request(format!(
+                "mount hostPath {:?} is not valid UTF-8",
+                canonical_host.display()
+            ))
+        })?
+        .to_string();
+    let guest_path = validate_host_mount_guest_path(&spec.guest_path)?;
+    Ok(HostMountSpec {
+        host_path,
+        guest_path,
+        read_only: spec.read_only,
+    })
+}
+
+/// Validate a slice of [`HostMountSpec`]s for one sandbox, rejecting duplicate
+/// or overlapping (nested parent/child) `guest_path` mountpoints.
+pub fn validate_host_mount_specs(specs: &[HostMountSpec]) -> SandboxResult<Vec<HostMountSpec>> {
+    let mut validated = Vec::with_capacity(specs.len());
+    for spec in specs {
+        validated.push(validate_host_mount_spec(spec)?);
+    }
+    for (idx, left) in validated.iter().enumerate() {
+        for right in &validated[idx + 1..] {
+            if guest_paths_overlap(&left.guest_path, &right.guest_path) {
+                return Err(SandboxError::invalid_request(format!(
+                    "mount guestPath {:?} overlaps with {:?}",
+                    right.guest_path, left.guest_path
+                )));
+            }
+        }
+    }
+    Ok(validated)
+}
+
+/// Return `true` when two normalized absolute POSIX paths are equal or one is an ancestor of the other.
+#[must_use]
+pub fn guest_paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    if a == b {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Sandbox status response.
@@ -1476,6 +1652,7 @@ mod tests {
             env: BTreeMap::new(),
             labels: BTreeMap::new(),
             network_policy: None,
+            local_mounts: Vec::new(),
         };
 
         assert_eq!(
@@ -1582,5 +1759,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validates_host_mount_specs_and_rejects_system_root_or_overlapping_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_a = root.path().join("a");
+        let dir_b = root.path().join("b");
+        let file_a = root.path().join("file.txt");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(&file_a, b"hi").unwrap();
+
+        let valid = validate_host_mount_specs(&[
+            HostMountSpec {
+                host_path: dir_a.display().to_string(),
+                guest_path: "/mnt/a/".to_string(),
+                read_only: true,
+            },
+            HostMountSpec {
+                host_path: dir_b.display().to_string(),
+                guest_path: "/mnt/b".to_string(),
+                read_only: false,
+            },
+        ])
+        .unwrap();
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].guest_path, "/mnt/a");
+        assert!(valid[0].read_only);
+        assert_eq!(valid[1].guest_path, "/mnt/b");
+        assert!(!valid[1].read_only);
+
+        // Reject root host path.
+        assert!(validate_host_mount_spec(&HostMountSpec {
+            host_path: "/".to_string(),
+            guest_path: "/mnt/root".to_string(),
+            read_only: true,
+        })
+        .is_err());
+
+        // Reject regular file as host path.
+        assert!(validate_host_mount_spec(&HostMountSpec {
+            host_path: file_a.display().to_string(),
+            guest_path: "/mnt/file".to_string(),
+            read_only: true,
+        })
+        .is_err());
+
+        // Reject sensitive guest paths.
+        for bad_guest in [
+            "/",
+            "/etc",
+            "/etc/foo",
+            "/proc/1",
+            "/usr/bin",
+            "/mnt/../etc",
+        ] {
+            assert!(
+                validate_host_mount_spec(&HostMountSpec {
+                    host_path: dir_a.display().to_string(),
+                    guest_path: bad_guest.to_string(),
+                    read_only: true,
+                })
+                .is_err(),
+                "expected rejection for guest_path={bad_guest}"
+            );
+        }
+
+        // Reject duplicate and nested overlapping guest paths.
+        assert!(validate_host_mount_specs(&[
+            HostMountSpec {
+                host_path: dir_a.display().to_string(),
+                guest_path: "/mnt/data".to_string(),
+                read_only: true,
+            },
+            HostMountSpec {
+                host_path: dir_b.display().to_string(),
+                guest_path: "/mnt/data".to_string(),
+                read_only: true,
+            },
+        ])
+        .is_err());
+        assert!(validate_host_mount_specs(&[
+            HostMountSpec {
+                host_path: dir_a.display().to_string(),
+                guest_path: "/mnt/data".to_string(),
+                read_only: true,
+            },
+            HostMountSpec {
+                host_path: dir_b.display().to_string(),
+                guest_path: "/mnt/data/sub".to_string(),
+                read_only: true,
+            },
+        ])
+        .is_err());
     }
 }

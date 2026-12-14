@@ -56,9 +56,10 @@ pub use network::{
 };
 pub use policy::policy_from_request;
 pub use process::{
-    host_process_definitely_dead, retry_interrupted_io, unix_process_definitely_dead, DiskBootMode,
-    NoopProcessSpawner, ProcessHandle, ProcessSpawner, ProcessSpec, RunningProcess, VmResources,
-    DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MAX_MEMORY_MIB, MAX_VCPUS, MIN_MEMORY_MIB, MIN_VCPUS,
+    assign_process_mount_tags, host_process_definitely_dead, retry_interrupted_io,
+    unix_process_definitely_dead, DiskBootMode, NoopProcessSpawner, ProcessHandle,
+    ProcessMountSpec, ProcessSpawner, ProcessSpec, RunningProcess, VmResources, DEFAULT_MEMORY_MIB,
+    DEFAULT_VCPUS, MAX_MEMORY_MIB, MAX_VCPUS, MIN_MEMORY_MIB, MIN_VCPUS,
 };
 pub use proxy::{AgentPortProxy, FakePortProxy, PortProxy, ServiceEndpoint};
 pub use routes::{
@@ -113,6 +114,8 @@ pub struct RuntimeConfig {
     pub supports_service_registration: bool,
     /// Whether the hypervisor backend supports live VM state save/restore (`persistent: "processes"`).
     pub process_persistence: bool,
+    /// Whether the hypervisor backend supports opt-in live host directory mounts (virtio-fs).
+    pub supports_host_mounts: bool,
     /// Stable network backend label reported in diagnostics (for example `"smoltcp"`).
     pub network_backend_name: String,
 }
@@ -135,6 +138,7 @@ impl Default for RuntimeConfig {
             base_image_architecture: SandboxArchitecture::Arm64,
             supports_service_registration: true,
             process_persistence: false,
+            supports_host_mounts: false,
             network_backend_name: "smoltcp".to_string(),
         }
     }

@@ -3,9 +3,9 @@
 use crate::runtime::host::rename_atomic;
 use crate::runtime::process::host_process_definitely_dead;
 use crate::{
-    normalize_host_pattern, CreateSandboxRouteRequest, HostRule, NetworkPolicy, NetworkPolicyMode,
-    SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxStatus, SetNetworkPolicyRequest,
-    SnapshotId, SnapshotInfo, SubnetPolicy,
+    normalize_host_pattern, CreateSandboxRouteRequest, HostMountSpec, HostRule, NetworkPolicy,
+    NetworkPolicyMode, SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxStatus,
+    SetNetworkPolicyRequest, SnapshotId, SnapshotInfo, SubnetPolicy,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(any(target_os = "macos", test))]
@@ -66,6 +66,9 @@ pub struct SandboxRecord {
     pub launch_state: LaunchState,
     /// Persisted non-secret network policy (or reapply marker).
     pub network_policy: PersistedNetworkPolicy,
+    /// Opt-in host directory mounts to re-attach when a stopped disk-persistent sandbox resumes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_mounts: Vec<HostMountSpec>,
 }
 
 /// Non-secret network policy a sandbox must restore after a daemon restart.
@@ -258,6 +261,8 @@ struct SandboxRecordWire {
     runtime_pid: Option<u32>,
     #[serde(default)]
     network_policy: Option<PersistedNetworkPolicy>,
+    #[serde(default)]
+    local_mounts: Vec<HostMountSpec>,
 }
 
 impl<'de> Deserialize<'de> for SandboxRecord {
@@ -273,6 +278,7 @@ impl<'de> Deserialize<'de> for SandboxRecord {
             routes: wire.routes,
             launch_state,
             network_policy: wire.network_policy.unwrap_or_default(),
+            local_mounts: wire.local_mounts,
         })
     }
 }
@@ -1541,6 +1547,7 @@ mod tests {
             routes: Vec::new(),
             launch_state: LaunchState::NotLaunched,
             network_policy: PersistedNetworkPolicy::Unrestricted,
+            local_mounts: Vec::new(),
         }
     }
 
