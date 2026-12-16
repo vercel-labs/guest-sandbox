@@ -325,6 +325,8 @@ struct UdpFlowHandle {
     tx_to_remote: mpsc::Sender<Vec<u8>>,
     last_active: Instant,
     closed_flag: Arc<AtomicBool>,
+    revision: u64,
+    generation: u64,
 }
 
 struct UdpFlowCloser {
@@ -342,6 +344,8 @@ impl FlowCloser for UdpFlowCloser {
 struct UdpReplyMessage {
     listener_key: (Ipv4Addr, u16),
     flow_tuple: UdpFourTuple,
+    flow_revision: u64,
+    flow_generation: u64,
     meta: udp::UdpMetadata,
     payload: Vec<u8>,
 }
@@ -391,6 +395,7 @@ pub(crate) async fn run_reactor<T: FrameTap>(
     let mut tcp_entries: HashMap<TcpFourTuple, TcpEntry> = HashMap::new();
     let mut udp_listeners: HashMap<(Ipv4Addr, u16), UdpListenerEntry> = HashMap::new();
     let mut udp_flows: HashMap<UdpFourTuple, UdpFlowHandle> = HashMap::new();
+    let mut next_udp_flow_generation = 0_u64;
 
     if let Some(tx) = ready {
         let _ = tx.send(());
@@ -413,8 +418,14 @@ pub(crate) async fn run_reactor<T: FrameTap>(
             let _ = sock.send_slice(&reply.payload, reply.meta);
         }
 
-        // Drain outbound UDP forwarder replies from worker tasks.
+        // Drain outbound UDP forwarder replies from worker tasks, dropping any
+        // queued reply whose flow was closed, superseded, or belongs to a revoked
+        // or expired policy revision.
+        let current_policy = backend.policies.current();
         while let Ok(reply) = udp_reply_rx.try_recv() {
+            if !udp_reply_is_authorized(&current_policy, &udp_flows, &reply) {
+                continue;
+            }
             if let Some(flow) = udp_flows.get_mut(&reply.flow_tuple) {
                 flow.last_active = now_std;
             }
@@ -440,6 +451,7 @@ pub(crate) async fn run_reactor<T: FrameTap>(
             &mut sockets,
             &mut udp_listeners,
             &mut udp_flows,
+            &mut next_udp_flow_generation,
             &udp_reply_tx,
             &reactor_notify,
             now_std,
@@ -804,12 +816,32 @@ const fn is_valid_guest_source_ipv4(ip: Ipv4Addr) -> bool {
         && ip.octets()[3] != HOST_IP.octets()[3]
 }
 
+fn udp_reply_is_authorized(
+    current_policy: &PolicySnapshot,
+    udp_flows: &HashMap<UdpFourTuple, UdpFlowHandle>,
+    reply: &UdpReplyMessage,
+) -> bool {
+    if current_policy.mode != PolicyMode::AllowAll
+        || current_policy.expired()
+        || current_policy.revision != reply.flow_revision
+    {
+        return false;
+    }
+    let Some(flow) = udp_flows.get(&reply.flow_tuple) else {
+        return false;
+    };
+    flow.generation == reply.flow_generation
+        && flow.revision == reply.flow_revision
+        && !flow.closed_flag.load(Ordering::Acquire)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn service_forwarded_udp(
     backend: &NetBackend,
     sockets: &mut SocketSet<'_>,
     udp_listeners: &mut HashMap<(Ipv4Addr, u16), UdpListenerEntry>,
     udp_flows: &mut HashMap<UdpFourTuple, UdpFlowHandle>,
+    next_udp_flow_generation: &mut u64,
     udp_reply_tx: &mpsc::Sender<UdpReplyMessage>,
     reactor_notify: &Arc<Notify>,
     now: Instant,
@@ -847,18 +879,21 @@ async fn service_forwarded_udp(
                 dst_port: key.1,
             };
 
-            let needs_new = udp_flows
-                .get(&tuple)
-                .is_none_or(|f| f.closed_flag.load(Ordering::Acquire));
+            let needs_new = udp_flows.get(&tuple).is_none_or(|f| {
+                f.revision != current.revision || f.closed_flag.load(Ordering::Acquire)
+            });
 
             if needs_new {
                 let removing_existing = udp_flows.remove(&tuple).is_some();
                 if !removing_existing && udp_flows.len() >= MAX_UDP_FLOWS {
                     continue;
                 }
+                *next_udp_flow_generation = next_udp_flow_generation.wrapping_add(1);
+                let generation = *next_udp_flow_generation;
                 if let Some(flow) = spawn_udp_flow(
                     &backend.connections,
                     current.revision,
+                    generation,
                     tuple,
                     target_ip,
                     meta,
@@ -882,6 +917,7 @@ async fn service_forwarded_udp(
 fn spawn_udp_flow(
     connections: &Arc<ConnectionRegistry>,
     revision: u64,
+    generation: u64,
     tuple: UdpFourTuple,
     target_ip: IpAddr,
     client_meta: udp::UdpMetadata,
@@ -947,6 +983,8 @@ fn spawn_udp_flow(
                             let msg = UdpReplyMessage {
                                 listener_key: (tuple.dst_ip, tuple.dst_port),
                                 flow_tuple: tuple,
+                                flow_revision: revision,
+                                flow_generation: generation,
                                 meta: udp::UdpMetadata {
                                     endpoint: IpEndpoint {
                                         addr: client_meta.endpoint.addr,
@@ -974,6 +1012,8 @@ fn spawn_udp_flow(
         tx_to_remote,
         last_active: now,
         closed_flag,
+        revision,
+        generation,
     })
 }
 
@@ -1423,10 +1463,43 @@ async fn dial_and_proxy<S>(
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut gw).await;
     };
 
+    let lease_expiry = async {
+        loop {
+            let Some(deadline) = backend.proxy.lease_deadline_for_revision(revision) else {
+                let current = backend.policies.current();
+                if current.revision != revision || current.expired() {
+                    break;
+                }
+                std::future::pending::<()>().await;
+                return;
+            };
+            match deadline.duration_since(std::time::SystemTime::now()) {
+                Ok(remaining) if !remaining.is_zero() => {
+                    tokio::time::sleep(remaining).await;
+                }
+                _ => {
+                    let current = backend.policies.current();
+                    if current.revision != revision || current.expired() {
+                        break;
+                    }
+                    if let Some(updated) = backend.proxy.lease_deadline_for_revision(revision) {
+                        if let Ok(rem) = updated.duration_since(std::time::SystemTime::now()) {
+                            if !rem.is_zero() {
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
     tokio::select! {
         biased;
         () = wait_watch(&mut flow_cancel_rx) => {}
         () = wait_watch(&mut cancel_rx) => {}
+        () = lease_expiry => {}
         _ = async { tokio::join!(g_to_o, o_to_g) } => {}
     }
 }
@@ -1801,5 +1874,92 @@ mod tests {
             dropped.load(Ordering::Acquire),
             "pending forwarding task must be aborted and dropped when TCP flow is reaped"
         );
+    }
+
+    #[test]
+    fn udp_reply_is_authorized_rejects_closed_superseded_and_revoked_replies() {
+        let tuple = UdpFourTuple {
+            src_ip: Ipv4Addr::new(192, 168, 64, 2),
+            src_port: 42_000,
+            dst_ip: Ipv4Addr::new(93, 184, 216, 34),
+            dst_port: 9999,
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let mut flows = HashMap::new();
+        flows.insert(
+            tuple,
+            UdpFlowHandle {
+                tx_to_remote: tx,
+                last_active: Instant::now(),
+                closed_flag: Arc::clone(&closed_flag),
+                revision: 5,
+                generation: 1,
+            },
+        );
+        let reply = UdpReplyMessage {
+            listener_key: (tuple.dst_ip, tuple.dst_port),
+            flow_tuple: tuple,
+            flow_revision: 5,
+            flow_generation: 1,
+            meta: udp::UdpMetadata {
+                endpoint: IpEndpoint {
+                    addr: IpAddress::Ipv4(tuple.src_ip),
+                    port: tuple.src_port,
+                },
+                local_address: Some(IpAddress::Ipv4(tuple.dst_ip)),
+                meta: smoltcp::phy::PacketMeta::default(),
+            },
+            payload: b"pong".to_vec(),
+        };
+
+        let allow_rev5 = PolicySnapshot {
+            revision: 5,
+            mode: PolicyMode::AllowAll,
+            ..PolicySnapshot::default()
+        };
+        assert!(udp_reply_is_authorized(&allow_rev5, &flows, &reply));
+
+        // 1. Policy switched to DenyAll or advanced revision -> reject queued reply.
+        let deny_rev6 = PolicySnapshot {
+            revision: 6,
+            mode: PolicyMode::DenyAll,
+            ..PolicySnapshot::default()
+        };
+        assert!(!udp_reply_is_authorized(&deny_rev6, &flows, &reply));
+        let allow_rev6 = PolicySnapshot {
+            revision: 6,
+            mode: PolicyMode::AllowAll,
+            ..PolicySnapshot::default()
+        };
+        assert!(!udp_reply_is_authorized(&allow_rev6, &flows, &reply));
+
+        // 2. Active lease expired -> reject queued reply.
+        let expired_rev5 = PolicySnapshot {
+            revision: 5,
+            mode: PolicyMode::AllowAll,
+            expires_at_unix_ms: 1,
+            ..PolicySnapshot::default()
+        };
+        assert!(!udp_reply_is_authorized(&expired_rev5, &flows, &reply));
+
+        // 3. Flow superseded by newer generation -> reject stale reply.
+        let stale_gen_reply = UdpReplyMessage {
+            flow_generation: 0,
+            ..reply
+        };
+        assert!(!udp_reply_is_authorized(
+            &allow_rev5,
+            &flows,
+            &stale_gen_reply
+        ));
+
+        // 4. Flow closed via UdpFlowCloser -> reject queued reply even if policy still matches.
+        let fresh_reply = UdpReplyMessage {
+            flow_generation: 1,
+            ..stale_gen_reply
+        };
+        closed_flag.store(true, Ordering::Release);
+        assert!(!udp_reply_is_authorized(&allow_rev5, &flows, &fresh_reply));
     }
 }

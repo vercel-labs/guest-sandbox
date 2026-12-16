@@ -126,7 +126,7 @@ where
 
 /// Splices a guest stream directly to the validated outbound TCP destination (`passthrough_tcp`),
 /// registering the connection under `plan.revision` and waiting for both directions to finish
-/// (or cancelling immediately on revision revocation/expiry).
+/// (or cancelling immediately on revision revocation/expiry or lease deadline).
 pub async fn passthrough_tcp<S>(proxy: &EgressProxy, guest: S, plan: &Plan) -> NetResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -141,7 +141,8 @@ where
         return Ok(());
     };
 
-    copy_bidirectional_cancellable(guest, outbound, cancel_rx).await;
+    copy_bidirectional_cancellable_until_lease(guest, outbound, cancel_rx, proxy, plan.revision)
+        .await;
     Ok(())
 }
 
@@ -390,6 +391,75 @@ pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Splices `a` and `b` until EOF, cancellation via `cancel_rx`, or the active policy lease
+/// for `revision` expiring (re-checking the current snapshot on wake so same-revision lease
+/// extensions keep the flow alive while unrenewed leases fail closed even if the background
+/// expiry thread could not run).
+pub(crate) async fn copy_bidirectional_cancellable_until_lease<A, B>(
+    a: A,
+    b: B,
+    mut cancel_rx: watch::Receiver<bool>,
+    proxy: &EgressProxy,
+    revision: u64,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+
+    let a_to_b = async {
+        let _ = tokio::io::copy(&mut ar, &mut bw).await;
+        let _ = bw.shutdown().await;
+    };
+    let b_to_a = async {
+        let _ = tokio::io::copy(&mut br, &mut aw).await;
+        let _ = aw.shutdown().await;
+    };
+
+    let lease_expiry = async {
+        loop {
+            let Some(deadline) = proxy.lease_deadline_for_revision(revision) else {
+                // Either no bounded lease was set (unbounded policy) or revision already moved on
+                // (in which case `cancel_rx` will fire). Check whether policy already expired.
+                let current = proxy.policies().current();
+                if current.revision != revision || current.expired() {
+                    break;
+                }
+                std::future::pending::<()>().await;
+                return;
+            };
+            match deadline.duration_since(std::time::SystemTime::now()) {
+                Ok(remaining) if !remaining.is_zero() => {
+                    tokio::time::sleep(remaining).await;
+                }
+                _ => {
+                    // Re-check after waking in case a same-revision lease renewal extended the deadline.
+                    let current = proxy.policies().current();
+                    if current.revision != revision || current.expired() {
+                        break;
+                    }
+                    if let Some(updated) = proxy.lease_deadline_for_revision(revision) {
+                        if let Ok(rem) = updated.duration_since(std::time::SystemTime::now()) {
+                            if !rem.is_zero() {
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel_rx) => {}
+        () = lease_expiry => {}
+        _ = async { tokio::join!(a_to_b, b_to_a) } => {}
+    }
+}
+
 pub(crate) async fn copy_bidirectional_cancellable<A, B>(
     a: A,
     b: B,
@@ -498,14 +568,18 @@ impl<R: AsyncRead + Unpin> WireReader<R> {
         max_bytes: usize,
     ) -> Result<Vec<u8>, HeadReadError> {
         let mut tmp = [0u8; 8192];
+        let mut scanned_len = 0usize;
         loop {
-            if let Some(end) = find_header_terminator(&self.buf) {
+            let search_start = scanned_len.saturating_sub(3);
+            if let Some(rel_end) = find_header_terminator(&self.buf[search_start..]) {
+                let end = search_start + rel_end;
                 if end > max_bytes {
                     return Err(HeadReadError::TooLarge);
                 }
                 let head = self.buf.drain(..end).collect();
                 return Ok(head);
             }
+            scanned_len = self.buf.len();
             if self.buf.len() > max_bytes {
                 return Err(HeadReadError::TooLarge);
             }
@@ -678,8 +752,14 @@ impl<R: AsyncRead + Unpin> WireReader<R> {
 
     async fn read_crlf_line(&mut self, max_len: usize) -> io::Result<Vec<u8>> {
         let mut tmp = [0u8; 2048];
+        let mut scanned_len = 0usize;
         loop {
-            if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+            let search_start = scanned_len.saturating_sub(1);
+            if let Some(rel_pos) = self.buf[search_start..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            {
+                let pos = search_start + rel_pos;
                 if self.buf[..pos]
                     .iter()
                     .any(|&b| matches!(b, b'\r' | b'\n' | 0))
@@ -695,6 +775,7 @@ impl<R: AsyncRead + Unpin> WireReader<R> {
                 }
                 return Ok(self.buf.drain(..end).collect());
             }
+            scanned_len = self.buf.len();
             if self.buf.len() >= max_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
             }
@@ -1285,5 +1366,117 @@ mod tests {
         assert!(detect_response_body_mode("GET", 200, &dup_chunked).is_err());
         let empty_te = vec![("Transfer-Encoding".to_string(), "  ".to_string())];
         assert!(detect_response_body_mode("GET", 200, &empty_te).is_err());
+    }
+
+    struct OneByteReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl AsyncRead for OneByteReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pos >= self.data.len() || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&self.data[self.pos..=self.pos]);
+            self.pos += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_head_bounded_handles_fragmented_one_byte_reads_linearly() {
+        // 1. Terminator split byte-by-byte right across a 3-byte overlap boundary.
+        let mut head = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        head.extend(std::iter::repeat_n(b'a', 128 * 1024));
+        head.extend_from_slice(b"\r\n\r\nTRAILING");
+        let expected_len = head.len() - b"TRAILING".len();
+
+        let mut reader = WireReader::new(OneByteReader {
+            data: head.clone(),
+            pos: 0,
+        });
+        let got = reader
+            .read_head_bounded(256 * 1024, Some(Duration::from_secs(5)))
+            .await
+            .expect("1-byte fragmented header should succeed quickly");
+        assert_eq!(got.len(), expected_len);
+        assert_eq!(got, &head[..expected_len]);
+
+        // 2. Unterminated oversized head fails with TooLarge without quadratic stall.
+        let oversized = vec![b'b'; 200 * 1024];
+        let mut reader2 = WireReader::new(OneByteReader {
+            data: oversized,
+            pos: 0,
+        });
+        let err = reader2
+            .read_head_bounded(128 * 1024, Some(Duration::from_secs(5)))
+            .await
+            .expect_err("oversized fragmented header must fail");
+        assert_eq!(err, HeadReadError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn passthrough_tcp_terminates_at_lease_deadline_even_without_expiry_thread() {
+        let policies = Arc::new(PolicyStore::new());
+        let connections = Arc::new(ConnectionRegistry::new());
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let expires_at_unix_ms = now_ms + 120;
+        let snapshot = PolicySnapshot {
+            revision: 1,
+            mode: PolicyMode::AllowList,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            expires_at_unix_ms,
+            ..PolicySnapshot::default()
+        };
+        policies.apply(snapshot).expect("apply bounded lease");
+        connections.revoke(1);
+
+        let (mut guest_client, guest_proxy) = tokio::io::duplex(4096);
+        let (up_proxy, _up_server) = tokio::io::duplex(4096);
+        let up_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(up_proxy)));
+
+        let mut proxy =
+            EgressProxy::new(Arc::clone(&policies), None, Arc::clone(&connections)).expect("proxy");
+        proxy.use_dialer(std::sync::Arc::new(move |_ctx, _host, _port| {
+            let cell = std::sync::Arc::clone(&up_cell);
+            Box::pin(async move {
+                let s = cell.lock().unwrap().take().expect("single dial");
+                Ok(Box::new(s) as BoxedAsyncStream)
+            })
+        }));
+
+        let snap = policies.current();
+        let plan = plan_flow(
+            &snap,
+            crate::egress::FlowClass::Tls,
+            "api.example.com",
+            None,
+            443,
+        );
+        assert_eq!(plan.step, crate::egress::Step::PassthroughTcp);
+
+        // Never call `connections.expire(1)`: passthrough_tcp must still close on wall-clock expiry.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            passthrough_tcp(&proxy, guest_proxy, &plan),
+        )
+        .await
+        .expect("passthrough_tcp must enforce lease deadline independently")
+        .expect("passthrough_tcp ok");
+
+        let mut probe = [0u8; 8];
+        let n = guest_client.read(&mut probe).await.expect("read eof");
+        assert_eq!(n, 0);
     }
 }

@@ -3755,6 +3755,126 @@ async fn test_local_service_sse_streaming_flushes_multiple_chunks_without_buffer
 }
 
 #[tokio::test]
+async fn test_local_service_enforces_response_header_timeout() {
+    let authority = Arc::new(EgressAuthority::generate().expect("ca"));
+    let store = Arc::new(PolicyStore::new());
+    let services = Arc::new(ServiceStore::new());
+    let connections = Arc::new(ConnectionRegistry::new());
+    let service_conns = Arc::new(ServiceConnections::new());
+
+    let mut proxy = EgressProxy::new(
+        Arc::clone(&store),
+        Some(Arc::clone(&authority)),
+        Arc::clone(&connections),
+    )
+    .expect("proxy");
+    proxy.use_timeouts(guest_sandbox_net::egress::EgressTimeouts {
+        upstream_header_timeout: std::time::Duration::from_millis(120),
+        ..guest_sandbox_net::egress::EgressTimeouts::default()
+    });
+    proxy.use_services(Arc::clone(&services), Arc::clone(&service_conns));
+
+    let (svc_client, svc_server) = tokio::io::duplex(16 * 1024);
+    let svc_cell = Arc::new(Mutex::new(Some(svc_client)));
+    proxy.use_service_dialer(Arc::new(move |_dial_ctx, _svc_ctx, _port| {
+        let cell = Arc::clone(&svc_cell);
+        Box::pin(async move {
+            let s = cell
+                .lock()
+                .expect("svc cell")
+                .take()
+                .expect("single service dial");
+            Ok(Box::new(s) as BoxedAsyncStream)
+        })
+    }));
+
+    services
+        .apply(&[ServiceSpec {
+            host: "stall.example.internal".to_string(),
+            loopback_port: 41001,
+            protocol: "http".to_string(),
+            server_certificate: String::new(),
+        }])
+        .expect("apply svc");
+    let svc_snap = services.current();
+    let route = svc_snap
+        .by_host("stall.example.internal")
+        .expect("route")
+        .clone();
+
+    let expiry = now_unix_ms() + 10 * 60 * 1000;
+    let current = apply_policy_rev(
+        &store,
+        &format!(
+            r#"{{
+                "mode": "allow_list",
+                "expires_at_unix_ms": {expiry},
+                "rules": [{{"host": "stall.example.internal", "rules": [{{"match": {{"path": {{"prefix": "/api"}}}}}}]}}]
+            }}"#
+        ),
+        1,
+    );
+
+    // Registered service accepts request and never sends response headers.
+    let upstream_task = tokio::spawn(async move {
+        let (rd, _wr) = tokio::io::split(svc_server);
+        let mut reader = BufReader::new(rd);
+        let _ = read_http_request(&mut reader).await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+
+    let (client, mut proxy_side) = tokio::io::duplex(16 * 1024);
+    let connector = guest_tls_connector(&authority);
+    let guest_task = tokio::spawn(async move {
+        let mut tls = connector
+            .connect(
+                ServerName::try_from("stall.example.internal").expect("sni"),
+                client,
+            )
+            .await
+            .expect("handshake");
+        tls.write_all(
+            b"GET /api/hang HTTP/1.1\r\nHost: stall.example.internal\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        tls.flush().await.expect("flush");
+        let mut resp = Vec::new();
+        let _ = tls.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).into_owned()
+    });
+
+    let started = std::time::Instant::now();
+    let class = classify(&mut proxy_side).await.expect("classify");
+    let plan = plan_flow_with_services(
+        &current,
+        Some(&svc_snap),
+        class.class,
+        &class.host,
+        Some(route.virtual_ip),
+        443,
+    );
+    let exec_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        proxy.execute(proxy_side, class, &plan),
+    )
+    .await
+    .expect("service header timeout must bound stalled response");
+    assert!(exec_res.is_err(), "stalled service response must fail");
+    let resp = guest_task.await.expect("guest");
+    assert!(
+        resp.starts_with("HTTP/1.1 502"),
+        "expected 502 Bad Gateway after service header timeout, got {resp:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "expected ~120ms service header timeout, took {:?}",
+        started.elapsed()
+    );
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn test_absent_or_removed_internal_names_never_fall_through_to_direct_or_credentialed_flows()
 {
     let empty_services = ServiceStore::new().current();

@@ -858,7 +858,7 @@ where
                 } else {
                     GuestCloseMode::Close
                 },
-                header_timeout: (!is_service).then_some(upstream_header_timeout),
+                header_timeout: Some(upstream_header_timeout),
                 flush_each: is_service,
                 headers_sent: Some(&headers_sent),
             },
