@@ -245,6 +245,8 @@ pub struct NetBackend {
     policy_mu: Mutex<()>,
     expiry: Mutex<Option<ExpiryTimer>>,
     next_timer_id: AtomicU64,
+    #[cfg(test)]
+    fail_expiry_timer_spawn: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -360,6 +362,8 @@ impl NetBackend {
             policy_mu: Mutex::new(()),
             expiry: Mutex::new(None),
             next_timer_id: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_expiry_timer_spawn: AtomicBool::new(false),
             shutdown_tx,
         }))
     }
@@ -507,7 +511,13 @@ impl NetBackend {
                 let delay = deadline
                     .duration_since(SystemTime::now())
                     .unwrap_or(Duration::from_millis(1));
-                self.schedule_expiry_locked(&mut expiry, normalized, delay);
+                if let Err(err) =
+                    self.schedule_expiry_locked(&mut expiry, normalized.clone(), delay)
+                {
+                    drop(expiry);
+                    self.connections.expire(normalized.revision);
+                    return Err(err);
+                }
             }
         }
         Ok(true)
@@ -518,7 +528,7 @@ impl NetBackend {
         expiry_slot: &mut Option<ExpiryTimer>,
         next: PolicySnapshot,
         delay: Duration,
-    ) {
+    ) -> NetResult<()> {
         if let Some(old) = expiry_slot.take() {
             old.cancel();
         }
@@ -527,6 +537,12 @@ impl NetBackend {
         let cancel_bg = Arc::clone(&cancel);
         let backend = Arc::clone(self);
         let wait_dur = delay.max(Duration::from_millis(1));
+        #[cfg(test)]
+        if self.fail_expiry_timer_spawn.load(Ordering::Acquire) {
+            return Err(NetError::Backend(
+                "spawn lease expiry timer thread: simulated failure".to_string(),
+            ));
+        }
         std::thread::Builder::new()
             .name(format!("lsn-lease-{id}"))
             .spawn(move || {
@@ -557,8 +573,9 @@ impl NetBackend {
                 drop(guard);
                 backend.expire_lease(&next, SystemTime::now());
             })
-            .ok();
+            .map_err(|err| NetError::Backend(format!("spawn lease expiry timer thread: {err}")))?;
         *expiry_slot = Some(ExpiryTimer { id, cancel });
+        Ok(())
     }
 
     /// Re-checks the wall-clock lease deadline against `now` and either rearms the timer if
@@ -581,8 +598,11 @@ impl NetBackend {
         }
         let deadline = UNIX_EPOCH + Duration::from_millis(next.expires_at_unix_ms);
         if let Ok(remaining) = deadline.duration_since(now) {
-            if !remaining.is_zero() {
-                self.schedule_expiry_locked(&mut expiry, next.clone(), remaining);
+            if !remaining.is_zero()
+                && self
+                    .schedule_expiry_locked(&mut expiry, next.clone(), remaining)
+                    .is_ok()
+            {
                 return;
             }
         }
@@ -740,5 +760,56 @@ mod tests {
             *cancel_rx.borrow(),
             "first SCB activation must retire existing passthrough connections"
         );
+    }
+
+    #[test]
+    fn lease_timer_spawn_failure_fails_closed_and_retires_active_flows() {
+        let policies = Arc::new(PolicyStore::new());
+        let backend = NetBackend::new(policies, NetOptions::default()).unwrap();
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+
+        let initial = PolicySnapshot {
+            revision: 1,
+            mode: crate::policy::PolicyMode::AllowList,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            expires_at_unix_ms: now_ms + 60_000,
+            ..PolicySnapshot::default()
+        };
+        assert!(backend.apply_policy(initial).unwrap());
+        let (cancel_rx, _reg) = backend
+            .connections()
+            .add_cancel_for_revision(1)
+            .expect("flow admitted under rev 1");
+        assert!(!*cancel_rx.borrow());
+
+        // Same-revision renewal when timer spawn fails must fail closed: return an error,
+        // clear the expiry slot, and retire established rev-1 flows immediately.
+        backend
+            .fail_expiry_timer_spawn
+            .store(true, Ordering::Release);
+        let renewal = PolicySnapshot {
+            revision: 1,
+            mode: crate::policy::PolicyMode::AllowList,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            expires_at_unix_ms: now_ms + 120_000,
+            ..PolicySnapshot::default()
+        };
+        assert!(backend.apply_policy(renewal).is_err());
+        assert!(backend.expiry_timer_id().is_none());
+        assert!(
+            *cancel_rx.borrow(),
+            "established flows must be retired when lease timer spawn fails"
+        );
+        assert!(
+            backend.connections().add_cancel_for_revision(1).is_none(),
+            "rev 1 must remain blocked after timer spawn failure"
+        );
+        backend.close_connections();
     }
 }

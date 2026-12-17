@@ -351,6 +351,18 @@ impl EgressProxy {
         false
     }
 
+    /// Returns the wall-clock lease deadline for `revision` if the active snapshot matches
+    /// `revision` and carries a bounded lease.
+    #[must_use]
+    pub fn lease_deadline_for_revision(&self, revision: u64) -> Option<std::time::SystemTime> {
+        let current = self.policies.current();
+        if current.revision == revision && !current.expired() && current.expires_at_unix_ms != 0 {
+            Some(std::time::UNIX_EPOCH + Duration::from_millis(current.expires_at_unix_ms))
+        } else {
+            None
+        }
+    }
+
     /// Reports whether `plan.service` still matches the active [`ServiceStore`] generation.
     #[must_use]
     pub fn service_matches(&self, plan: &Plan) -> bool {

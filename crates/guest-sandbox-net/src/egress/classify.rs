@@ -430,14 +430,18 @@ where
         .take(8)
         .take_while(|&&b| b == b'\r' || b == b'\n')
         .count();
+    let mut scanned_len = 0usize;
     let head_end = loop {
-        if let Some(pos) = find_header_terminator(&prefix[leading_eol..]) {
-            let total_pos = leading_eol + pos;
+        let search_slice = &prefix[leading_eol..];
+        let search_start = scanned_len.saturating_sub(3);
+        if let Some(rel_pos) = find_header_terminator(&search_slice[search_start..]) {
+            let total_pos = leading_eol + search_start + rel_pos;
             if total_pos > MAX_HTTP_HEADER {
                 return Err(ClassifyError::HttpUnparseable);
             }
             break total_pos;
         }
+        scanned_len = search_slice.len();
         if prefix.len() >= MAX_HTTP_HEADER {
             return Err(ClassifyError::HttpUnparseable);
         }
@@ -449,11 +453,6 @@ where
             return Err(ClassifyError::HttpUnparseable);
         }
         prefix.extend_from_slice(&buf[..n]);
-        if find_header_terminator(&prefix[leading_eol..]).is_none()
-            && prefix.len() > MAX_HTTP_HEADER
-        {
-            return Err(ClassifyError::HttpUnparseable);
-        }
     };
 
     let body_overread = prefix[head_end..].to_vec();
@@ -778,5 +777,35 @@ mod tests {
         let with_dest = classify_with_dest(&mut cursor2, Some(dest)).await.unwrap();
         assert_eq!(with_dest.class, FlowClass::Tls);
         assert_eq!(with_dest.host, "93.184.216.34");
+    }
+
+    #[tokio::test]
+    async fn classify_http_handles_one_byte_fragmented_headers_linearly() {
+        struct OneByteStream {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl AsyncRead for OneByteStream {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos >= self.data.len() || buf.remaining() == 0 {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                buf.put_slice(&self.data[self.pos..=self.pos]);
+                self.pos += 1;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut req = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Pad: ".to_vec();
+        req.extend(std::iter::repeat_n(b'x', 48 * 1024));
+        req.extend_from_slice(b"\r\n\r\n");
+        let mut stream = OneByteStream { data: req, pos: 0 };
+        let classified = classify(&mut stream).await.unwrap();
+        assert_eq!(classified.class, FlowClass::Http);
+        assert_eq!(classified.host, "api.example.com");
     }
 }
