@@ -26,7 +26,15 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs, io::Write, path::Path, sync::Once, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Once,
+    time::Duration,
+};
 use tokio::time::timeout;
 
 #[cfg(unix)]
@@ -898,9 +906,16 @@ impl OciClient {
         headers: HeaderMap,
         mut auth_header: Option<HeaderValue>,
     ) -> OciResult<Response> {
-        for _hop in 0..=MAX_REDIRECTS {
-            let mut req = self
-                .http
+        let initial_addrs = resolve_url_addrs(&current_url).await?;
+        // Treat the initial registry as public if ANY resolved address is public so a
+        // malicious public registry cannot disable the public->private redirect guard
+        // by advertising an unused RFC 1918 / private A-record alongside its public IP.
+        let mut initial_is_public = addresses_include_public(&initial_addrs);
+        let mut current_addrs = initial_addrs;
+
+        for hop in 0..=MAX_REDIRECTS {
+            let hop_client = build_pinned_hop_client(&current_url, &current_addrs)?;
+            let mut req = hop_client
                 .request(method.clone(), current_url.clone())
                 .header(USER_AGENT, "guest-sandbox-oci/0.1")
                 .headers(headers.clone());
@@ -914,6 +929,13 @@ impl OciClient {
                     sanitize_reqwest_error(err)
                 ))
             })?;
+            if hop == 0 {
+                if let Some(remote) = resp.remote_addr() {
+                    if !is_non_public_ip(remote.ip()) {
+                        initial_is_public = true;
+                    }
+                }
+            }
             if !resp.status().is_redirection() {
                 return Ok(resp);
             }
@@ -926,11 +948,15 @@ impl OciClient {
             })?;
             validate_redirect_scheme(&next_url, self.config.allow_insecure_localhost)?;
 
+            let next_addrs = resolve_url_addrs(&next_url).await?;
+            validate_redirect_addrs(&next_url, &next_addrs, initial_is_public)?;
+
             // Strip Authorization whenever redirecting across scheme/host/port (CDN mirrors, S3, Azure).
             if url_origin_key(&next_url) != url_origin_key(&current_url) {
                 auth_header = None;
             }
             current_url = next_url;
+            current_addrs = next_addrs;
         }
         Err(OciError::Network(format!(
             "exceeded max redirect limit ({MAX_REDIRECTS})"
@@ -1106,6 +1132,144 @@ fn validate_redirect_scheme(url: &Url, allow_insecure_localhost: bool) -> OciRes
             "refusing redirect over insecure scheme {scheme:?}"
         ))),
     }
+}
+
+/// Build an isolated per-hop `reqwest::Client` pinned exclusively to `addrs` for
+/// `url`'s host so concurrent requests for the same hostname never share mutable
+/// DNS pins and DNS rebinding cannot occur between validation and TCP connect,
+/// while preserving the original hostname for TLS SNI and certificate verification.
+fn build_pinned_hop_client(url: &Url, addrs: &[SocketAddr]) -> OciResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(host) = url_lookup_host(url) {
+        if host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, addrs);
+        }
+    }
+    builder.build().map_err(|err| {
+        OciError::Network(format!(
+            "failed to initialize pinned HTTP client: {}",
+            sanitize_reqwest_error(err)
+        ))
+    })
+}
+
+fn url_lookup_host(url: &Url) -> Option<String> {
+    let raw = url.host_str()?;
+    Some(
+        raw.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+    )
+}
+
+async fn resolve_url_addrs(url: &Url) -> OciResult<Vec<SocketAddr>> {
+    let host = url_lookup_host(url)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| OciError::Network("OCI URL is missing host".to_string()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| OciError::Network("OCI URL is missing port".to_string()))?;
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|err| OciError::Network(format!("DNS lookup failed for {host}: {err}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(OciError::Network(format!(
+            "DNS lookup returned no addresses for {host}"
+        )));
+    }
+    Ok(addrs)
+}
+
+const fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+const fn is_always_blocked_redirect_ip(ip: IpAddr) -> bool {
+    match unmap_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            // Unspecified (`0.0.0.0/8`), link-local / cloud metadata (`169.254.0.0/16`),
+            // multicast (`224.0.0.0/4`), reserved / broadcast (`240.0.0.0/4`).
+            a == 0 || (a == 169 && b == 254) || a >= 224
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified() || v6.is_multicast() || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+const fn is_non_public_ip(ip: IpAddr) -> bool {
+    if is_always_blocked_redirect_ip(ip) {
+        return true;
+    }
+    match unmap_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            // RFC 1918, loopback, CGNAT (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`),
+            // IETF protocol assignments (`192.0.0.0/24`), TEST-NET ranges.
+            a == 10
+                || a == 127
+                || (a == 100 && matches!(b, 64..=127))
+                || (a == 172 && matches!(b, 16..=31))
+                || (a == 192 && b == 168)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || (seg[0] & 0xfe00) == 0xfc00 // Unique local (`fc00::/7`)
+                || (seg[0] & 0xffc0) == 0xfec0 // Deprecated site-local (`fec0::/10`)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation (`2001:db8::/32`)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 (`64:ff9b::/96`)
+        }
+    }
+}
+
+fn addresses_include_public(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|sa| !is_non_public_ip(sa.ip()))
+}
+
+fn validate_redirect_addrs(
+    next_url: &Url,
+    addrs: &[SocketAddr],
+    initial_is_public: bool,
+) -> OciResult<()> {
+    for sa in addrs {
+        let ip = unmap_ip(sa.ip());
+        if is_always_blocked_redirect_ip(ip) {
+            return Err(OciError::Network(format!(
+                "refusing OCI redirect to link-local/reserved address {} ({})",
+                ip,
+                sanitize_url(next_url)
+            )));
+        }
+        if initial_is_public && is_non_public_ip(ip) {
+            return Err(OciError::Network(format!(
+                "refusing OCI redirect from public registry to non-public address {} ({})",
+                ip,
+                sanitize_url(next_url)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_localhost_url(url: &Url) -> bool {
@@ -1684,5 +1848,56 @@ mod tests {
 
         h1.abort();
         h2.abort();
+    }
+
+    #[test]
+    fn redirect_guard_blocks_public_to_private_and_always_blocks_link_local_metadata() {
+        use std::net::Ipv4Addr;
+        let url = Url::parse("https://cdn.example/blob").unwrap();
+        let pub_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let rfc1918_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 50)), 443);
+        let loopback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let metadata_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443);
+        let v6_ula = SocketAddr::new(IpAddr::V6("fd12:3456:789a::1".parse().unwrap()), 443);
+        let v6_link_local = SocketAddr::new(IpAddr::V6("fe80::1".parse().unwrap()), 443);
+        let v4_mapped_loopback =
+            SocketAddr::new(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()), 443);
+        let v4_mapped_metadata =
+            SocketAddr::new(IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()), 443);
+
+        // Mixed initial DNS answers (public + unused RFC 1918) must still classify as public.
+        assert!(addresses_include_public(&[pub_addr, rfc1918_addr]));
+        assert!(!addresses_include_public(&[rfc1918_addr, loopback_addr]));
+
+        // Public -> public redirect succeeds.
+        assert!(validate_redirect_addrs(&url, &[pub_addr], true).is_ok());
+
+        // Public -> private/loopback/ULA/metadata/mixed redirects are refused.
+        for bad in [
+            vec![rfc1918_addr],
+            vec![loopback_addr],
+            vec![metadata_addr],
+            vec![v6_ula],
+            vec![v6_link_local],
+            vec![v4_mapped_loopback],
+            vec![v4_mapped_metadata],
+            vec![pub_addr, rfc1918_addr],
+        ] {
+            let err = validate_redirect_addrs(&url, &bad, true)
+                .expect_err("public-to-non-public redirect must fail");
+            assert!(matches!(err, OciError::Network(_)), "{err}");
+        }
+
+        // Private -> private / localhost -> localhost redirects remain allowed (enterprise registries).
+        assert!(validate_redirect_addrs(&url, &[rfc1918_addr], false).is_ok());
+        assert!(validate_redirect_addrs(&url, &[loopback_addr], false).is_ok());
+        assert!(validate_redirect_addrs(&url, &[v6_ula], false).is_ok());
+
+        // Link-local / cloud metadata is ALWAYS blocked on redirects, even from private registries.
+        for blocked in [metadata_addr, v6_link_local, v4_mapped_metadata] {
+            let err = validate_redirect_addrs(&url, &[blocked], false)
+                .expect_err("link-local/metadata redirect must always fail");
+            assert!(matches!(err, OciError::Network(_)), "{err}");
+        }
     }
 }
