@@ -1420,9 +1420,9 @@ async fn serve_bounded_http_with_limits(
     max_connections: usize,
     header_read_timeout: Duration,
 ) -> anyhow::Result<()> {
+    use hyper::server::conn::http1::Builder as Http1Builder;
     use hyper_util::{
-        rt::{TokioExecutor, TokioIo, TokioTimer},
-        server::conn::auto::Builder as AutoServerBuilder,
+        rt::{TokioIo, TokioTimer},
         service::TowerToHyperService,
     };
 
@@ -1461,21 +1461,15 @@ async fn serve_bounded_http_with_limits(
         let conn_shutdown = shutdown_rx.clone();
         active_tasks.spawn(async move {
             let _permit = permit;
-            // Require at least one byte within `header_read_timeout` before handing off to
-            // hyper-util's auto-builder (which otherwise waits unboundedly for protocol
-            // detection on zero-byte idle TCP sockets).
-            let mut first_byte = [0_u8; 1];
-            match tokio::time::timeout(header_read_timeout, stream.peek(&mut first_byte)).await {
-                Ok(Ok(n)) if n > 0 => {}
-                _ => return,
-            }
+            // Serve HTTP/1.1 directly (with TokioTimer + header_read_timeout) rather than
+            // hyper-util's auto-detector so an incomplete HTTP/2 preface (`PRI * HTTP/2.0`)
+            // cannot bypass the header read deadline and pin connection slots indefinitely.
             let io = TokioIo::new(stream);
-            let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+            let mut builder = Http1Builder::new();
             builder
-                .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_read_timeout);
-            let conn = builder.serve_connection_with_upgrades(io, svc);
+            let conn = builder.serve_connection(io, svc).with_upgrades();
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => {}
@@ -3498,28 +3492,35 @@ mod tests {
             listener,
             app,
             rx,
-            2,
+            4,
             Duration::from_millis(120),
         ));
 
-        // Open 2 unauthenticated slowloris connections: one zero-byte idle socket (protocol
-        // detection stall) and one sending incomplete HTTP/1.1 headers.
+        // Open 4 unauthenticated connections: a zero-byte idle socket, an incomplete
+        // HTTP/1.1 header, a partial HTTP/2 preface without CRLF (`PRI * HTTP/`), and
+        // an HTTP/2 preface line (`PRI * HTTP/2.0\r\n`).
         let mut idle1 = TcpStream::connect(addr).await.unwrap();
         let mut idle2 = TcpStream::connect(addr).await.unwrap();
         idle2.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        let mut idle3 = TcpStream::connect(addr).await.unwrap();
+        idle3.write_all(b"PRI * HTTP/").await.unwrap();
+        let mut idle4 = TcpStream::connect(addr).await.unwrap();
+        idle4.write_all(b"PRI * HTTP/2.0\r\n").await.unwrap();
 
-        // Both idle connections must be dropped by header_read_timeout and release their slots.
-        let mut buf = [0_u8; 64];
-        let n1 = tokio::time::timeout(Duration::from_secs(2), idle1.read(&mut buf))
-            .await
-            .expect("idle1 must time out promptly")
-            .unwrap();
-        let n2 = tokio::time::timeout(Duration::from_secs(2), idle2.read(&mut buf))
-            .await
-            .expect("idle2 must time out promptly")
-            .unwrap();
-        assert_eq!(n1, 0, "incomplete-header connection must be closed");
-        assert_eq!(n2, 0, "incomplete-header connection must be closed");
+        // All 4 connections must reach EOF promptly (either via header_read_timeout or
+        // immediate HTTP/1 error response + close) and release their connection slots.
+        for (label, conn) in [
+            ("zero-byte idle", &mut idle1),
+            ("incomplete http1 header", &mut idle2),
+            ("partial h2 preface", &mut idle3),
+            ("h2 preface line", &mut idle4),
+        ] {
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), conn.read_to_end(&mut resp))
+                .await
+                .unwrap_or_else(|_| panic!("{label} connection must close promptly"))
+                .unwrap();
+        }
 
         // Subsequent authenticated request succeeds cleanly on reclaimed slot.
         let mut ok_conn = TcpStream::connect(addr).await.unwrap();

@@ -326,19 +326,13 @@ async fn run_proxy_accept_loop(
     let global_limiter = Arc::clone(global_proxy_connection_limiter());
 
     loop {
-        // Apply listener and daemon-wide backpressure BEFORE calling `accept()` or
-        // `tokio::spawn` so a bearer-less local flood cannot accumulate unbounded
-        // pre-admission sockets or waiting tasks (VULN-23338).
+        // Apply per-listener backpressure before `accept()`, and acquire the
+        // daemon-wide permit ONLY after a socket is accepted (`try_acquire_owned`)
+        // so idle listeners never consume global connection capacity or starve
+        // active routes when >512 listeners exist (VULN-23338 / finding #18).
         let listener_permit = tokio::select! {
             _ = cancelled.changed() => break,
             permit = Arc::clone(&listener_limiter).acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-        };
-        let global_permit = tokio::select! {
-            _ = cancelled.changed() => break,
-            permit = Arc::clone(&global_limiter).acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => break,
             },
@@ -351,6 +345,14 @@ async fn run_proxy_accept_loop(
             result = listener.accept() => {
                 match result {
                     Ok((client, _addr)) => {
+                        let Ok(global_permit) = Arc::clone(&global_limiter).try_acquire_owned() else {
+                            drop(client);
+                            drop(listener_permit);
+                            eprintln!(
+                                "guest-sandbox: proxy rejected guest_port={guest_port} reason=global_connection_limit limit={MAX_GLOBAL_PROXY_CONNECTIONS}"
+                            );
+                            continue;
+                        };
                         let agent_socket = agent_socket.clone();
                         let tls = tls.clone();
                         let mut conn_cancelled = cancelled.clone();
@@ -802,5 +804,27 @@ mod tests {
         server.await.unwrap();
         proxy.stop_all(id).unwrap();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn idle_route_listeners_do_not_consume_global_connection_permits() {
+        let initial_available = global_proxy_connection_limiter().available_permits();
+        let proxy = AgentPortProxy::default();
+        let id = SandboxId::new();
+        let dummy =
+            AgentSocketHandle::new(std::env::temp_dir().join("lsb-idle-permits-unused.sock"));
+
+        // Start 16 idle listeners and verify zero global connection permits are consumed
+        // while they wait for incoming connections.
+        for port in 9001..=9016 {
+            proxy.start(id, dummy.clone(), port).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            global_proxy_connection_limiter().available_permits(),
+            initial_available,
+            "idle route listeners must not reserve global connection permits before accept()"
+        );
+        proxy.stop_all(id).unwrap();
     }
 }
