@@ -245,10 +245,15 @@ impl PolicyResolver {
             return Ok(vec![svc.virtual_ip]);
         }
 
+        // Require hostname authorization BEFORE invoking the host OS recursive DNS
+        // resolver so restrictive policies (`deny_all` or `allow_list` with
+        // `subnets.allow`) never leak unapproved QNAMEs to external authoritative
+        // nameservers. `subnets.allow` authorizes direct IP/CIDR traffic and
+        // permits host-authorized names to resolve into those CIDRs, without
+        // acting as a wildcard DNS bypass.
         let host_allowed = current.mode == PolicyMode::AllowAll
             || (current.mode == PolicyMode::AllowList && current.match_host(host).is_some());
-        let subnet_allowed = !current.subnets.allow.is_empty();
-        if !host_allowed && !subnet_allowed {
+        if !host_allowed {
             return Err(NetError::InvalidInput(
                 "DNS name is not allowed".to_string(),
             ));
@@ -273,11 +278,6 @@ impl PolicyResolver {
         let mut validated = Vec::with_capacity(addresses.len());
         for entry in addresses {
             if entry.has_zone || !permits_address(&current, entry.ip) {
-                return Err(NetError::InvalidInput(
-                    "DNS destination is not allowed".to_string(),
-                ));
-            }
-            if !host_allowed && !current.subnets.allows(entry.ip) {
                 return Err(NetError::InvalidInput(
                     "DNS destination is not allowed".to_string(),
                 ));
