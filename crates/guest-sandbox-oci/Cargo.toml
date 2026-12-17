@@ -20,7 +20,12 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "time", "process"] }
+tokio = { workspace = true, features = [
+  "net",
+  "rt-multi-thread",
+  "time",
+  "process",
+] }
 tracing.workspace = true
 zstd.workspace = true
 
