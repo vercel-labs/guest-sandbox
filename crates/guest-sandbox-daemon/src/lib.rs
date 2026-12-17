@@ -49,7 +49,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    future::{Future, IntoFuture},
+    future::Future,
     path::{Path as FsPath, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -71,6 +71,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use startup::{Startup, StartupCancelled};
 
 const DAEMON_LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent accepted TCP connections on the daemon HTTP management listener
+/// before applying accept-side backpressure (VULN-23342).
+const DAEMON_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Maximum duration allowed for an accepted daemon connection to deliver HTTP/1.x
+/// request headers before the connection is dropped (VULN-23342).
+const DAEMON_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_SHUTTING_DOWN_MESSAGE: &str = "daemon is shutting down";
 pub(crate) const COMMAND_READBACK_DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
 const COMMAND_READBACK_SLICE: Duration = Duration::from_millis(250);
@@ -1392,6 +1398,93 @@ async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, D
     })))
 }
 
+async fn serve_bounded_http(
+    listener: TcpListener,
+    app: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    serve_bounded_http_with_limits(
+        listener,
+        app,
+        shutdown_rx,
+        DAEMON_MAX_CONCURRENT_CONNECTIONS,
+        DAEMON_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_bounded_http_with_limits(
+    listener: TcpListener,
+    app: Router,
+    shutdown_rx: watch::Receiver<bool>,
+    max_connections: usize,
+    header_read_timeout: Duration,
+) -> anyhow::Result<()> {
+    use hyper::server::conn::http1::Builder as Http1Builder;
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+
+    let conn_limiter = Arc::new(Semaphore::new(max_connections));
+    let mut active_tasks = tokio::task::JoinSet::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        // Reap finished connection tasks so the JoinSet never grows unbounded.
+        while active_tasks.try_join_next().is_some() {}
+
+        let permit = tokio::select! {
+            () = shutdown_requested(shutdown_rx.clone()) => break,
+            permit = Arc::clone(&conn_limiter).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+
+        let stream = tokio::select! {
+            () = shutdown_requested(shutdown_rx.clone()) => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "daemon listener accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+
+        let _ = stream.set_nodelay(true);
+        let svc = TowerToHyperService::new(app.clone());
+        let conn_shutdown = shutdown_rx.clone();
+        active_tasks.spawn(async move {
+            let _permit = permit;
+            // Serve HTTP/1.1 directly (with TokioTimer + header_read_timeout) rather than
+            // hyper-util's auto-detector so an incomplete HTTP/2 preface (`PRI * HTTP/2.0`)
+            // cannot bypass the header read deadline and pin connection slots indefinitely.
+            let io = TokioIo::new(stream);
+            let mut builder = Http1Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
+            let conn = builder.serve_connection(io, svc).with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                () = shutdown_requested(conn_shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(DAEMON_LISTENER_DRAIN_TIMEOUT, conn.as_mut()).await;
+                }
+            }
+        });
+    }
+
+    while active_tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
 async fn serve_owned<F>(
     listener: TcpListener,
     state: DaemonState,
@@ -1402,10 +1495,9 @@ async fn serve_owned<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    guest_sandbox_oci::reset_inflight_oci_pull_cancellation();
     let (tx, rx) = watch::channel(false);
-    let server = axum::serve(listener, router(state.clone(), token))
-        .with_graceful_shutdown(shutdown_requested(rx))
-        .into_future();
+    let server = serve_bounded_http(listener, router(state.clone(), token), rx);
     tokio::pin!(server);
     tokio::pin!(shutdown);
     let shutdown_token = state.shutdown_token.clone();
@@ -1417,6 +1509,7 @@ where
 
     state.close_mutation_admission();
     state.shutdown_token.cancel();
+    guest_sandbox_oci::cancel_inflight_oci_pulls();
     let _ = tx.send(true);
     let _guard = state.quiesce_mutations().await;
 
@@ -3383,5 +3476,67 @@ mod tests {
         let auth_resp = app.oneshot(auth_req).await.unwrap();
         assert_eq!(auth_resp.status(), StatusCode::ACCEPTED);
         assert!(state.shutdown_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn bounded_http_server_drops_idle_partial_header_connections_and_reclaims_slots() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = DaemonState::new(guest_sandbox_core::InMemorySandboxProvider::default());
+        let app = router(state, "tok".to_string());
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_bounded_http_with_limits(
+            listener,
+            app,
+            rx,
+            4,
+            Duration::from_millis(120),
+        ));
+
+        // Open 4 unauthenticated connections: a zero-byte idle socket, an incomplete
+        // HTTP/1.1 header, a partial HTTP/2 preface without CRLF (`PRI * HTTP/`), and
+        // an HTTP/2 preface line (`PRI * HTTP/2.0\r\n`).
+        let mut idle1 = TcpStream::connect(addr).await.unwrap();
+        let mut idle2 = TcpStream::connect(addr).await.unwrap();
+        idle2.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        let mut idle3 = TcpStream::connect(addr).await.unwrap();
+        idle3.write_all(b"PRI * HTTP/").await.unwrap();
+        let mut idle4 = TcpStream::connect(addr).await.unwrap();
+        idle4.write_all(b"PRI * HTTP/2.0\r\n").await.unwrap();
+
+        // All 4 connections must reach EOF promptly (either via header_read_timeout or
+        // immediate HTTP/1 error response + close) and release their connection slots.
+        for (label, conn) in [
+            ("zero-byte idle", &mut idle1),
+            ("incomplete http1 header", &mut idle2),
+            ("partial h2 preface", &mut idle3),
+            ("h2 preface line", &mut idle4),
+        ] {
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), conn.read_to_end(&mut resp))
+                .await
+                .unwrap_or_else(|_| panic!("{label} connection must close promptly"))
+                .unwrap();
+        }
+
+        // Subsequent authenticated request succeeds cleanly on reclaimed slot.
+        let mut ok_conn = TcpStream::connect(addr).await.unwrap();
+        ok_conn
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), ok_conn.read_to_end(&mut resp))
+            .await
+            .expect("health request must succeed")
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 200"), "{resp_text}");
+
+        let _ = tx.send(true);
+        server.await.unwrap().unwrap();
     }
 }

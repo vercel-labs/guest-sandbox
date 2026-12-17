@@ -20,11 +20,22 @@ use std::{
 use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncWrite},
     net::TcpListener,
+    sync::Semaphore,
     time::timeout,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_PIPE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent accepted connections per published route listener (active +
+/// pre-admission TLS handshake / pipe wait) before applying listener backpressure.
+const MAX_CONCURRENT_LISTENER_CONNECTIONS: usize = 128;
+/// Daemon-wide cap on concurrent route-proxy connections across all published ports.
+const MAX_GLOBAL_PROXY_CONNECTIONS: usize = 512;
+
+fn global_proxy_connection_limiter() -> &'static Arc<Semaphore> {
+    static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(Semaphore::new(MAX_GLOBAL_PROXY_CONNECTIONS)))
+}
 
 /// A runtime-owned TLS listener and the exact certificate the network backend must trust.
 /// Its key is ephemeral and never leaves the runtime process.
@@ -311,8 +322,22 @@ async fn run_proxy_accept_loop(
     let listener = TcpListener::from_std(listener).map_err(|error| {
         SandboxError::provider(format!("failed to convert listener to tokio: {error}"))
     })?;
+    let listener_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_LISTENER_CONNECTIONS));
+    let global_limiter = Arc::clone(global_proxy_connection_limiter());
 
     loop {
+        // Apply per-listener backpressure before `accept()`, and acquire the
+        // daemon-wide permit ONLY after a socket is accepted (`try_acquire_owned`)
+        // so idle listeners never consume global connection capacity or starve
+        // active routes when >512 listeners exist (VULN-23338 / finding #18).
+        let listener_permit = tokio::select! {
+            _ = cancelled.changed() => break,
+            permit = Arc::clone(&listener_limiter).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+
         tokio::select! {
             _ = cancelled.changed() => {
                 break;
@@ -320,10 +345,20 @@ async fn run_proxy_accept_loop(
             result = listener.accept() => {
                 match result {
                     Ok((client, _addr)) => {
+                        let Ok(global_permit) = Arc::clone(&global_limiter).try_acquire_owned() else {
+                            drop(client);
+                            drop(listener_permit);
+                            eprintln!(
+                                "guest-sandbox: proxy rejected guest_port={guest_port} reason=global_connection_limit limit={MAX_GLOBAL_PROXY_CONNECTIONS}"
+                            );
+                            continue;
+                        };
                         let agent_socket = agent_socket.clone();
                         let tls = tls.clone();
                         let mut conn_cancelled = cancelled.clone();
                         tokio::spawn(async move {
+                            let _listener_permit = listener_permit;
+                            let _global_permit = global_permit;
                             let conn_fut = async {
                                 let result = if let Some(tls) = tls {
                                     match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
@@ -769,5 +804,28 @@ mod tests {
         server.await.unwrap();
         proxy.stop_all(id).unwrap();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn idle_route_listeners_do_not_consume_global_connection_permits() {
+        let proxy = AgentPortProxy::default();
+        let id = SandboxId::new();
+        let dummy =
+            AgentSocketHandle::new(std::env::temp_dir().join("lsb-idle-permits-unused.sock"));
+
+        // Start 16 idle listeners (concurrent tests may briefly hold 1–2 global permits,
+        // so assert that 16 idle listeners cannot drain the global pool anywhere near 16
+        // permits and that a fresh listener still accepts connections).
+        let before = global_proxy_connection_limiter().available_permits();
+        for port in 9001..=9016 {
+            proxy.start(id, dummy.clone(), port).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after = global_proxy_connection_limiter().available_permits();
+        assert!(
+            before.saturating_sub(after) < 16,
+            "idle route listeners must not reserve global connection permits before accept() (before={before}, after={after})"
+        );
+        proxy.stop_all(id).unwrap();
     }
 }
