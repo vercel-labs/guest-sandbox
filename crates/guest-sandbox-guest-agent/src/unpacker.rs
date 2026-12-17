@@ -69,6 +69,28 @@ const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 const PAX_XATTR_PREFIX: &str = "SCHILY.xattr.";
 const MAX_UNPACK_PLAN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum uncompressed bytes decoded from a single OCI layer pass (`16 GiB`, VULN-23347).
+const MAX_DECODED_LAYER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Maximum total extracted regular-file bytes across all layers in one unpack (`32 GiB`, VULN-23347).
+const MAX_TOTAL_EXTRACTED_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum total tar entries processed across all layers in one unpack (VULN-23347).
+const MAX_TOTAL_UNPACK_ENTRIES: u64 = 500_000;
+/// Maximum deferred directory metadata entries held in memory for one layer (VULN-23347).
+const MAX_DEFERRED_DIRS_PER_LAYER: usize = 100_000;
+/// Maximum PAX extended attributes (`SCHILY.xattr.*`) per tar entry (VULN-23347).
+const MAX_XATTRS_PER_ENTRY: usize = 64;
+/// Maximum byte length of one PAX xattr name (`VULN-23345` / `VULN-23347`).
+const MAX_XATTR_NAME_BYTES: usize = 255;
+/// Maximum byte length of one PAX xattr value (`64 KiB`, VULN-23347).
+const MAX_XATTR_VALUE_BYTES: usize = 64 * 1024;
+/// Maximum aggregate PAX xattr bytes retained per entry (`256 KiB`, VULN-23347).
+const MAX_XATTR_BYTES_PER_ENTRY: usize = 256 * 1024;
+/// Maximum aggregate PAX xattr bytes retained across all deferred directories (`16 MiB`, VULN-23347).
+const MAX_DEFERRED_XATTR_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum character length of a diagnostic token printed to stderr or embedded in RPC errors (`VULN-23345`).
+const MAX_DIAGNOSTIC_FIELD_CHARS: usize = 256;
+/// Maximum byte length of `UnpackResult::error` so structured vsock error frames never exceed `MAX_RPC_LINE_BYTES`.
+const MAX_REPORT_ERROR_BYTES: usize = 4 * 1024;
 const VSOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const VSOCK_PLAN_RCV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const VSOCK_LAYER_RCV_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
@@ -525,6 +547,109 @@ fn umount_target(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Cumulative resource budgets enforced across all layers of one unpack run (VULN-23347).
+struct UnpackBudget {
+    max_entries: u64,
+    max_file_bytes: u64,
+    entries_seen: u64,
+    file_bytes_written: u64,
+}
+
+impl Default for UnpackBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_TOTAL_UNPACK_ENTRIES,
+            max_file_bytes: MAX_TOTAL_EXTRACTED_FILE_BYTES,
+            entries_seen: 0,
+            file_bytes_written: 0,
+        }
+    }
+}
+
+impl UnpackBudget {
+    fn record_entry(&mut self) -> Result<()> {
+        self.entries_seen = self.entries_seen.saturating_add(1);
+        if self.entries_seen > self.max_entries {
+            bail!(
+                "OCI unpack entry count exceeded budget of {} entries",
+                self.max_entries
+            );
+        }
+        Ok(())
+    }
+
+    fn record_file_bytes(&mut self, bytes: u64) -> Result<()> {
+        self.file_bytes_written = self.file_bytes_written.saturating_add(bytes);
+        if self.file_bytes_written > self.max_file_bytes {
+            bail!(
+                "OCI unpack extracted file bytes exceeded budget of {} bytes",
+                self.max_file_bytes
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Reader adapter that enforces a hard upper bound on decoded bytes produced by a
+/// decompression stream so gzip/zstd decompression bombs fail fast (VULN-23347).
+struct BoundedDecodedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedDecodedReader<R> {
+    const fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedDecodedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = usize::try_from(self.remaining.saturating_add(1)).unwrap_or(usize::MAX);
+        let cap = buf.len().min(max_read);
+        let n = self.inner.read(&mut buf[..cap])?;
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        if n_u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OCI layer decoded byte stream exceeded maximum unpack budget",
+            ));
+        }
+        self.remaining -= n_u64;
+        Ok(n)
+    }
+}
+
+/// Sanitize and truncate untrusted tar path/xattr text before logging to the guest
+/// serial console so crafted layer filenames or xattr names cannot inject newlines
+/// (`GUEST_SANDBOX_UNPACK_RESULT=...`) or pad the console log (VULN-23345).
+pub(crate) fn sanitize_console_diagnostic(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Truncate an error message to fit cleanly within structured vsock RPC error limits.
+pub(crate) fn bound_report_error(raw: &str) -> String {
+    sanitize_console_diagnostic(raw, MAX_REPORT_ERROR_BYTES)
+}
+
 /// Apply all layers, optional `oci_config`, and completion marker from `plan`
 /// into an already-mounted (or temporary test) `target_root` directory.
 pub fn apply_plan_to_dir(
@@ -533,10 +658,16 @@ pub fn apply_plan_to_dir(
     target_root: &Path,
 ) -> Result<UnpackResult> {
     let mut stats = UnpackStats::default();
+    let mut budget = UnpackBudget::default();
     for layer in &plan.layers {
         let layer_path = layers_dir.join(layer.path());
-        let layer_stats = apply_layer_file(&layer_path, layer.compression(), target_root)
-            .with_context(|| format!("failed to unpack layer {}", layer_path.display()))?;
+        let layer_stats = apply_layer_file_with_budget(
+            &layer_path,
+            layer.compression(),
+            target_root,
+            &mut budget,
+        )
+        .with_context(|| format!("failed to unpack layer {}", layer_path.display()))?;
         stats.layers_applied += 1;
         stats.entries_extracted += layer_stats.entries_extracted;
         stats.xattrs_seen += layer_stats.xattrs_seen;
@@ -558,6 +689,7 @@ where
     F: FnMut(usize) -> Result<R>,
 {
     let mut stats = UnpackStats::default();
+    let mut budget = UnpackBudget::default();
     for (index, layer) in plan.layers.iter().enumerate() {
         let layer_path = Path::new(layer.path());
         let compression = layer.compression();
@@ -567,7 +699,7 @@ where
         })?;
         let whiteouts =
             run_with_stream_layer_reader(pass1_stream, layer_path, compression, |reader| {
-                apply_layer_whiteouts(reader, target_root)
+                apply_layer_whiteouts(reader, target_root, &mut budget)
             })
             .with_context(|| {
                 format!(
@@ -581,7 +713,7 @@ where
         })?;
         let layer_stats =
             run_with_stream_layer_reader(pass2_stream, layer_path, compression, |reader| {
-                extract_layer_entries(reader, target_root)
+                extract_layer_entries(reader, target_root, &mut budget)
             })
             .with_context(|| {
                 format!(
@@ -636,16 +768,26 @@ pub fn apply_layer_file(
     compression: LayerCompression,
     target_root: &Path,
 ) -> Result<UnpackStats> {
+    let mut budget = UnpackBudget::default();
+    apply_layer_file_with_budget(layer_path, compression, target_root, &mut budget)
+}
+
+fn apply_layer_file_with_budget(
+    layer_path: &Path,
+    compression: LayerCompression,
+    target_root: &Path,
+    budget: &mut UnpackBudget,
+) -> Result<UnpackStats> {
     let mut probe = File::open(layer_path)
         .with_context(|| format!("failed to open layer {}", layer_path.display()))?;
     let codec = detect_compression(&mut probe, layer_path, compression)?;
     drop(probe);
 
     let whiteouts = run_with_layer_reader(layer_path, codec, |reader| {
-        apply_layer_whiteouts(reader, target_root)
+        apply_layer_whiteouts(reader, target_root, budget)
     })?;
     let mut stats = run_with_layer_reader(layer_path, codec, |reader| {
-        extract_layer_entries(reader, target_root)
+        extract_layer_entries(reader, target_root, budget)
     })?;
     stats.entries_extracted += whiteouts;
     Ok(stats)
@@ -668,17 +810,19 @@ where
     let reader = BufReader::new(raw_reader);
     match codec {
         LayerCompression::None | LayerCompression::Auto => {
-            let mut r = reader;
+            let mut r = BoundedDecodedReader::new(reader, MAX_DECODED_LAYER_BYTES);
             op(&mut r)
         }
         LayerCompression::Gzip => {
-            let mut decoder = flate2::read::GzDecoder::new(reader);
-            op(&mut decoder)
+            let decoder = flate2::read::GzDecoder::new(reader);
+            let mut bounded = BoundedDecodedReader::new(decoder, MAX_DECODED_LAYER_BYTES);
+            op(&mut bounded)
         }
         LayerCompression::Zstd => {
-            let mut decoder = zstd::stream::read::Decoder::new(reader)
+            let decoder = zstd::stream::read::Decoder::new(reader)
                 .context("failed to initialize zstd layer decoder")?;
-            op(&mut decoder)
+            let mut bounded = BoundedDecodedReader::new(decoder, MAX_DECODED_LAYER_BYTES);
+            op(&mut bounded)
         }
     }
 }
@@ -720,8 +864,9 @@ where
 /// Two-pass OCI tar extraction from an in-memory uncompressed tar buffer.
 #[cfg(test)]
 pub fn extract_oci_tar_layer_bytes(tar_bytes: &[u8], target_root: &Path) -> Result<UnpackStats> {
-    let whiteouts = apply_layer_whiteouts(tar_bytes, target_root)?;
-    let mut stats = extract_layer_entries(tar_bytes, target_root)?;
+    let mut budget = UnpackBudget::default();
+    let whiteouts = apply_layer_whiteouts(tar_bytes, target_root, &mut budget)?;
+    let mut stats = extract_layer_entries(tar_bytes, target_root, &mut budget)?;
     stats.entries_extracted += whiteouts;
     Ok(stats)
 }
@@ -774,7 +919,11 @@ fn detect_compression(
 /// Pass 1 of OCI layer extraction: apply all `.wh..wh..opq` and `.wh.<name>`
 /// whiteouts exclusively against lower-layer filesystem state before any
 /// upper-layer entries are materialized.
-fn apply_layer_whiteouts<R: Read>(reader: R, target_root: &Path) -> Result<u64> {
+fn apply_layer_whiteouts<R: Read>(
+    reader: R,
+    target_root: &Path,
+    budget: &mut UnpackBudget,
+) -> Result<u64> {
     let mut archive = tar::Archive::new(reader);
     let mut whiteouts_applied = 0_u64;
 
@@ -791,11 +940,13 @@ fn apply_layer_whiteouts<R: Read>(reader: R, target_root: &Path) -> Result<u64> 
             continue;
         };
         if file_name == OPAQUE_WHITEOUT {
+            budget.record_entry()?;
             let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
             let resolved_parent = resolve_parent_within_root(target_root, parent_rel)?;
             apply_opaque_whiteout(target_root, &resolved_parent)?;
             whiteouts_applied += 1;
         } else if let Some(victim_name) = file_name.strip_prefix(WHITEOUT_PREFIX) {
+            budget.record_entry()?;
             if victim_name.is_empty() || victim_name == "." || victim_name == ".." {
                 bail!("invalid OCI whiteout entry: {}", rel_path.display());
             }
@@ -812,14 +963,26 @@ fn apply_layer_whiteouts<R: Read>(reader: R, target_root: &Path) -> Result<u64> 
 
 /// Pass 2 of OCI layer extraction: materialize all non-whiteout entries and
 /// apply deferred directory metadata bottom-up via `openat(O_DIRECTORY|O_NOFOLLOW)`.
-fn extract_layer_entries<R: Read>(reader: R, target_root: &Path) -> Result<UnpackStats> {
+fn extract_layer_entries<R: Read>(
+    reader: R,
+    target_root: &Path,
+    budget: &mut UnpackBudget,
+) -> Result<UnpackStats> {
     let mut archive = tar::Archive::new(reader);
     let mut stats = UnpackStats::default();
     let mut deferred_dirs: Vec<DeferredDirMeta> = Vec::new();
+    let mut deferred_xattr_bytes: usize = 0;
 
     for entry_res in archive.entries().context("failed reading tar entries")? {
         let mut entry = entry_res.context("failed reading tar entry")?;
-        extract_single_entry(&mut entry, target_root, &mut stats, &mut deferred_dirs)?;
+        extract_single_entry(
+            &mut entry,
+            target_root,
+            &mut stats,
+            &mut deferred_dirs,
+            &mut deferred_xattr_bytes,
+            budget,
+        )?;
     }
 
     // Apply directory ownership, permissions, xattrs, and mtimes bottom-up via
@@ -903,11 +1066,35 @@ fn invalidate_deferred_dirs(deferred_dirs: &mut Vec<DeferredDirMeta>, removed_re
     deferred_dirs.retain(|d| !(d.rel_path == removed_rel || d.rel_path.starts_with(removed_rel)));
 }
 
+fn push_deferred_dir(
+    deferred_dirs: &mut Vec<DeferredDirMeta>,
+    deferred_xattr_bytes: &mut usize,
+    dir: DeferredDirMeta,
+) -> Result<()> {
+    if deferred_dirs.len() >= MAX_DEFERRED_DIRS_PER_LAYER {
+        bail!("OCI layer exceeded deferred directory budget of {MAX_DEFERRED_DIRS_PER_LAYER}");
+    }
+    let dir_xattr_bytes: usize = dir
+        .xattrs
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
+    let next_bytes = deferred_xattr_bytes.saturating_add(dir_xattr_bytes);
+    if next_bytes > MAX_DEFERRED_XATTR_BYTES {
+        bail!("OCI layer exceeded deferred directory xattr memory budget of {MAX_DEFERRED_XATTR_BYTES} bytes");
+    }
+    *deferred_xattr_bytes = next_bytes;
+    deferred_dirs.push(dir);
+    Ok(())
+}
+
 fn extract_single_entry<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     target_root: &Path,
     stats: &mut UnpackStats,
     deferred_dirs: &mut Vec<DeferredDirMeta>,
+    deferred_xattr_bytes: &mut usize,
+    budget: &mut UnpackBudget,
 ) -> Result<()> {
     let raw_path = entry
         .path()
@@ -920,19 +1107,24 @@ fn extract_single_entry<R: Read>(
         return Ok(());
     }
 
+    budget.record_entry()?;
     let meta = read_entry_meta(entry)?;
     stats.xattrs_seen += u64::try_from(meta.xattrs.len()).unwrap_or(0);
 
     if rel_path.as_os_str().is_empty() {
         if meta.entry_type.is_dir() {
-            deferred_dirs.push(DeferredDirMeta {
-                rel_path: PathBuf::new(),
-                uid: meta.uid,
-                gid: meta.gid,
-                mode: meta.mode,
-                mtime: meta.mtime,
-                xattrs: meta.xattrs,
-            });
+            push_deferred_dir(
+                deferred_dirs,
+                deferred_xattr_bytes,
+                DeferredDirMeta {
+                    rel_path: PathBuf::new(),
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    mode: meta.mode,
+                    mtime: meta.mtime,
+                    xattrs: meta.xattrs,
+                },
+            )?;
         }
         stats.entries_extracted += 1;
         return Ok(());
@@ -956,11 +1148,14 @@ fn extract_single_entry<R: Read>(
         &dest_abs,
         meta,
         deferred_dirs,
+        deferred_xattr_bytes,
+        budget,
     )?;
     stats.entries_extracted += 1;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_entry<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     target_root: &Path,
@@ -969,18 +1164,24 @@ fn materialize_entry<R: Read>(
     dest_abs: &Path,
     meta: EntryMeta,
     deferred_dirs: &mut Vec<DeferredDirMeta>,
+    deferred_xattr_bytes: &mut usize,
+    budget: &mut UnpackBudget,
 ) -> Result<()> {
     match meta.entry_type {
         tar::EntryType::Directory => {
             prepare_directory_dest(dest_abs)?;
-            deferred_dirs.push(DeferredDirMeta {
-                rel_path: dest_rel.to_path_buf(),
-                uid: meta.uid,
-                gid: meta.gid,
-                mode: meta.mode,
-                mtime: meta.mtime,
-                xattrs: meta.xattrs,
-            });
+            push_deferred_dir(
+                deferred_dirs,
+                deferred_xattr_bytes,
+                DeferredDirMeta {
+                    rel_path: dest_rel.to_path_buf(),
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    mode: meta.mode,
+                    mtime: meta.mtime,
+                    xattrs: meta.xattrs,
+                },
+            )?;
         }
         tar::EntryType::Regular | tar::EntryType::Continuous => {
             invalidate_deferred_dirs(deferred_dirs, dest_rel);
@@ -990,8 +1191,13 @@ fn materialize_entry<R: Read>(
                 .create_new(true)
                 .open(dest_abs)
                 .with_context(|| format!("failed to create {}", dest_abs.display()))?;
-            io::copy(entry, &mut out)
+            let remaining_file_bytes = budget
+                .max_file_bytes
+                .saturating_sub(budget.file_bytes_written);
+            let mut limited = BoundedDecodedReader::new(entry, remaining_file_bytes);
+            let written = io::copy(&mut limited, &mut out)
                 .with_context(|| format!("failed to write {}", dest_abs.display()))?;
+            budget.record_file_bytes(written)?;
             drop(out);
             apply_non_dir_meta(dest_abs, &meta, true)?;
         }
@@ -1134,6 +1340,7 @@ fn apply_deferred_dir_meta(target_root: &Path, dir: &DeferredDirMeta) -> Result<
 
 fn extract_pax_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<Vec<(String, Vec<u8>)>> {
     let mut xattrs = Vec::new();
+    let mut total_bytes = 0_usize;
     if let Some(extensions) = entry
         .pax_extensions()
         .context("failed reading PAX extensions")?
@@ -1143,7 +1350,31 @@ fn extract_pax_xattrs<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<Vec<(Str
             if let Ok(key) = ext.key() {
                 if let Some(attr_name) = key.strip_prefix(PAX_XATTR_PREFIX) {
                     if !attr_name.is_empty() && !attr_name.contains('\0') {
-                        xattrs.push((attr_name.to_string(), ext.value_bytes().to_vec()));
+                        if xattrs.len() >= MAX_XATTRS_PER_ENTRY {
+                            bail!(
+                                "tar entry exceeded PAX xattr count budget of {MAX_XATTRS_PER_ENTRY}"
+                            );
+                        }
+                        if attr_name.len() > MAX_XATTR_NAME_BYTES {
+                            bail!(
+                                "tar entry PAX xattr name exceeded limit of {MAX_XATTR_NAME_BYTES} bytes"
+                            );
+                        }
+                        let val = ext.value_bytes();
+                        if val.len() > MAX_XATTR_VALUE_BYTES {
+                            bail!(
+                                "tar entry PAX xattr value exceeded limit of {MAX_XATTR_VALUE_BYTES} bytes"
+                            );
+                        }
+                        total_bytes = total_bytes
+                            .saturating_add(attr_name.len())
+                            .saturating_add(val.len());
+                        if total_bytes > MAX_XATTR_BYTES_PER_ENTRY {
+                            bail!(
+                                "tar entry exceeded aggregate PAX xattr budget of {MAX_XATTR_BYTES_PER_ENTRY} bytes"
+                            );
+                        }
+                        xattrs.push((attr_name.to_string(), val.to_vec()));
                     }
                 }
             }
@@ -1448,8 +1679,12 @@ fn apply_xattrs(path: &Path, xattrs: &[(String, Vec<u8>)]) {
             let err = io::Error::last_os_error();
             if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EPERM)) {
                 eprintln!(
-                    "guest-sandbox-unpacker: warning: lsetxattr {} ({name}): {err}",
-                    path.display()
+                    "guest-sandbox-unpacker: warning: lsetxattr {} ({}): {err}",
+                    sanitize_console_diagnostic(
+                        &path.display().to_string(),
+                        MAX_DIAGNOSTIC_FIELD_CHARS
+                    ),
+                    sanitize_console_diagnostic(name, MAX_DIAGNOSTIC_FIELD_CHARS),
                 );
             }
         }
@@ -1480,7 +1715,10 @@ fn apply_xattrs_fd(fd: &OwnedFd, xattrs: &[(String, Vec<u8>)]) {
         if rc != 0 {
             let err = io::Error::last_os_error();
             if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EPERM)) {
-                eprintln!("guest-sandbox-unpacker: warning: fsetxattr ({name}): {err}");
+                eprintln!(
+                    "guest-sandbox-unpacker: warning: fsetxattr ({}): {err}",
+                    sanitize_console_diagnostic(name, MAX_DIAGNOSTIC_FIELD_CHARS),
+                );
             }
         }
     }
@@ -1522,7 +1760,10 @@ fn create_device_node(
         if err.raw_os_error() == Some(libc::EPERM) {
             eprintln!(
                 "guest-sandbox-unpacker: warning: skipping device node {} (EPERM)",
-                path.display()
+                sanitize_console_diagnostic(
+                    &path.display().to_string(),
+                    MAX_DIAGNOSTIC_FIELD_CHARS
+                ),
             );
             return Ok(false);
         }
@@ -2165,8 +2406,9 @@ mod tests {
         ] {
             let target = tempfile::tempdir().unwrap();
             let reader = OneByteReader { data: blob, pos: 0 };
+            let mut budget = UnpackBudget::default();
             run_with_stream_layer_reader(reader, Path::new(name), mode, |r| {
-                extract_layer_entries(r, target.path())
+                extract_layer_entries(r, target.path(), &mut budget)
             })
             .unwrap();
             assert_eq!(
@@ -2330,5 +2572,43 @@ mod tests {
             .path()
             .join("etc/guest-sandbox/unpack-result.json")
             .is_file());
+    }
+
+    #[test]
+    fn bounded_decoded_reader_and_diagnostics_enforce_limits() {
+        let data = vec![b'a'; 1024];
+        let mut reader = BoundedDecodedReader::new(io::Cursor::new(&data), 512);
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let exact = vec![b'b'; 512];
+        let mut exact_reader = BoundedDecodedReader::new(io::Cursor::new(&exact), 512);
+        let mut out2 = Vec::new();
+        assert_eq!(exact_reader.read_to_end(&mut out2).unwrap(), 512);
+
+        let injected = "bad\nGUEST_SANDBOX_UNPACK_RESULT={\"status\":\"ok\"}\r\x1b[31m";
+        let sanitized = sanitize_console_diagnostic(injected, 32);
+        assert!(!sanitized.contains('\n'), "{sanitized:?}");
+        assert!(!sanitized.contains('\r'), "{sanitized:?}");
+        assert!(!sanitized.contains('\x1b'), "{sanitized:?}");
+        assert!(sanitized.ends_with("..."), "{sanitized:?}");
+    }
+
+    #[test]
+    fn unpack_budget_rejects_excessive_entries_and_file_bytes() {
+        let mut budget = UnpackBudget {
+            max_entries: 2,
+            max_file_bytes: 16,
+            entries_seen: 0,
+            file_bytes_written: 0,
+        };
+        budget.record_entry().unwrap();
+        budget.record_entry().unwrap();
+        assert!(budget.record_entry().is_err());
+
+        budget.record_file_bytes(10).unwrap();
+        budget.record_file_bytes(6).unwrap();
+        assert!(budget.record_file_bytes(1).is_err());
     }
 }
