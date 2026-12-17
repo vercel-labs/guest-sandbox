@@ -1358,6 +1358,9 @@ async fn test_policy_dns_subnet_allow_list() {
     .expect("create NetBackend");
     let resolver = backend.dns_resolver();
 
+    // 1. CIDR-only `allow_list` (no host allow rule) must NOT invoke host DNS for
+    // unapproved hostnames — otherwise recursive lookup leaks encoded QNAMEs before
+    // post-resolution CIDR filtering runs (VULN-23334).
     backend
         .apply_policy(PolicySnapshot {
             revision: 1,
@@ -1371,23 +1374,78 @@ async fn test_policy_dns_subnet_allow_list() {
     mock.set_addrs(vec![LookedUpAddr::from(IpAddr::V4(Ipv4Addr::new(
         10, 1, 2, 3,
     )))]);
-    let ips = resolver
-        .lookup_ip_addr("db.example.com")
+    assert!(resolver
+        .lookup_ip_addr("leak.attacker.example")
         .await
-        .expect("subnet-allowed lookup");
+        .is_err());
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        0,
+        "CIDR-only allow_list must refuse unapproved hostnames before calling host DNS"
+    );
+
+    // 2. `deny_all` with `subnets.allow` must likewise refuse DNS recursion before lookup.
+    backend
+        .apply_policy(PolicySnapshot {
+            revision: 2,
+            mode: PolicyMode::DenyAll,
+            subnets: SubnetSet::from_strings(&["10.0.0.0/8".into()], &[]).expect("subnets"),
+            ..PolicySnapshot::default()
+        })
+        .expect("apply deny_all with subnets");
+    assert!(resolver
+        .lookup_ip_addr("leak.attacker.example")
+        .await
+        .is_err());
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        0,
+        "deny_all with subnets.allow must never invoke host DNS"
+    );
+
+    // 3. When a hostname IS explicitly authorized in `allow_list` alongside `subnets.allow`
+    // and `subnets.deny`, DNS resolves the authorized hostname and enforces CIDR allow/deny
+    // on the returned addresses.
+    backend
+        .apply_policy(PolicySnapshot {
+            revision: 3,
+            mode: PolicyMode::AllowList,
+            allowed_hosts: vec!["*.corp.example".to_string()],
+            subnets: SubnetSet::from_strings(&["10.0.0.0/8".into()], &["10.9.0.0/16".into()])
+                .expect("subnets"),
+            ..PolicySnapshot::default()
+        })
+        .expect("apply host + subnet allow_list");
+
+    mock.set_addrs(vec![LookedUpAddr::from(IpAddr::V4(Ipv4Addr::new(
+        10, 1, 2, 3,
+    )))]);
+    let ips = resolver
+        .lookup_ip_addr("db.corp.example")
+        .await
+        .expect("host + subnet allowed lookup");
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))]);
 
+    // Unapproved hostname still rejected without invoking host DNS.
+    let calls_before = mock.calls.load(Ordering::SeqCst);
+    assert!(resolver
+        .lookup_ip_addr("exfil.attacker.example")
+        .await
+        .is_err());
+    assert_eq!(mock.calls.load(Ordering::SeqCst), calls_before);
+
+    // Denied subnet or unpermitted private IP returned for authorized host is still rejected.
     for ips in [
-        vec![Ipv4Addr::new(93, 184, 216, 34)],
         vec![Ipv4Addr::new(10, 9, 0, 1)],
-        vec![Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(93, 184, 216, 34)],
+        vec![Ipv4Addr::new(192, 168, 1, 5)],
+        vec![Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(10, 9, 0, 1)],
     ] {
         mock.set_addrs(
             ips.into_iter()
                 .map(|ip| LookedUpAddr::from(IpAddr::V4(ip)))
                 .collect(),
         );
-        assert!(resolver.lookup_ip_addr("db.example.com").await.is_err());
+        assert!(resolver.lookup_ip_addr("db.corp.example").await.is_err());
     }
 
     backend.close_connections();
