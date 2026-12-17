@@ -250,14 +250,15 @@ fn run_unpacker_initramfs(boot: &crate::cmdline::BootConfig) -> ! {
     let report = match outcome {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("guest-sandbox-unpacker: error: {error:#}");
+            let bounded_err = crate::unpacker::bound_report_error(&format!("{error:#}"));
+            eprintln!("guest-sandbox-unpacker: error: {bounded_err}");
             UnpackResult {
                 schema_version: 1,
                 status: "error".to_string(),
                 layers_applied: 0,
                 entries_extracted: 0,
                 xattrs_seen: 0,
-                error: Some(format!("{error:#}")),
+                error: Some(bounded_err),
             }
         }
     };

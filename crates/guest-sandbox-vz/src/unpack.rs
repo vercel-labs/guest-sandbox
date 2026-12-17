@@ -368,12 +368,13 @@ fn run_airgapped_unpack_vm(
         )));
     }
 
-    let guest_result = parse_unpack_console_result(&console_text).map_err(|detail| {
-        SandboxError::provider(format!(
-            "OCI unpacker failed: {detail}\n{}",
-            format_console_tail(&console_text)
-        ))
-    })?;
+    let guest_result =
+        parse_unpack_console_result(&console_text, request.layers.len()).map_err(|detail| {
+            SandboxError::provider(format!(
+                "OCI unpacker failed: {detail}\n{}",
+                format_console_tail(&console_text)
+            ))
+        })?;
 
     if guest_result.status != "ok" {
         return Err(SandboxError::provider(format!(
@@ -518,25 +519,51 @@ fn safe_staged_layer_filename(index: usize, path: &Path) -> String {
     format!("{index:04}-{suffix}")
 }
 
-fn parse_unpack_console_result(console_text: &str) -> Result<GuestUnpackResult, String> {
-    let json_tail = console_text
-        .lines()
-        .rev()
-        .find_map(|line| {
-            let trimmed = line.trim();
-            trimmed
-                .split_once(UNPACK_RESULT_CONSOLE_PREFIX)
-                .map(|(_, rhs)| rhs.trim())
-        })
-        .ok_or_else(|| {
-            format!("missing `{UNPACK_RESULT_CONSOLE_PREFIX}<json>` marker in guest console log")
-        })?;
+const CONSOLE_TRUNCATION_MARKER: &str = "[guest-sandbox-vz: console_log truncated at ";
+
+fn parse_unpack_console_result(
+    console_text: &str,
+    expected_layers: usize,
+) -> Result<GuestUnpackResult, String> {
+    // Reject truncated console logs so an attacker-authored layer cannot pad the 4 MiB
+    // BoundedConsoleLog prefix to suppress the genuine trailing error marker while leaving
+    // an earlier forged marker behind (VULN-23345).
+    if console_text.contains(CONSOLE_TRUNCATION_MARKER) {
+        return Err(
+            "guest console log was truncated before poweroff; refusing untrusted unpack result"
+                .to_string(),
+        );
+    }
+
+    // Require an exact single marker line starting at column 0 (no prefix spoofing via
+    // warnings) and reject duplicate markers (which would indicate forged marker injection).
+    let mut matched: Option<&str> = None;
+    for line in console_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rhs) = trimmed.strip_prefix(UNPACK_RESULT_CONSOLE_PREFIX) {
+            if matched.is_some() {
+                return Err(format!(
+                    "multiple `{UNPACK_RESULT_CONSOLE_PREFIX}` markers in guest console log"
+                ));
+            }
+            matched = Some(rhs.trim());
+        }
+    }
+    let json_tail = matched.ok_or_else(|| {
+        format!("missing `{UNPACK_RESULT_CONSOLE_PREFIX}<json>` marker in guest console log")
+    })?;
     let parsed: GuestUnpackResult = serde_json::from_str(json_tail)
         .map_err(|error| format!("invalid unpack result JSON `{json_tail}`: {error}"))?;
     if parsed.schema_version != 1 {
         return Err(format!(
             "unsupported unpack result schema_version {} (expected 1)",
             parsed.schema_version
+        ));
+    }
+    if parsed.status == "ok" && parsed.layers_applied != expected_layers {
+        return Err(format!(
+            "unpack result reported layers_applied={} but expected {expected_layers}",
+            parsed.layers_applied
         ));
     }
     Ok(parsed)
@@ -569,7 +596,7 @@ mod tests {
 [    0.20] formatting /dev/vda\r\n\
 GUEST_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":2,\"entries_extracted\":412,\"xattrs_seen\":3}\r\n\
 [    0.45] reboot: Power down\r\n";
-        let res = parse_unpack_console_result(log).unwrap();
+        let res = parse_unpack_console_result(log, 2).unwrap();
         assert_eq!(res.status, "ok");
         assert_eq!(res.layers_applied, 2);
         assert_eq!(res.entries_extracted, 412);
@@ -577,11 +604,22 @@ GUEST_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_app
         assert_eq!(res.error, None);
 
         let err_log = "GUEST_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"error\",\"layers_applied\":0,\"entries_extracted\":0,\"xattrs_seen\":0,\"error\":\"mke2fs failed\"}";
-        let err_res = parse_unpack_console_result(err_log).unwrap();
+        let err_res = parse_unpack_console_result(err_log, 2).unwrap();
         assert_eq!(err_res.status, "error");
         assert_eq!(err_res.error.as_deref(), Some("mke2fs failed"));
 
-        assert!(parse_unpack_console_result("no marker here").is_err());
+        assert!(parse_unpack_console_result("no marker here", 1).is_err());
+
+        // Truncated console logs, duplicate markers, prefix-embedded markers, and mismatched
+        // layer counts must all fail closed (VULN-23345).
+        let truncated =
+            format!("{log}\n[guest-sandbox-vz: console_log truncated at 4194304 bytes]\n");
+        assert!(parse_unpack_console_result(&truncated, 2).is_err());
+        let duplicate = format!("{log}\n{err_log}\n");
+        assert!(parse_unpack_console_result(&duplicate, 2).is_err());
+        let embedded = "guest-sandbox-unpacker: warning: GUEST_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":1,\"entries_extracted\":1,\"xattrs_seen\":0}\n";
+        assert!(parse_unpack_console_result(embedded, 1).is_err());
+        assert!(parse_unpack_console_result(log, 3).is_err());
     }
 
     #[test]

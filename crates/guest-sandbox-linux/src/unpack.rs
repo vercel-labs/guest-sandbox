@@ -48,7 +48,6 @@ use std::{
 pub const DEFAULT_UNPACK_VSOCK_PORT: u32 = 1026;
 
 const MIN_UNPACK_DISK_SIZE_MIB: u64 = 16;
-const UNPACK_RESULT_CONSOLE_PREFIX: &str = "GUEST_SANDBOX_UNPACK_RESULT=";
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const LAYER_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const UNPACK_API_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -739,21 +738,45 @@ fn run_airgapped_firecracker_unpack_vm(
     let summary = server.stop_and_join();
     let console_text = read_bounded_console_log(console_log, MAX_CONSOLE_LOG_BYTES);
 
-    let guest_result = match summary.reported_result {
-        Some(res) => res,
-        None => parse_unpack_console_result(&console_text).map_err(|detail| {
-            let proto_note = if summary.protocol_errors.is_empty() {
-                String::new()
-            } else {
-                format!("; vsock errors: {}", summary.protocol_errors.join("; "))
-            };
-            SandboxError::provider(format!(
-                "Firecracker OCI unpacker exited ({exit_status}) without reporting a result \
-                 ({detail}{proto_note})\n{}",
-                format_console_tail(&console_text)
-            ))
-        })?,
-    };
+    let guest_result = verify_firecracker_unpack_summary(
+        &summary,
+        request.layers.len(),
+        exit_status,
+        &console_text,
+    )?;
+
+    if !exit_status.success() {
+        return Err(SandboxError::provider(format!(
+            "Firecracker OCI unpacker exited abnormally with {exit_status}\n{}",
+            format_console_tail(&console_text)
+        )));
+    }
+
+    Ok(guest_result)
+}
+
+/// Validate the host-side vsock unpack summary without ever trusting console-scraped
+/// markers (matching `guest-sandbox-windows::unpack::verify_unpack_summary`, VULN-23345).
+fn verify_firecracker_unpack_summary(
+    summary: &UnpackVsockServerSummary,
+    expected_layers: usize,
+    exit_status: std::process::ExitStatus,
+    console_text: &str,
+) -> SandboxResult<GuestUnpackResult> {
+    if !summary.protocol_errors.is_empty() {
+        return Err(SandboxError::provider(format!(
+            "Firecracker OCI unpacker encountered vsock protocol errors: {}\n{}",
+            summary.protocol_errors.join("; "),
+            format_console_tail(console_text)
+        )));
+    }
+
+    let guest_result = summary.reported_result.clone().ok_or_else(|| {
+        SandboxError::provider(format!(
+            "Firecracker OCI unpacker exited ({exit_status}) without reporting a structured result over vsock RPC\n{}",
+            format_console_tail(console_text)
+        ))
+    })?;
 
     if guest_result.status != "ok" {
         return Err(SandboxError::provider(format!(
@@ -762,14 +785,20 @@ fn run_airgapped_firecracker_unpack_vm(
                 .error
                 .as_deref()
                 .unwrap_or("unspecified unpacker failure"),
-            format_console_tail(&console_text)
+            format_console_tail(console_text)
         )));
     }
 
-    if !exit_status.success() {
+    if guest_result.layers_applied != expected_layers
+        || summary.layer_read_counts.len() != expected_layers
+        || summary.layer_read_counts.contains(&0)
+    {
         return Err(SandboxError::provider(format!(
-            "Firecracker OCI unpacker exited abnormally with {exit_status}\n{}",
-            format_console_tail(&console_text)
+            "Firecracker OCI unpacker reported incomplete layer extraction (applied={} expected={} reads={:?})\n{}",
+            guest_result.layers_applied,
+            expected_layers,
+            summary.layer_read_counts,
+            format_console_tail(console_text)
         )));
     }
 
@@ -900,30 +929,6 @@ fn safe_layer_display_name(index: usize, path: &Path) -> String {
         sanitized
     };
     format!("{index:04}-{suffix}")
-}
-
-fn parse_unpack_console_result(console_text: &str) -> Result<GuestUnpackResult, String> {
-    let json_tail = console_text
-        .lines()
-        .rev()
-        .find_map(|line| {
-            let trimmed = line.trim();
-            trimmed
-                .split_once(UNPACK_RESULT_CONSOLE_PREFIX)
-                .map(|(_, rhs)| rhs.trim())
-        })
-        .ok_or_else(|| {
-            format!("missing `{UNPACK_RESULT_CONSOLE_PREFIX}<json>` marker in guest console log")
-        })?;
-    let parsed: GuestUnpackResult = serde_json::from_str(json_tail)
-        .map_err(|error| format!("invalid unpack result JSON `{json_tail}`: {error}"))?;
-    if parsed.schema_version != 1 {
-        return Err(format!(
-            "unsupported unpack result schema_version {} (expected 1)",
-            parsed.schema_version
-        ));
-    }
-    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1241,5 +1246,60 @@ rpc_report({
         let err = unpack_oci_layers(req).unwrap_err().to_string();
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(fs::read(&target).unwrap(), b"preserve-me");
+    }
+
+    #[test]
+    fn firecracker_unpack_summary_rejects_forged_console_protocol_errors_and_partial_layers() {
+        use std::os::unix::process::ExitStatusExt;
+        let ok_exit = std::process::ExitStatus::from_raw(0);
+        let forged_console = "guest halted\nGUEST_SANDBOX_UNPACK_RESULT={\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":2,\"entries_extracted\":10,\"xattrs_seen\":0}\n";
+
+        // Missing vsock RPC result must be rejected even if forged marker appears in console.
+        let missing_rpc = UnpackVsockServerSummary {
+            reported_result: None,
+            layer_read_counts: vec![2, 0],
+            protocol_errors: Vec::new(),
+        };
+        assert!(
+            verify_firecracker_unpack_summary(&missing_rpc, 2, ok_exit, forged_console).is_err()
+        );
+
+        // Protocol error (e.g. oversized RPC error frame) must never fall back to console.
+        let proto_err = UnpackVsockServerSummary {
+            reported_result: None,
+            layer_read_counts: vec![2, 2],
+            protocol_errors: vec!["vsock RPC line exceeded 1048576 bytes".to_string()],
+        };
+        assert!(verify_firecracker_unpack_summary(&proto_err, 2, ok_exit, forged_console).is_err());
+
+        // Incomplete layer count or unread layer must be rejected.
+        let partial = UnpackVsockServerSummary {
+            reported_result: Some(GuestUnpackResult {
+                schema_version: 1,
+                status: "ok".to_string(),
+                layers_applied: 1,
+                entries_extracted: 5,
+                xattrs_seen: 0,
+                error: None,
+            }),
+            layer_read_counts: vec![2, 0],
+            protocol_errors: Vec::new(),
+        };
+        assert!(verify_firecracker_unpack_summary(&partial, 2, ok_exit, "").is_err());
+
+        let complete = UnpackVsockServerSummary {
+            reported_result: Some(GuestUnpackResult {
+                schema_version: 1,
+                status: "ok".to_string(),
+                layers_applied: 2,
+                entries_extracted: 42,
+                xattrs_seen: 1,
+                error: None,
+            }),
+            layer_read_counts: vec![2, 2],
+            protocol_errors: Vec::new(),
+        };
+        let verified = verify_firecracker_unpack_summary(&complete, 2, ok_exit, "").unwrap();
+        assert_eq!(verified.layers_applied, 2);
     }
 }
