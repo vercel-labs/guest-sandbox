@@ -18,12 +18,13 @@ pub use auth::{
 pub use client::{
     find_artifact_descriptor, Descriptor, FetchedManifest, ManifestHead, OciClient,
     OciClientConfig, OciImageIndex, OciImageManifest, OciRuntimeMetadata, PlatformArch,
-    PlatformSpec, ResolvedImageManifest,
+    PlatformSpec, ResolvedImageManifest, DEFAULT_TOTAL_IMAGE_PULL_TIMEOUT,
 };
 pub use error::{OciError, OciResult};
 pub use image_cache::{
-    is_default_image_alias, sanitize_working_dir, CachedImageEntry, CachedImageMetadata,
-    OciImageResolver, RemovedImageReport,
+    cancel_inflight_oci_pulls, is_default_image_alias, reset_inflight_oci_pull_cancellation,
+    sanitize_working_dir, CachedImageEntry, CachedImageMetadata, OciImageResolver,
+    RemovedImageReport,
 };
 pub use reference::{validate_sha256_digest, ImageReference};
 pub use runtime_install::{

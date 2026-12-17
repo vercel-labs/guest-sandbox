@@ -244,6 +244,11 @@ struct BearerTokenResponse {
     expires_in: Option<u64>,
 }
 
+/// Default total wall-clock budget for pulling all layers of a single OCI image
+/// (`30m`), preventing 128 slow layers from stalling a pull or daemon shutdown for
+/// dozens of hours (VULN-23341).
+pub const DEFAULT_TOTAL_IMAGE_PULL_TIMEOUT: Duration = Duration::from_mins(30);
+
 /// Configuration for [`OciClient`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OciClientConfig {
@@ -257,6 +262,8 @@ pub struct OciClientConfig {
     pub request_timeout: Duration,
     /// Timeout for streaming large blob downloads.
     pub blob_timeout: Duration,
+    /// Aggregate deadline across all manifest and layer download phases of one image pull.
+    pub total_pull_timeout: Duration,
 }
 
 impl Default for OciClientConfig {
@@ -267,6 +274,7 @@ impl Default for OciClientConfig {
             head_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             blob_timeout: Duration::from_mins(10),
+            total_pull_timeout: DEFAULT_TOTAL_IMAGE_PULL_TIMEOUT,
         }
     }
 }

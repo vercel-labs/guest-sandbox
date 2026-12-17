@@ -889,6 +889,8 @@ dependencies = [
  "guest-sandbox-vz",
  "guest-sandbox-win32",
  "guest-sandbox-windows",
+ "hyper",
+ "hyper-util",
  "libc",
  "rustix",
  "rustls",

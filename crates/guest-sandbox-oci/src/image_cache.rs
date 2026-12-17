@@ -24,8 +24,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -130,6 +133,68 @@ struct TagRecord {
     #[serde(default)]
     platforms: BTreeMap<String, String>,
     updated_at_unix_ms: u64,
+}
+
+/// Process-wide cancellation flag tripped during graceful daemon shutdown so
+/// in-flight OCI network downloads abort promptly instead of blocking `quiesce_mutations`
+/// for tens of minutes (VULN-23341).
+fn global_pull_shutdown_signal() -> &'static (AtomicBool, tokio::sync::Notify) {
+    static SIGNAL: OnceLock<(AtomicBool, tokio::sync::Notify)> = OnceLock::new();
+    SIGNAL.get_or_init(|| (AtomicBool::new(false), tokio::sync::Notify::new()))
+}
+
+/// Signal all in-flight OCI network pulls in this process to cancel promptly.
+///
+/// Called by `guest-sandbox-daemon` when graceful shutdown begins so stalled
+/// registry downloads do not block mutation quiescence indefinitely.
+pub fn cancel_inflight_oci_pulls() {
+    let (flag, notify) = global_pull_shutdown_signal();
+    flag.store(true, Ordering::SeqCst);
+    notify.notify_waiters();
+}
+
+/// Clear the process-wide OCI pull shutdown flag (used when a new daemon instance
+/// starts in the same process, such as in integration tests).
+pub fn reset_inflight_oci_pull_cancellation() {
+    let (flag, _) = global_pull_shutdown_signal();
+    flag.store(false, Ordering::SeqCst);
+}
+
+async fn run_cancellable_with_deadline<T, F>(
+    label: &str,
+    deadline: Instant,
+    fut: F,
+) -> SandboxResult<T>
+where
+    F: std::future::Future<Output = SandboxResult<T>>,
+{
+    let (flag, notify) = global_pull_shutdown_signal();
+    // Note: `global_pull_shutdown_signal` is process-scoped for daemon shutdown.
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if flag.load(Ordering::SeqCst) {
+        return Err(SandboxError::conflict(format!(
+            "image pull for {label} cancelled by daemon shutdown"
+        )));
+    }
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(SandboxError::provider(format!(
+            "image pull for {label} exceeded total pull deadline"
+        )));
+    };
+    tokio::select! {
+        biased;
+        () = notified => Err(SandboxError::conflict(format!(
+            "image pull for {label} cancelled by daemon shutdown"
+        ))),
+        res = tokio::time::timeout(remaining, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(SandboxError::provider(format!(
+                "image pull for {label} exceeded total pull deadline"
+            ))),
+        },
+    }
 }
 
 /// Architecture-parameterized OCI image puller, unpacker, and disk cache backing
@@ -480,10 +545,16 @@ impl OciImageResolver {
                 });
         }
 
+        let pull_deadline = Instant::now() + self.oci_config.total_pull_timeout;
         let client =
             OciClient::new(self.oci_config.clone()).map_err(|err| map_oci_error(&tag_key, err))?;
 
-        match client.head_manifest(reference).await {
+        let head_res = run_cancellable_with_deadline(&tag_key, pull_deadline, async {
+            Ok(client.head_manifest(reference).await)
+        })
+        .await?;
+
+        match head_res {
             Ok(head) => {
                 if let (Some(upstream_digest), Some(record)) =
                     (head.digest.as_deref(), cached_record.as_ref())
@@ -598,6 +669,7 @@ impl OciImageResolver {
         requested_architecture: Option<SandboxArchitecture>,
     ) -> SandboxResult<ResolvedSandboxImage> {
         let label = tag_key.clone().unwrap_or_else(|| reference.to_string());
+        let pull_deadline = Instant::now() + self.oci_config.total_pull_timeout;
         let client =
             OciClient::new(self.oci_config.clone()).map_err(|err| map_oci_error(&label, err))?;
         let (preferred_arch, allow_amd64_fallback) = match requested_architecture {
@@ -614,10 +686,13 @@ impl OciImageResolver {
             ),
         };
 
-        let resolved = client
-            .resolve_image_manifest(reference, preferred_arch, allow_amd64_fallback)
-            .await
-            .map_err(|err| map_oci_error(&label, err))?;
+        let resolved = run_cancellable_with_deadline(&label, pull_deadline, async {
+            client
+                .resolve_image_manifest(reference, preferred_arch, allow_amd64_fallback)
+                .await
+                .map_err(|err| map_oci_error(&label, err))
+        })
+        .await?;
 
         let selected_arch = match resolved.architecture {
             PlatformArch::Arm64 => SandboxArchitecture::Arm64,
@@ -638,6 +713,7 @@ impl OciImageResolver {
                 &platform_hex,
                 selected_arch,
                 disk_lease,
+                pull_deadline,
             )
             .await?;
 
@@ -661,6 +737,7 @@ impl OciImageResolver {
         platform_hex: &str,
         selected_arch: SandboxArchitecture,
         disk_lease: ImageLease,
+        pull_deadline: Instant,
     ) -> SandboxResult<(CachedDisk, ImageLease)> {
         let digest_lock = self.lock_digest_async(platform_hex).await?;
         if let Some(existing) = self.read_cached_digest(&resolved.platform_manifest_digest)? {
@@ -695,10 +772,13 @@ impl OciImageResolver {
         for (idx, layer) in resolved.layers.iter().enumerate() {
             let _ = extract_sha256_hex(&layer.digest)?;
             let layer_path = staging.path().join(format!("layer-{idx:04}.tar"));
-            let bytes = client
-                .download_blob_to_file(reference, &layer.digest, &layer_path, MAX_LAYER_BYTES)
-                .await
-                .map_err(|err| map_oci_error(label, err))?;
+            let bytes = run_cancellable_with_deadline(label, pull_deadline, async {
+                client
+                    .download_blob_to_file(reference, &layer.digest, &layer_path, MAX_LAYER_BYTES)
+                    .await
+                    .map_err(|err| map_oci_error(label, err))
+            })
+            .await?;
             total_compressed_bytes = total_compressed_bytes
                 .checked_add(bytes)
                 .filter(|total| *total <= MAX_TOTAL_COMPRESSED_BYTES)
@@ -1696,5 +1776,57 @@ mod tests {
             resolver.pull_image(&format!("{host}/amdonly:v1"), None).await,
             Err(SandboxError::Unsupported { operation }) if operation == "architecture"
         ));
+    }
+
+    #[tokio::test]
+    async fn pull_enforces_aggregate_total_pull_deadline() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new().fallback(get(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "slow"
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_img = dir.path().join("default.ext4");
+        write_dummy_ext4(&base_img);
+        let mut oci_cfg = test_oci_config(dir.path());
+        oci_cfg.head_timeout = Duration::from_secs(10);
+        oci_cfg.request_timeout = Duration::from_secs(30);
+        oci_cfg.blob_timeout = Duration::from_secs(30);
+        oci_cfg.total_pull_timeout = Duration::from_millis(120);
+
+        let resolver = OciImageResolver::new(
+            dir.path().to_path_buf(),
+            base_img,
+            SandboxArchitecture::Arm64,
+            vec![SandboxArchitecture::Arm64],
+            false,
+            oci_cfg,
+            Arc::new(FakeUnpackRunner {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+
+        let started = Instant::now();
+        let err = resolver
+            .pull_image(&format!("{addr}/slow/app:v1"), None)
+            .await
+            .expect_err("stalled pull must hit total_pull_timeout");
+        assert!(
+            err.to_string().contains("total pull deadline"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected prompt total_pull_timeout enforcement, took {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

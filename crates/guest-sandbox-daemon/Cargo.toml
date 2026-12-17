@@ -20,6 +20,14 @@ guest-sandbox-core = { path = "../guest-sandbox-core" }
 guest-sandbox-oci = { path = "../guest-sandbox-oci" }
 guest-sandbox-protocol = { path = "../guest-sandbox-protocol" }
 guest-sandbox-scb = { path = "../guest-sandbox-scb" }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
+hyper-util = { workspace = true, features = [
+  "http1",
+  "http2",
+  "server-auto",
+  "service",
+  "tokio",
+] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -20,11 +20,22 @@ use std::{
 use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncWrite},
     net::TcpListener,
+    sync::Semaphore,
     time::timeout,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_PIPE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent accepted connections per published route listener (active +
+/// pre-admission TLS handshake / pipe wait) before applying listener backpressure.
+const MAX_CONCURRENT_LISTENER_CONNECTIONS: usize = 128;
+/// Daemon-wide cap on concurrent route-proxy connections across all published ports.
+const MAX_GLOBAL_PROXY_CONNECTIONS: usize = 512;
+
+fn global_proxy_connection_limiter() -> &'static Arc<Semaphore> {
+    static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(Semaphore::new(MAX_GLOBAL_PROXY_CONNECTIONS)))
+}
 
 /// A runtime-owned TLS listener and the exact certificate the network backend must trust.
 /// Its key is ephemeral and never leaves the runtime process.
@@ -311,8 +322,28 @@ async fn run_proxy_accept_loop(
     let listener = TcpListener::from_std(listener).map_err(|error| {
         SandboxError::provider(format!("failed to convert listener to tokio: {error}"))
     })?;
+    let listener_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_LISTENER_CONNECTIONS));
+    let global_limiter = Arc::clone(global_proxy_connection_limiter());
 
     loop {
+        // Apply listener and daemon-wide backpressure BEFORE calling `accept()` or
+        // `tokio::spawn` so a bearer-less local flood cannot accumulate unbounded
+        // pre-admission sockets or waiting tasks (VULN-23338).
+        let listener_permit = tokio::select! {
+            _ = cancelled.changed() => break,
+            permit = Arc::clone(&listener_limiter).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let global_permit = tokio::select! {
+            _ = cancelled.changed() => break,
+            permit = Arc::clone(&global_limiter).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+
         tokio::select! {
             _ = cancelled.changed() => {
                 break;
@@ -324,6 +355,8 @@ async fn run_proxy_accept_loop(
                         let tls = tls.clone();
                         let mut conn_cancelled = cancelled.clone();
                         tokio::spawn(async move {
+                            let _listener_permit = listener_permit;
+                            let _global_permit = global_permit;
                             let conn_fut = async {
                                 let result = if let Some(tls) = tls {
                                     match timeout(CONNECT_TIMEOUT, tls.accept(client)).await {
