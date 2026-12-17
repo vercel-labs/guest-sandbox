@@ -18,7 +18,6 @@ use crate::{
 };
 use futures_util::StreamExt;
 use reqwest::{
-    dns::{Addrs, Name, Resolve, Resolving},
     header::{
         HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, LOCATION, USER_AGENT, WWW_AUTHENTICATE,
     },
@@ -33,10 +32,7 @@ use std::{
     io::Write,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Once, RwLock,
-    },
+    sync::Once,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -287,7 +283,6 @@ impl Default for OciClientConfig {
 #[derive(Debug)]
 pub struct OciClient {
     http: Client,
-    pinned_dns: Arc<PinnedHostResolver>,
     config: OciClientConfig,
     tokens: TokenCache,
 }
@@ -296,11 +291,9 @@ impl OciClient {
     /// Construct an [`OciClient`] using system native root CAs and the `ring` TLS provider.
     pub fn new(config: OciClientConfig) -> OciResult<Self> {
         ensure_rustls_provider();
-        let pinned_dns = Arc::new(PinnedHostResolver::default());
         let http = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::clone(&pinned_dns))
             .build()
             .map_err(|err| {
                 OciError::Network(format!(
@@ -310,7 +303,6 @@ impl OciClient {
             })?;
         Ok(Self {
             http,
-            pinned_dns,
             config,
             tokens: TokenCache::default(),
         })
@@ -915,15 +907,15 @@ impl OciClient {
         mut auth_header: Option<HeaderValue>,
     ) -> OciResult<Response> {
         let initial_addrs = resolve_url_addrs(&current_url).await?;
-        let initial_is_public = addresses_are_all_public(&initial_addrs);
-        let mut pinned_guards = Vec::new();
-        if let Some(host) = url_lookup_host(&current_url) {
-            pinned_guards.push(self.pinned_dns.pin(&host, initial_addrs));
-        }
+        // Treat the initial registry as public if ANY resolved address is public so a
+        // malicious public registry cannot disable the public->private redirect guard
+        // by advertising an unused RFC 1918 / private A-record alongside its public IP.
+        let mut initial_is_public = addresses_include_public(&initial_addrs);
+        let mut current_addrs = initial_addrs;
 
-        for _hop in 0..=MAX_REDIRECTS {
-            let mut req = self
-                .http
+        for hop in 0..=MAX_REDIRECTS {
+            let hop_client = build_pinned_hop_client(&current_url, &current_addrs)?;
+            let mut req = hop_client
                 .request(method.clone(), current_url.clone())
                 .header(USER_AGENT, "guest-sandbox-oci/0.1")
                 .headers(headers.clone());
@@ -937,13 +929,18 @@ impl OciClient {
                     sanitize_reqwest_error(err)
                 ))
             })?;
+            if hop == 0 {
+                if let Some(remote) = resp.remote_addr() {
+                    if !is_non_public_ip(remote.ip()) {
+                        initial_is_public = true;
+                    }
+                }
+            }
             if !resp.status().is_redirection() {
-                drop(pinned_guards);
                 return Ok(resp);
             }
 
             let Some(location) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                drop(pinned_guards);
                 return Ok(resp);
             };
             let next_url = current_url.join(location).map_err(|err| {
@@ -953,15 +950,13 @@ impl OciClient {
 
             let next_addrs = resolve_url_addrs(&next_url).await?;
             validate_redirect_addrs(&next_url, &next_addrs, initial_is_public)?;
-            if let Some(host) = url_lookup_host(&next_url) {
-                pinned_guards.push(self.pinned_dns.pin(&host, next_addrs));
-            }
 
             // Strip Authorization whenever redirecting across scheme/host/port (CDN mirrors, S3, Azure).
             if url_origin_key(&next_url) != url_origin_key(&current_url) {
                 auth_header = None;
             }
             current_url = next_url;
+            current_addrs = next_addrs;
         }
         Err(OciError::Network(format!(
             "exceeded max redirect limit ({MAX_REDIRECTS})"
@@ -1139,83 +1134,25 @@ fn validate_redirect_scheme(url: &Url, allow_insecure_localhost: bool) -> OciRes
     }
 }
 
-/// Custom `reqwest` DNS resolver that serves pre-validated pinned addresses for
-/// hosts currently undergoing OCI redirect resolution, preventing DNS rebinding
-/// between redirect validation and TCP connect while preserving original TLS SNI.
-type PinnedAddrEntry = (u64, Vec<SocketAddr>);
-
-#[derive(Debug, Default)]
-struct PinnedHostResolver {
-    next_id: AtomicU64,
-    pins: RwLock<HashMap<String, Vec<PinnedAddrEntry>>>,
-}
-
-impl PinnedHostResolver {
-    fn pin(self: &Arc<Self>, host: &str, addrs: Vec<SocketAddr>) -> PinnedHostGuard {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let key = host.to_ascii_lowercase();
-        let mut guard = self
-            .pins
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entry(key.clone()).or_default().push((id, addrs));
-        PinnedHostGuard {
-            resolver: Arc::clone(self),
-            key,
-            id,
+/// Build an isolated per-hop `reqwest::Client` pinned exclusively to `addrs` for
+/// `url`'s host so concurrent requests for the same hostname never share mutable
+/// DNS pins and DNS rebinding cannot occur between validation and TCP connect,
+/// while preserving the original hostname for TLS SNI and certificate verification.
+fn build_pinned_hop_client(url: &Url, addrs: &[SocketAddr]) -> OciResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(host) = url_lookup_host(url) {
+        if host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, addrs);
         }
     }
-
-    fn lookup_pinned(&self, host: &str) -> Option<Vec<SocketAddr>> {
-        let key = host.to_ascii_lowercase();
-        let guard = self
-            .pins
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .get(&key)
-            .and_then(|stack| stack.last().map(|(_, addrs)| addrs.clone()))
-    }
-}
-
-struct PinnedHostGuard {
-    resolver: Arc<PinnedHostResolver>,
-    key: String,
-    id: u64,
-}
-
-impl Drop for PinnedHostGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .resolver
-            .pins
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stack) = guard.get_mut(&self.key) {
-            stack.retain(|(entry_id, _)| *entry_id != self.id);
-            if stack.is_empty() {
-                guard.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl Resolve for PinnedHostResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        if let Some(addrs) = self.lookup_pinned(name.as_str()) {
-            let iter: Addrs = Box::new(addrs.into_iter());
-            return Box::pin(async move { Ok(iter) });
-        }
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            let iter: Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
+    builder.build().map_err(|err| {
+        OciError::Network(format!(
+            "failed to initialize pinned HTTP client: {}",
+            sanitize_reqwest_error(err)
+        ))
+    })
 }
 
 fn url_lookup_host(url: &Url) -> Option<String> {
@@ -1306,8 +1243,8 @@ const fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn addresses_are_all_public(addrs: &[SocketAddr]) -> bool {
-    !addrs.is_empty() && addrs.iter().all(|sa| !is_non_public_ip(sa.ip()))
+fn addresses_include_public(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|sa| !is_non_public_ip(sa.ip()))
 }
 
 fn validate_redirect_addrs(
@@ -1927,6 +1864,10 @@ mod tests {
             SocketAddr::new(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()), 443);
         let v4_mapped_metadata =
             SocketAddr::new(IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()), 443);
+
+        // Mixed initial DNS answers (public + unused RFC 1918) must still classify as public.
+        assert!(addresses_include_public(&[pub_addr, rfc1918_addr]));
+        assert!(!addresses_include_public(&[rfc1918_addr, loopback_addr]));
 
         // Public -> public redirect succeeds.
         assert!(validate_redirect_addrs(&url, &[pub_addr], true).is_ok());
