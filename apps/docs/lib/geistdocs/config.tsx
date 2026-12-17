@@ -27,7 +27,7 @@ export const config = defineConfig({
     { label: "CLI & Daemon", href: "/docs/cli-reference" },
   ],
   ai: {
-    enabled: true,
+    enabled: false,
     retrieval: "local",
     prompt: `Answer questions about ${project.name} using its documentation. Link to the relevant pages and say when the documentation does not contain an answer.`,
     suggestions: [
@@ -42,7 +42,7 @@ export const config = defineConfig({
   search: { enabled: true },
   webmcp: { enabled: true },
   pageActions: {
-    askAI: true,
+    askAI: false,
     openInChat: false,
     editSource: project.sourceVisibility === "public",
   },
