@@ -727,6 +727,43 @@ pub fn verify_dir_owner_only(path: &Path) -> io::Result<()> {
     verify_handle_dacl_owner_only(owned.as_raw_handle(), path)
 }
 
+/// Open an existing directory without following symlinks or mount points/junctions
+/// and verify via `FileAttributeTagInfo` on the opened handle that it is a real
+/// non-reparse directory.
+pub fn verify_non_reparse_dir(path: &Path) -> io::Result<()> {
+    let wide = wide_null(path)?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_BACKUP_SEMANTICS` allows opening
+    // directories and `FILE_FLAG_OPEN_REPARSE_POINT` prevents traversing junctions/symlinks.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` succeeded and returned an owned valid handle.
+    #[allow(unsafe_code)]
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+    let info = query_attribute_tag(owned.as_raw_handle())?;
+    check_reparse_not_symlink_or_mount(info, path)?;
+    if (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("expected directory at '{}'", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Open an existing regular file without following symlinks or mount points.
 pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
     let wide = wide_null(path)?;

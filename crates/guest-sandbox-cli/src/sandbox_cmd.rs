@@ -1442,14 +1442,92 @@ fn strip_trailing_path_separators(path: &Path) -> PathBuf {
 }
 
 fn open_file_nofollow(path: &Path) -> io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        opts.open(path)
     }
-    opts.open(path)
+    #[cfg(windows)]
+    {
+        guest_sandbox_win32::open_regular_file_nofollow(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open non-regular or symlink path {}",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::File::open(path)
+    }
+}
+
+/// Append a regular file from an already-opened handle (never reopening by pathname),
+/// verifying `fstat` confirms a regular file before copying bytes into `tar`.
+fn append_opened_regular_file<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    file: &mut std::fs::File,
+    display_path: &Path,
+    dst: &Path,
+) -> anyhow::Result<()> {
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("fstat file {}", display_path.display()))?;
+    if !fmeta.is_file() {
+        bail!(
+            "refusing to upload non-regular file {}",
+            display_path.display()
+        );
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(fmeta.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        header.set_mode(fmeta.mode() & 0o7777);
+        header.set_mtime(u64::try_from(fmeta.mtime()).unwrap_or(0));
+    }
+    #[cfg(not(unix))]
+    {
+        header.set_mode(0o644);
+        if let Ok(modified) = fmeta.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                header.set_mtime(dur.as_secs());
+            }
+        }
+    }
+    header.set_cksum();
+    tar.append_data(&mut header, dst, file)
+        .with_context(|| format!("archive file {}", display_path.display()))?;
+    Ok(())
+}
+
+/// Append a directory header from verified metadata without calling `tar::Builder::append_dir`
+/// on an untrusted pathname.
+fn append_dir_header_from_meta<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    dst: &Path,
+    display_path: &Path,
+    mode: u32,
+    mtime: u64,
+) -> anyhow::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(mode);
+    header.set_mtime(mtime);
+    header.set_cksum();
+    tar.append_data(&mut header, dst, io::empty())
+        .with_context(|| format!("archive dir {}", display_path.display()))?;
+    Ok(())
 }
 
 fn build_upload_tar_gz(
@@ -1522,6 +1600,11 @@ fn append_workspace_dir<W: io::Write>(
 ) -> anyhow::Result<()> {
     let canonical_root = std::fs::canonicalize(src_dir)
         .with_context(|| format!("canonicalize workspace root {}", src_dir.display()))?;
+    #[cfg(unix)]
+    let root_fd = open_dir_nofollow(src_dir)?;
+    #[cfg(windows)]
+    guest_sandbox_win32::verify_non_reparse_dir(src_dir)
+        .with_context(|| format!("verify workspace root {}", src_dir.display()))?;
 
     let mut builder = ignore::WalkBuilder::new(src_dir);
     builder
@@ -1578,34 +1661,143 @@ fn append_workspace_dir<W: io::Write>(
             continue;
         }
         let dst = dst_prefix.join(rel);
-        if file_type.is_dir() {
-            tar.append_dir(&dst, path)
-                .with_context(|| format!("archive dir {}", path.display()))?;
-        } else if file_type.is_file() {
-            tar.append_path_with_name(path, &dst)
-                .with_context(|| format!("archive file {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            if file_type.is_dir() {
+                match open_rel_dir_nofollow_unix(&root_fd, rel) {
+                    Ok(Some(dir_fd)) => {
+                        let st = rustix::fs::fstat(&dir_fd)
+                            .map_err(io::Error::from)
+                            .with_context(|| format!("fstat dir {}", path.display()))?;
+                        #[allow(clippy::useless_conversion)]
+                        let mode = u32::from(st.st_mode) & 0o7777;
+                        let mtime = u64::try_from(st.st_mtime).unwrap_or(0);
+                        append_dir_header_from_meta(tar, &dst, path, mode, mtime)?;
+                    }
+                    Ok(None) => {
+                        skipped_symlinks.push(format!("{} (symlink)", rel.display()));
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("open dir {}", path.display()));
+                    }
+                }
+            } else if file_type.is_file() {
+                match open_rel_file_nofollow_unix(&root_fd, rel) {
+                    Ok(Some(mut file)) => {
+                        append_opened_regular_file(tar, &mut file, path, &dst)?;
+                    }
+                    Ok(None) => {
+                        skipped_symlinks.push(format!("{} (symlink)", rel.display()));
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("open file {}", path.display()));
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if file_type.is_dir() {
+                if !verify_dir_no_reparse_non_unix(path) {
+                    skipped_symlinks.push(format!("{} (symlink)", rel.display()));
+                    continue;
+                }
+                append_dir_header_from_meta(tar, &dst, path, 0o755, 0)?;
+            } else if file_type.is_file() {
+                match open_file_nofollow(path) {
+                    Ok(mut file) => {
+                        append_opened_regular_file(tar, &mut file, path, &dst)?;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                        skipped_symlinks.push(format!("{} (symlink)", rel.display()));
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("open file {}", path.display()));
+                    }
+                }
+            }
         }
     }
 
     if include_git {
-        let git_dir = src_dir.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&git_dir) {
-            if meta.is_dir() {
-                let git_dst = dst_prefix.join(".git");
-                tar.append_dir(&git_dst, &git_dir)
-                    .with_context(|| format!("archive dir {}", git_dir.display()))?;
-                append_git_dir_skipping_symlinks(
-                    tar,
-                    &git_dir,
-                    &git_dst,
-                    Path::new(""),
-                    &canonical_root,
-                    &mut skipped_symlinks,
-                )?;
-            } else if meta.is_file() {
-                // Git worktree `.git` file (points to host gitdir outside the workspace).
-                // Skip rather than copying a broken host path into the guest.
-                skipped_symlinks.push(".git (worktree gitfile)".to_owned());
+        #[cfg(unix)]
+        {
+            let git_cstr = std::ffi::CString::new(".git").expect("static cstr");
+            if let Ok(st) = rustix::fs::statat(
+                &root_fd,
+                git_cstr.as_c_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                let ft = rustix::fs::FileType::from_raw_mode(st.st_mode);
+                if ft == rustix::fs::FileType::Directory {
+                    let git_dir = src_dir.join(".git");
+                    match rustix::fs::openat(
+                        &root_fd,
+                        git_cstr.as_c_str(),
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::DIRECTORY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    ) {
+                        Ok(git_fd) => {
+                            let git_dst = dst_prefix.join(".git");
+                            let git_stat = rustix::fs::fstat(&git_fd)
+                                .map_err(io::Error::from)
+                                .with_context(|| format!("fstat dir {}", git_dir.display()))?;
+                            #[allow(clippy::useless_conversion)]
+                            let mode = u32::from(git_stat.st_mode) & 0o7777;
+                            let mtime = u64::try_from(git_stat.st_mtime).unwrap_or(0);
+                            append_dir_header_from_meta(tar, &git_dst, &git_dir, mode, mtime)?;
+                            append_git_dir_skipping_symlinks_unix(
+                                tar,
+                                &git_fd,
+                                &git_dir,
+                                &git_dst,
+                                Path::new(""),
+                                &canonical_root,
+                                &mut skipped_symlinks,
+                            )?;
+                        }
+                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                            skipped_symlinks.push(".git (symlink)".to_owned());
+                        }
+                        Err(err) => {
+                            return Err(io::Error::from(err))
+                                .with_context(|| format!("open dir {}", git_dir.display()));
+                        }
+                    }
+                } else if ft == rustix::fs::FileType::RegularFile {
+                    // Git worktree `.git` file (points to host gitdir outside the workspace).
+                    // Skip rather than copying a broken host path into the guest.
+                    skipped_symlinks.push(".git (worktree gitfile)".to_owned());
+                } else if ft == rustix::fs::FileType::Symlink {
+                    skipped_symlinks.push(".git (symlink)".to_owned());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let git_dir = src_dir.join(".git");
+            if let Ok(meta) = std::fs::symlink_metadata(&git_dir) {
+                if meta.file_type().is_symlink() {
+                    skipped_symlinks.push(".git (symlink)".to_owned());
+                } else if meta.is_dir() && verify_dir_no_reparse_non_unix(&git_dir) {
+                    let git_dst = dst_prefix.join(".git");
+                    append_dir_header_from_meta(tar, &git_dst, &git_dir, 0o755, 0)?;
+                    append_git_dir_skipping_symlinks_non_unix(
+                        tar,
+                        &git_dir,
+                        &git_dst,
+                        Path::new(""),
+                        &canonical_root,
+                        &mut skipped_symlinks,
+                    )?;
+                } else if meta.is_file() {
+                    // Git worktree `.git` file (points to host gitdir outside the workspace).
+                    // Skip rather than copying a broken host path into the guest.
+                    skipped_symlinks.push(".git (worktree gitfile)".to_owned());
+                }
             }
         }
     }
@@ -1634,7 +1826,247 @@ fn append_workspace_dir<W: io::Write>(
     Ok(())
 }
 
-fn append_git_dir_skipping_symlinks<W: io::Write>(
+#[cfg(unix)]
+fn open_rel_dir_nofollow_unix(
+    root_fd: &rustix::fd::OwnedFd,
+    rel_path: &Path,
+) -> io::Result<Option<rustix::fd::OwnedFd>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let mut cur = rustix::io::fcntl_dupfd_cloexec(root_fd, 0).map_err(io::Error::from)?;
+    for comp in rel_path.components() {
+        let Component::Normal(seg) = comp else {
+            return Ok(None);
+        };
+        let c_seg = CString::new(seg.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component"))?;
+        match rustix::fs::openat(
+            &cur,
+            c_seg.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next) => cur = next,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR | rustix::io::Errno::NOENT) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Ok(Some(cur))
+}
+
+#[cfg(unix)]
+fn open_rel_file_nofollow_unix(
+    root_fd: &rustix::fd::OwnedFd,
+    rel_path: &Path,
+) -> io::Result<Option<std::fs::File>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(file_name) = rel_path.file_name() else {
+        return Ok(None);
+    };
+    let parent_fd = match rel_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let Some(fd) = open_rel_dir_nofollow_unix(root_fd, parent)? else {
+                return Ok(None);
+            };
+            fd
+        }
+        _ => rustix::io::fcntl_dupfd_cloexec(root_fd, 0).map_err(io::Error::from)?,
+    };
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in filename"))?;
+    match rustix::fs::openat(
+        &parent_fd,
+        c_name.as_c_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = std::fs::File::from(fd);
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Ok(None);
+            }
+            Ok(Some(file))
+        }
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOENT | rustix::io::Errno::ISDIR) => {
+            Ok(None)
+        }
+        Err(err) => Err(io::Error::from(err)),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn append_git_dir_skipping_symlinks_unix<W: io::Write>(
+    tar: &mut tar::Builder<W>,
+    dir_fd: &rustix::fd::OwnedFd,
+    display_dir: &Path,
+    dst_prefix: &Path,
+    git_rel_prefix: &Path,
+    canonical_root: &Path,
+    skipped_symlinks: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    use io::Read as _;
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dup_fd = rustix::io::fcntl_dupfd_cloexec(dir_fd, 0)
+        .map_err(io::Error::from)
+        .with_context(|| format!("dup directory fd {}", display_dir.display()))?;
+    let mut dir = Dir::new(dup_fd)
+        .map_err(io::Error::from)
+        .with_context(|| format!("read directory {}", display_dir.display()))?;
+
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let entry = entry
+            .map_err(io::Error::from)
+            .with_context(|| format!("read entry in {}", display_dir.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    drop(dir);
+
+    for c_name in names {
+        let file_name = OsStr::from_bytes(c_name.as_bytes());
+        let child_display = display_dir.join(file_name);
+        let child_dst = dst_prefix.join(file_name);
+        let child_git_rel = git_rel_prefix.join(file_name);
+
+        let st = match rustix::fs::statat(dir_fd, &c_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => {
+                return Err(io::Error::from(err))
+                    .with_context(|| format!("stat entry {}", child_display.display()));
+            }
+        };
+        let file_type = FileType::from_raw_mode(st.st_mode);
+        if file_type == FileType::Symlink {
+            let reason = match std::fs::canonicalize(&child_display) {
+                Ok(target) if !target.starts_with(canonical_root) => {
+                    format!("{} (points outside workspace)", child_display.display())
+                }
+                _ => format!("{} (symlink)", child_display.display()),
+            };
+            skipped_symlinks.push(reason);
+        } else if file_type == FileType::Directory {
+            let child_fd = match rustix::fs::openat(
+                dir_fd,
+                &c_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    skipped_symlinks.push(format!("{} (symlink)", child_display.display()));
+                    continue;
+                }
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("open directory {}", child_display.display()));
+                }
+            };
+            let dir_stat = rustix::fs::fstat(&child_fd)
+                .map_err(io::Error::from)
+                .with_context(|| format!("fstat dir {}", child_display.display()))?;
+            #[allow(clippy::useless_conversion)]
+            let dir_mode = u32::from(dir_stat.st_mode) & 0o7777;
+            let dir_mtime = u64::try_from(dir_stat.st_mtime).unwrap_or(0);
+            append_dir_header_from_meta(tar, &child_dst, &child_display, dir_mode, dir_mtime)?;
+            append_git_dir_skipping_symlinks_unix(
+                tar,
+                &child_fd,
+                &child_display,
+                &child_dst,
+                &child_git_rel,
+                canonical_root,
+                skipped_symlinks,
+            )?;
+        } else if file_type == FileType::RegularFile {
+            // Skip files inside `.git/` that can carry host credentials or worktree-local
+            // host paths (`config.worktree`, `FETCH_HEAD`), and allowlist-sanitize every
+            // `.git/config` (including worktree/submodule configs) so host auth headers,
+            // credential helpers, and userinfo-bearing remote URLs never enter guests.
+            if file_name == "config.worktree" || file_name == "FETCH_HEAD" {
+                continue;
+            }
+            let child_fd = match rustix::fs::openat(
+                dir_fd,
+                &c_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => {
+                    skipped_symlinks.push(format!("{} (symlink)", child_display.display()));
+                    continue;
+                }
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(err) => {
+                    return Err(io::Error::from(err))
+                        .with_context(|| format!("open file {}", child_display.display()));
+                }
+            };
+            let mut file = std::fs::File::from(child_fd);
+            let fmeta = file
+                .metadata()
+                .with_context(|| format!("fstat file {}", child_display.display()))?;
+            if !fmeta.is_file() {
+                skipped_symlinks.push(format!("{} (non-regular)", child_display.display()));
+                continue;
+            }
+            let is_git_config = file_name == "config"
+                && (child_git_rel == Path::new("config")
+                    || child_git_rel.starts_with(Path::new("modules"))
+                    || child_git_rel.starts_with(Path::new("worktrees")));
+            if is_git_config {
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)
+                    .with_context(|| format!("read git config {}", child_display.display()))?;
+                let sanitized = sanitize_git_config(&raw);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(sanitized.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, &child_dst, sanitized.as_bytes())
+                    .with_context(|| format!("archive sanitized {}", child_display.display()))?;
+            } else {
+                append_opened_regular_file(tar, &mut file, &child_display, &child_dst)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_dir_no_reparse_non_unix(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        guest_sandbox_win32::verify_non_reparse_dir(path).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+    }
+}
+
+#[cfg(not(unix))]
+fn append_git_dir_skipping_symlinks_non_unix<W: io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     dst_prefix: &Path,
@@ -1642,6 +2074,7 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
     canonical_root: &Path,
     skipped_symlinks: &mut Vec<String>,
 ) -> anyhow::Result<()> {
+    use io::Read as _;
     for entry in std::fs::read_dir(src_dir)
         .with_context(|| format!("read directory {}", src_dir.display()))?
     {
@@ -1664,9 +2097,12 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
         let child_dst = dst_prefix.join(&file_name);
         let child_git_rel = git_rel_prefix.join(&file_name);
         if file_type.is_dir() {
-            tar.append_dir(&child_dst, &child_src)
-                .with_context(|| format!("archive dir {}", child_src.display()))?;
-            append_git_dir_skipping_symlinks(
+            if !verify_dir_no_reparse_non_unix(&child_src) {
+                skipped_symlinks.push(format!("{} (symlink)", child_src.display()));
+                continue;
+            }
+            append_dir_header_from_meta(tar, &child_dst, &child_src, 0o755, 0)?;
+            append_git_dir_skipping_symlinks_non_unix(
                 tar,
                 &child_src,
                 &child_dst,
@@ -1675,19 +2111,26 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 skipped_symlinks,
             )?;
         } else if file_type.is_file() {
-            // Skip files inside `.git/` that can carry host credentials or worktree-local
-            // host paths (`config.worktree`, `FETCH_HEAD`), and allowlist-sanitize every
-            // `.git/config` (including worktree/submodule configs) so host auth headers,
-            // credential helpers, and userinfo-bearing remote URLs never enter guests.
             if file_name == "config.worktree" || file_name == "FETCH_HEAD" {
                 continue;
             }
+            let mut file = match open_file_nofollow(&child_src) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    skipped_symlinks.push(format!("{} (symlink)", child_src.display()));
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("open file {}", child_src.display()));
+                }
+            };
             let is_git_config = file_name == "config"
                 && (child_git_rel == Path::new("config")
                     || child_git_rel.starts_with(Path::new("modules"))
                     || child_git_rel.starts_with(Path::new("worktrees")));
             if is_git_config {
-                let raw = std::fs::read_to_string(&child_src)
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)
                     .with_context(|| format!("read git config {}", child_src.display()))?;
                 let sanitized = sanitize_git_config(&raw);
                 let mut header = tar::Header::new_gnu();
@@ -1697,8 +2140,7 @@ fn append_git_dir_skipping_symlinks<W: io::Write>(
                 tar.append_data(&mut header, &child_dst, sanitized.as_bytes())
                     .with_context(|| format!("archive sanitized {}", child_src.display()))?;
             } else {
-                tar.append_path_with_name(&child_src, &child_dst)
-                    .with_context(|| format!("archive file {}", child_src.display()))?;
+                append_opened_regular_file(tar, &mut file, &child_src, &child_dst)?;
             }
         }
     }
@@ -1863,6 +2305,12 @@ fn append_dir_no_symlinks<W: io::Write>(
     }
     #[cfg(not(unix))]
     {
+        if !verify_dir_no_reparse_non_unix(src_dir) {
+            bail!(
+                "refusing to upload symlink {}: pass a regular file or directory",
+                src_dir.display()
+            );
+        }
         for entry in std::fs::read_dir(src_dir)
             .with_context(|| format!("read directory {}", src_dir.display()))?
         {
@@ -1881,12 +2329,29 @@ fn append_dir_no_symlinks<W: io::Write>(
             let child_src = entry.path();
             let child_dst = dst_prefix.join(&file_name);
             if file_type.is_dir() {
-                tar.append_dir(&child_dst, &child_src)
-                    .with_context(|| format!("archive dir {}", child_src.display()))?;
+                if !verify_dir_no_reparse_non_unix(&child_src) {
+                    bail!(
+                        "refusing to upload symlink {} inside {}",
+                        child_src.display(),
+                        src_dir.display()
+                    );
+                }
+                append_dir_header_from_meta(tar, &child_dst, &child_src, 0o755, 0)?;
                 append_dir_no_symlinks(tar, &child_src, &child_dst)?;
             } else if file_type.is_file() {
-                tar.append_path_with_name(&child_src, &child_dst)
-                    .with_context(|| format!("archive file {}", child_src.display()))?;
+                let mut file = open_file_nofollow(&child_src).map_err(|err| {
+                    if err.kind() == io::ErrorKind::InvalidInput {
+                        anyhow::anyhow!(
+                            "refusing to upload symlink {} inside {}",
+                            child_src.display(),
+                            src_dir.display()
+                        )
+                    } else {
+                        anyhow::Error::from(err)
+                            .context(format!("open file {}", child_src.display()))
+                    }
+                })?;
+                append_opened_regular_file(tar, &mut file, &child_src, &child_dst)?;
             }
         }
         Ok(())
@@ -2548,6 +3013,47 @@ mod tests {
         assert!(
             err.to_string().contains("refusing to upload symlink"),
             "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_copy_uses_nofollow_and_skips_git_dir_and_config_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join(".git/config")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".git/leak_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("src/leak.txt")).unwrap();
+
+        let gz = build_upload_tar_gz(
+            &repo,
+            "/vercel/sandbox",
+            UploadWalkOptions {
+                workspace_copy: true,
+                include_git: true,
+            },
+        )
+        .unwrap();
+        let paths = extract_tar_gz_paths(&gz);
+        assert!(paths.contains("vercel/sandbox/src/app.rs"), "{paths:?}");
+        assert!(paths.contains("vercel/sandbox/.git/HEAD"), "{paths:?}");
+        assert!(
+            !paths.contains("vercel/sandbox/.git/config"),
+            "symlinked .git/config must be skipped: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("leak_dir")
+                || p.contains("secret.txt")
+                || p.contains("leak.txt")),
+            "symlinked targets must never enter workspace tar: {paths:?}"
         );
     }
 }

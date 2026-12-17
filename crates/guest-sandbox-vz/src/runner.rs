@@ -1,12 +1,15 @@
 //! Supervision and JSON-lines protocol client for the first-party
 //! `tools/guest-sandbox-vz` Swift runner.
 
-use guest_sandbox_core::{runtime::retry_interrupted_io, SandboxError, SandboxResult};
+use guest_sandbox_core::{
+    runtime::{open_log_file_nofollow_truncate, retry_interrupted_io},
+    SandboxError, SandboxResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
@@ -23,7 +26,7 @@ use command_fds::{CommandFdExt, FdMapping};
 use std::{
     os::{
         fd::{OwnedFd, RawFd},
-        unix::{fs::OpenOptionsExt, net::UnixStream, process::ExitStatusExt},
+        unix::{net::UnixStream, process::ExitStatusExt},
     },
     sync::Weak,
 };
@@ -385,26 +388,21 @@ impl VzRunnerSession {
             if let Some(parent) = log_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if let Ok(meta) = fs::symlink_metadata(log_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(SandboxError::invalid_request(format!(
+            let file = open_log_file_nofollow_truncate(log_path).map_err(|error| {
+                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    SandboxError::invalid_request(format!(
                         "refusing to write vz runner log through symlink {}",
                         log_path.display()
-                    )));
-                }
-            }
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(log_path)
-                .map_err(|error| {
+                    ))
+                } else if error.kind() == std::io::ErrorKind::InvalidInput {
+                    SandboxError::invalid_request(error.to_string())
+                } else {
                     SandboxError::provider(format!(
                         "failed to create vz runner log {}: {error}",
                         log_path.display()
                     ))
-                })?;
+                }
+            })?;
             command.stderr(Stdio::from(file));
         } else {
             command.stderr(Stdio::null());
@@ -1019,5 +1017,21 @@ done"#,
                 signal: None,
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_refuses_symlink_runner_log_without_truncating_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_fake_runner(dir.path(), "exit 0");
+        let target = dir.path().join("victim.txt");
+        fs::write(&target, b"preserve-me").unwrap();
+        let log_link = dir.path().join("vz-runner.log");
+        std::os::unix::fs::symlink(&target, &log_link).unwrap();
+
+        let err = VzRunnerSession::spawn(&script, None, Some(&log_link)).unwrap_err();
+        assert_eq!(err.code(), SandboxErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"preserve-me");
     }
 }

@@ -23,12 +23,9 @@ use guest_sandbox_core::{
 use serde_json::{json, Value};
 use std::{
     any::Any,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        net::UnixStream,
-    },
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{mpsc, Arc, Mutex},
@@ -194,27 +191,23 @@ pub(crate) struct BoundedConsoleSink {
 
 impl BoundedConsoleSink {
     pub(crate) fn create(path: &Path, limit: u64) -> SandboxResult<Self> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(SandboxError::invalid_request(format!(
-                    "refusing to write console log over symlink {}",
-                    path.display()
-                )));
-            }
-            Ok(_) | Err(_) => {}
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| {
-                SandboxError::provider(format!(
-                    "failed opening console log {}: {error}",
-                    path.display()
-                ))
-            })?;
+        let file = guest_sandbox_core::runtime::open_log_file_nofollow_truncate(path).map_err(
+            |error| {
+                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    SandboxError::invalid_request(format!(
+                        "refusing to write console log over symlink {}",
+                        path.display()
+                    ))
+                } else if error.kind() == io::ErrorKind::InvalidInput {
+                    SandboxError::invalid_request(error.to_string())
+                } else {
+                    SandboxError::provider(format!(
+                        "failed opening console log {}: {error}",
+                        path.display()
+                    ))
+                }
+            },
+        )?;
         Ok(Self {
             file,
             written: 0,
@@ -267,12 +260,13 @@ pub(crate) fn read_bounded_console_log(path: &Path, max_bytes: u64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Format the last 40 lines of a console log for error messages.
+/// Format the last 40 lines of a console log for error messages, escaping
+/// guest-controlled terminal escape sequences.
 #[must_use]
 pub(crate) fn format_console_tail(console_text: &str) -> String {
     let lines: Vec<&str> = console_text.lines().collect();
     let start = lines.len().saturating_sub(40);
-    let tail = lines[start..].join("\n");
+    let tail = guest_sandbox_core::runtime::escape_console_text(&lines[start..].join("\n"));
     if tail.is_empty() {
         "guest console log was empty".to_string()
     } else {
@@ -1595,6 +1589,32 @@ mod tests {
             fs::metadata(&log).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn bounded_console_sink_rejects_symlink_without_truncating_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("victim.txt");
+        fs::write(&target, b"keep-intact").unwrap();
+        let link = dir.path().join("console.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = BoundedConsoleSink::create(&link, 128).unwrap_err();
+        assert_eq!(
+            err.code(),
+            guest_sandbox_core::SandboxErrorCode::InvalidRequest
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep-intact");
+    }
+
+    #[test]
+    fn firecracker_format_console_tail_escapes_control_sequences() {
+        let raw = "kernel\r\n\x1b[2J\x1b]0;title\x07ok";
+        let formatted = format_console_tail(raw);
+        assert!(!formatted.contains('\x1b'), "{formatted:?}");
+        assert!(!formatted.contains('\x07'), "{formatted:?}");
+        assert!(!formatted.contains('\r'), "{formatted:?}");
+        assert!(formatted.contains("kernel\n"), "{formatted:?}");
     }
 
     #[test]

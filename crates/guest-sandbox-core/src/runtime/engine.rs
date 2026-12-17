@@ -1183,6 +1183,19 @@ impl ManagedSandboxProvider {
         Ok(())
     }
 
+    fn protected_runtime_paths(&self) -> Vec<std::path::PathBuf> {
+        let mut paths = vec![
+            self.config.root_dir.clone(),
+            crate::runtime::default_cache_root_dir(),
+        ];
+        if let Some(parent) = self.config.base_image_path.parent() {
+            if !parent.as_os_str().is_empty() && parent != std::env::temp_dir() {
+                paths.push(parent.to_path_buf());
+            }
+        }
+        paths
+    }
+
     fn validate_host_mounts(
         &self,
         mounts: &[HostMountSpec],
@@ -1201,7 +1214,12 @@ impl ManagedSandboxProvider {
                 "persistent_processes_with_mounts: opt-in host directory mounts cannot be combined with `persistent: \"processes\"` because Apple Virtualization.framework forbids live VM memory save/restore with VirtioFS shares attached",
             ));
         }
-        validate_host_mount_specs(mounts)
+        let validated = validate_host_mount_specs(mounts)?;
+        let protected = self.protected_runtime_paths();
+        let protected_refs: Vec<&std::path::Path> =
+            protected.iter().map(PathBuf::as_path).collect();
+        crate::reject_host_mounts_overlapping_paths(&validated, &protected_refs)?;
+        Ok(validated)
     }
 
     fn revalidate_persisted_host_mounts(
@@ -1222,7 +1240,12 @@ impl ManagedSandboxProvider {
                 "persistent_processes_with_mounts: opt-in host directory mounts cannot be combined with `persistent: \"processes\"` because Apple Virtualization.framework forbids live VM memory save/restore with VirtioFS shares attached",
             ));
         }
-        crate::revalidate_persisted_host_mount_specs(mounts)
+        let validated = crate::revalidate_persisted_host_mount_specs(mounts)?;
+        let protected = self.protected_runtime_paths();
+        let protected_refs: Vec<&std::path::Path> =
+            protected.iter().map(PathBuf::as_path).collect();
+        crate::reject_host_mounts_overlapping_paths(&validated, &protected_refs)?;
+        Ok(validated)
     }
 
     fn attach_disk(&self, sandbox_id: SandboxId, disk: &DiskHandle) -> SandboxResult<()> {
