@@ -5,7 +5,6 @@ import { GeistSans } from "geist/font/sans";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import type { ReactNode } from "react";
-import { FloatingAskAI } from "@/components/floating-ask-ai";
 import { DocsProvider } from "@/components/geistdocs/provider";
 import { config } from "@/lib/geistdocs/config";
 import { metadata as pageMetadata, project, siteUrl } from "@/lib/site";
@@ -40,7 +39,6 @@ export default async function Layout({
           <Navbar config={config} />
           {children}
           <Footer />
-          <FloatingAskAI />
         </DocsProvider>
       </body>
     </html>
