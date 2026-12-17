@@ -38,12 +38,15 @@ pub use egress_trust::{
     egress_ca_keypair_path, validate_persisted_egress_ca_file, EgressTrustPaths,
 };
 pub use engine::ManagedSandboxProvider;
+#[cfg(unix)]
+pub use host::open_log_file_nofollow_truncate;
 pub use host::{
     canonicalize_normalized, default_base_image_path, default_cache_root_dir, default_images_dir,
     default_initrd_filename, default_initrd_path, default_kernel_filename, default_kernel_path,
-    default_runtime_dir, default_sandboxes_dir, host_native_architecture, rename_atomic,
-    validate_ext4_disk_image, DEFAULT_BASE_IMAGE_FILENAME, DEFAULT_VZ_RUNNER_FILENAME,
-    ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_ROOT_DIR, ENV_VMM_BINARY, ENV_VZ_RUNNER,
+    default_runtime_dir, default_sandboxes_dir, escape_console_text, host_native_architecture,
+    rename_atomic, validate_ext4_disk_image, DEFAULT_BASE_IMAGE_FILENAME,
+    DEFAULT_VZ_RUNNER_FILENAME, ENV_BASE_IMAGE, ENV_INITRD, ENV_KERNEL, ENV_ROOT_DIR,
+    ENV_VMM_BINARY, ENV_VZ_RUNNER,
 };
 pub use local_socket::{
     LocalListener, LocalStream, OwnedReadHalf, OwnedWriteHalf, StdLocalListener,

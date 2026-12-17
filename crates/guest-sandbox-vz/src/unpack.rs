@@ -545,7 +545,7 @@ fn parse_unpack_console_result(console_text: &str) -> Result<GuestUnpackResult, 
 fn format_console_tail(console_text: &str) -> String {
     let lines: Vec<&str> = console_text.lines().collect();
     let start = lines.len().saturating_sub(40);
-    let tail = lines[start..].join("\n");
+    let tail = guest_sandbox_core::runtime::escape_console_text(&lines[start..].join("\n"));
     if tail.is_empty() {
         "guest console log was empty".to_string()
     } else {
@@ -749,5 +749,16 @@ for raw in sys.stdin:
             compute_unpack_disk_size_mib(u64::MAX),
             MAX_AUTO_UNPACK_DISK_SIZE_MIB
         );
+    }
+
+    #[test]
+    fn format_console_tail_escapes_terminal_control_sequences() {
+        let raw = "boot ok\r\n\x1b]52;c;dGVzdA==\x07\x1b[2Jspoofed\nnext\tline";
+        let formatted = format_console_tail(raw);
+        assert!(!formatted.contains('\x1b'), "{formatted:?}");
+        assert!(!formatted.contains('\x07'), "{formatted:?}");
+        assert!(!formatted.contains('\r'), "{formatted:?}");
+        assert!(formatted.contains("boot ok\n"), "{formatted:?}");
+        assert!(formatted.contains("next\tline"), "{formatted:?}");
     }
 }

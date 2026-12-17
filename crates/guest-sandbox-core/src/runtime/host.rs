@@ -152,6 +152,81 @@ pub fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Escape terminal control characters from untrusted guest or log text so ANSI/OSC
+/// escape sequences cannot alter or spoof host terminal output, while preserving
+/// newlines and horizontal tabs for readable multi-line diagnostics.
+#[must_use]
+pub fn escape_console_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if ch == '\r' {
+            // Strip CR so CRLF serial output renders cleanly without cursor-overwrite tricks.
+        } else if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Open (or create) a private host log file (`0o600`) relative to a verified parent
+/// directory descriptor with `O_NOFOLLOW` and post-open `fstat` regular-file verification,
+/// truncating only after confirming the opened handle is a regular file.
+#[cfg(unix)]
+pub fn open_log_file_nofollow_truncate(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{fstat, ftruncate, open, openat, FileType, Mode, OFlags};
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStrExt;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("log path {} has no filename", path.display()),
+        )
+    })?;
+    let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("log path {} contains interior NUL", path.display()),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(Error::from)?;
+
+    // Open WITHOUT O_TRUNC so a non-regular file or unexpected entry cannot be truncated
+    // before we validate the opened descriptor with `fstat`.
+    let file_fd = openat(
+        &dir_fd,
+        c_name.as_c_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(Error::from)?;
+    let st = fstat(&file_fd).map_err(Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to write non-regular log file {}", path.display()),
+        ));
+    }
+    ftruncate(&file_fd, 0).map_err(Error::from)?;
+    Ok(File::from(file_fd))
+}
+
 /// Validate that `path` is a raw ext4 filesystem image (not a legacy UEFI/GPT
 /// or MBR partitioned disk image).
 ///

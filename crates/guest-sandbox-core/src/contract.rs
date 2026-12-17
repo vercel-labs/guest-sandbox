@@ -796,6 +796,33 @@ pub fn check_cross_sandbox_host_mount_overlaps(
     Ok(())
 }
 
+/// Reject any host mount that overlaps with a protected host runtime/state directory
+/// (such as the daemon's sandbox `root_dir`, cache root, or images directory) so a guest
+/// can never mount daemon-owned VM disks, manifests, CA keys, or runner logs.
+pub fn reject_host_mounts_overlapping_paths(
+    mounts: &[HostMountSpec],
+    protected_paths: &[&Path],
+) -> SandboxResult<()> {
+    for mount in mounts {
+        let mount_path = Path::new(&mount.host_path);
+        for protected in protected_paths {
+            if protected.as_os_str().is_empty() {
+                continue;
+            }
+            let resolved_protected =
+                std::fs::canonicalize(protected).unwrap_or_else(|_| protected.to_path_buf());
+            if host_paths_overlap(mount_path, &resolved_protected) {
+                return Err(SandboxError::invalid_request(format!(
+                    "mount hostPath {:?} overlaps with protected guest-sandbox runtime directory {:?}",
+                    mount.host_path,
+                    resolved_protected.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn host_paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }

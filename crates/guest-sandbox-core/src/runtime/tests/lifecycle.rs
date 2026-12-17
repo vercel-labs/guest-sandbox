@@ -2772,5 +2772,29 @@ async fn host_mounts_enforce_feature_flag_assign_tags_and_reattach_on_resume() {
     assert_eq!(agent.mounted.lock().unwrap().len(), 2);
 
     let _ = provider.delete_sandbox(created.id).await;
+
+    // 4. Reject mounting the provider's own runtime root directory (or a subdirectory of it).
+    let runtime_mount_err = provider
+        .create_sandbox(CreateSandboxRequest {
+            local_mounts: vec![crate::HostMountSpec {
+                host_path: root.display().to_string(),
+                guest_path: "/mnt/runtime".to_string(),
+                read_only: false,
+            }],
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        runtime_mount_err.code(),
+        crate::SandboxErrorCode::InvalidRequest
+    );
+    assert!(
+        runtime_mount_err
+            .to_string()
+            .contains("protected guest-sandbox runtime directory"),
+        "{runtime_mount_err}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

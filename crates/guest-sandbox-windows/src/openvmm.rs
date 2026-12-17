@@ -236,7 +236,8 @@ pub(crate) fn format_log_tail(label: &str, contents: &str) -> String {
     }
     let lines: Vec<&str> = trimmed.lines().collect();
     let start = lines.len().saturating_sub(25);
-    format!("{label} tail:\n{}", lines[start..].join("\n"))
+    let escaped = guest_sandbox_core::runtime::escape_console_text(&lines[start..].join("\n"));
+    format!("{label} tail:\n{escaped}")
 }
 
 #[cfg(windows)]
@@ -638,5 +639,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SandboxError::InvalidRequest { .. }));
+    }
+
+    #[test]
+    fn format_log_tail_escapes_guest_serial_control_sequences() {
+        let raw = "line1\r\n\x1b]52;c;dGVzdA==\x07\x1b[31mred\x1b[0m\nline2\tok";
+        let formatted = format_log_tail("console.log", raw);
+        assert!(!formatted.contains('\x1b'), "{formatted:?}");
+        assert!(!formatted.contains('\x07'), "{formatted:?}");
+        assert!(!formatted.contains('\r'), "{formatted:?}");
+        assert!(formatted.contains("line1\n"), "{formatted:?}");
+        assert!(formatted.contains("line2\tok"), "{formatted:?}");
     }
 }
