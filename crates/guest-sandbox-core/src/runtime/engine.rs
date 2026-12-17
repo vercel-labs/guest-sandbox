@@ -1188,9 +1188,25 @@ impl ManagedSandboxProvider {
             self.config.root_dir.clone(),
             crate::runtime::default_cache_root_dir(),
         ];
-        if let Some(parent) = self.config.base_image_path.parent() {
-            if !parent.as_os_str().is_empty() && parent != std::env::temp_dir() {
-                paths.push(parent.to_path_buf());
+        if !self.config.base_image_path.as_os_str().is_empty() {
+            // Protect the base image file itself (both configured path and canonical
+            // symlink target) so even a base image placed directly in a temp directory
+            // or symlinked outside its parent cannot be exposed via a host mount.
+            paths.push(self.config.base_image_path.clone());
+            if let Ok(canonical) = std::fs::canonicalize(&self.config.base_image_path) {
+                paths.push(canonical);
+            }
+            if let Some(parent) = self.config.base_image_path.parent() {
+                let canonical_temp = std::fs::canonicalize(std::env::temp_dir())
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let canonical_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                if !parent.as_os_str().is_empty()
+                    && parent != std::env::temp_dir()
+                    && canonical_parent != canonical_temp
+                {
+                    paths.push(canonical_parent);
+                }
             }
         }
         paths
