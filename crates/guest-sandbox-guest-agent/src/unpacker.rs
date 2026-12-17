@@ -760,18 +760,6 @@ fn finalize_unpacked_root(
     Ok(result)
 }
 
-/// Apply a single OCI layer file using two-pass extraction per the OCI Image
-/// Spec: Pass 1 applies all whiteouts (`.wh..wh..opq` and `.wh.<name>`) against
-/// lower-layer contents, and Pass 2 extracts all non-whiteout entries.
-pub fn apply_layer_file(
-    layer_path: &Path,
-    compression: LayerCompression,
-    target_root: &Path,
-) -> Result<UnpackStats> {
-    let mut budget = UnpackBudget::default();
-    apply_layer_file_with_budget(layer_path, compression, target_root, &mut budget)
-}
-
 fn apply_layer_file_with_budget(
     layer_path: &Path,
     compression: LayerCompression,
