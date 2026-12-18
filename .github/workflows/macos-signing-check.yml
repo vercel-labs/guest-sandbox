@@ -1,0 +1,178 @@
+name: macOS signing check
+
+# Checks that this repository can Developer ID sign and Apple-notarize macOS arm64 executables using the secrets
+# configured on the Apple code signing (main-only) environment. It compiles, signs, and notarizes a throwaway
+# executable made on the runner and keeps nothing: no checkout, nothing from this repository runs, nothing is uploaded.
+# It prints whether the certificate is a Vercel Developer ID Application certificate and whether notarization succeeded,
+# and no credential material.
+#
+# Run it by hand from a ref the environment allows (main, or v* tags once allowed):
+#   gh workflow run macos-signing-check.yml --repo vercel-labs/guest-sandbox --ref main
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Sign and notarize a throwaway executable
+    runs-on: macos-15
+    timeout-minutes: 25
+    environment: Apple code signing (main-only)
+    permissions: {}
+    steps:
+      - name: Require the signing secrets
+        env:
+          APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in APPLE_CERT_DATA APPLE_CERT_PASSWORD APPLE_API_KEY; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::${var} is not set on the Apple code signing (main-only) environment"
+              missing+=("$var")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Install pinned rcodesign
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rcodesign_dir="$RUNNER_TEMP/rcodesign"
+          mkdir -p "$rcodesign_dir"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            -o "$rcodesign_dir/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-aarch64-apple-darwin.tar.gz"
+          echo "d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  $rcodesign_dir/rcodesign.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$rcodesign_dir/rcodesign.tar.gz" -C "$rcodesign_dir" --strip-components=1 apple-codesign-0.29.0-aarch64-apple-darwin/rcodesign
+          "$rcodesign_dir/rcodesign" --version
+
+      - name: Prepare credentials and inspect certificate
+        env:
+          APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          signing_dir="$RUNNER_TEMP/apple-signing"
+          rcodesign_bin="$RUNNER_TEMP/rcodesign/rcodesign"
+          mkdir -p "$signing_dir"
+
+          if ! printf '%s' "$APPLE_CERT_DATA" | tr -d '[:space:]' | /usr/bin/base64 --decode > "$signing_dir/developer-id.p12" 2>/dev/null || [ ! -s "$signing_dir/developer-id.p12" ]; then
+            echo "::error::APPLE_CERT_DATA is not valid non-empty base64"
+            exit 1
+          fi
+          printf '%s' "$APPLE_CERT_PASSWORD" > "$signing_dir/p12-password"
+
+          jq_check='type == "object" and (.key_id | type == "string" and length > 0) and (.issuer_id | type == "string" and length > 0) and (.private_key | type == "string" and length > 0)'
+          if printf '%s' "$APPLE_API_KEY" | jq -e "$jq_check" >/dev/null 2>&1; then
+            printf '%s' "$APPLE_API_KEY" > "$signing_dir/api-key.json"
+          elif ! printf '%s' "$APPLE_API_KEY" | tr -d '[:space:]' | /usr/bin/base64 --decode > "$signing_dir/api-key.json" 2>/dev/null || ! jq -e "$jq_check" "$signing_dir/api-key.json" >/dev/null 2>&1; then
+            echo "::error::APPLE_API_KEY is not rcodesign JSON with key_id, issuer_id, and private_key"
+            exit 1
+          fi
+
+          cert_info="$("$rcodesign_bin" analyze-certificate \
+            --p12-file "$signing_dir/developer-id.p12" \
+            --p12-password-file "$signing_dir/p12-password")"
+          profile_ok=no
+          team_ok=no
+          if grep -q "Guessed Certificate Profile:.*DeveloperIdApplication" <<< "$cert_info"; then
+            profile_ok=yes
+          fi
+          if grep -q "Team ID:.*JW6Y669B67" <<< "$cert_info"; then
+            team_ok=yes
+          fi
+          echo "Profile is Developer ID Application: $profile_ok"
+          echo "Team ID is JW6Y669B67: $team_ok"
+          if [ "$profile_ok" != "yes" ] || [ "$team_ok" != "yes" ]; then
+            echo "::error::certificate is not a Vercel (JW6Y669B67) Developer ID Application certificate"
+            exit 1
+          fi
+
+      - name: Make a throwaway arm64 executable
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/signing-check"
+          mkdir -p "$dir"
+          cat > "$dir/check.c" <<'EOF'
+          #include <stdio.h>
+          int main(void) {
+            puts("signing check");
+            return 0;
+          }
+          EOF
+          /usr/bin/cc -arch arm64 -O2 -o "$dir/check" "$dir/check.c"
+          if /usr/bin/codesign --verify --strict \
+            -R 'anchor apple generic and certificate leaf[subject.OU] = "JW6Y669B67"' \
+            "$dir/check" >/dev/null 2>&1; then
+            echo "::error::new executable unexpectedly passed Vercel Developer ID verification before signing"
+            exit 1
+          fi
+          echo "Made a throwaway arm64 executable"
+
+      - name: Sign and notarize it
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/signing-check/check"
+          signing_dir="$RUNNER_TEMP/apple-signing"
+          rcodesign_bin="$RUNNER_TEMP/rcodesign/rcodesign"
+          notary_zip="$RUNNER_TEMP/signing-check.zip"
+
+          "$rcodesign_bin" sign \
+            --for-notarization \
+            --binary-identifier com.vercel.guest-sandbox-signing-check \
+            --p12-file "$signing_dir/developer-id.p12" \
+            --p12-password-file "$signing_dir/p12-password" \
+            "$bin"
+
+          /usr/bin/codesign --verify --strict \
+            -R '=identifier "com.vercel.guest-sandbox-signing-check" and anchor apple generic and certificate leaf[subject.OU] = "JW6Y669B67"' \
+            "$bin"
+
+          /usr/bin/ditto -c -k --keepParent "$bin" "$notary_zip"
+          "$rcodesign_bin" notary-submit \
+            --api-key-file "$signing_dir/api-key.json" \
+            --wait \
+            --max-wait-seconds 1200 \
+            "$notary_zip"
+
+      - name: Check notarization
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/signing-check/check"
+          notarized=0
+          for attempt in $(seq 1 10); do
+            if /usr/bin/codesign --verify --strict --check-notarization -R '=notarized' --verbose "$bin"; then
+              notarized=1
+              break
+            fi
+            echo "Notarization ticket not yet visible (attempt ${attempt}/10); retrying in 15s..."
+            sleep 15
+          done
+          echo "Developer ID signed (team JW6Y669B67): yes"
+          echo "Notarized: $([ "$notarized" -eq 1 ] && echo yes || echo no)"
+          if [ "$notarized" -ne 1 ]; then
+            echo "::error::Apple notarization ticket was not published in time"
+            exit 1
+          fi
+
+      - name: Clean up temporary signing artifacts
+        if: always()
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/apple-signing" \
+            "$RUNNER_TEMP/rcodesign" \
+            "$RUNNER_TEMP/signing-check" \
+            "$RUNNER_TEMP/signing-check.zip"
