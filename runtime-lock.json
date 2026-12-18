@@ -66,16 +66,16 @@
       }
     },
     "openvmm": {
-      "reference": "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-openvmm-openvmm-v0.6.0-4e24d6ccc8fa3349",
+      "reference": "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-openvmm-openvmm-v0.6.0-152bb99ca5137db4",
       "version": "v0.6.0",
-      "build_key": "openvmm-v0.6.0-4e24d6ccc8fa3349",
+      "build_key": "openvmm-v0.6.0-152bb99ca5137db4",
       "binaries": {
         "windows-x86_64": {
           "file": "openvmm-windows-x86_64.exe.zst",
-          "compressed_sha256": "fdd7f84d938e5b99f8b57c0862e7b1e5a56dd10cf7e97177ad20d90fe79d744a",
-          "compressed_size": 5293516,
-          "uncompressed_sha256": "1a3ae9c240452ac7d84fbb248d8327429020b4a9dad546505ea76fd3c036b823",
-          "uncompressed_size": 19053056
+          "compressed_sha256": "f83966b3e9d6f2225290ebc1b780737473459e5281a5a5a3d9cdcf18917954f3",
+          "compressed_size": 5302990,
+          "uncompressed_sha256": "9202a66b457321335dc93b414679eb5e7efb7c3799b9cfe3bbce2483adfe2ced",
+          "uncompressed_size": 19068688
         }
       }
     }
