@@ -327,11 +327,13 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
           TAG: ${{ needs.plan.outputs.tag }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          release_args=()
+          release_args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA")
           if [[ "$VERSION" == *-* ]]; then
             release_args+=(--prerelease)
           fi
