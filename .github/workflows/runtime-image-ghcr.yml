@@ -1,13 +1,8 @@
-name: Node 24 runtime image GHCR publication
+name: Node 24 runtime image release publication
 
 on:
   workflow_dispatch:
     inputs:
-      oci_repository:
-        description: OCI repository without tag or digest
-        required: true
-        default: ghcr.io/vercel-labs/guest-sandbox/runtime-node24
-        type: string
       disk_size_gib:
         description: Sparse ext4 root disk size in GiB
         required: true
@@ -123,11 +118,12 @@ jobs:
           FILE_PATTERN: ${{ matrix.file_pattern }}
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
           DISK_SIZE_GIB: ${{ inputs.disk_size_gib }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           RECIPE_SHA256: ${{ needs.plan.outputs.recipe_sha256 }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          release_tag="runtime-node24-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
           sudo mkdir -p work/rootfs
           sudo tar --numeric-owner --same-owner -xpf work/rootfs.tar -C work/rootfs
 
@@ -138,7 +134,7 @@ jobs:
             --output source-dist \
             --source-notice-output work/SOURCE.txt \
             --build-key "$BUILD_KEY" \
-            --oci-repository "$OCI_REPOSITORY" \
+            --release-url "$release_download_url" \
             --recipe-sha256 "$RECIPE_SHA256" \
             --source-revision "$SOURCE_REVISION"
 
@@ -226,12 +222,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish OCI artifacts
+    name: Publish GitHub Release
     needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -274,8 +269,6 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Install ORAS
-        uses: oras-project/setup-oras@v1
       - name: Install verification tools
         run: |
           set -euo pipefail
@@ -297,26 +290,22 @@ jobs:
         with:
           name: runtime-node24-source-linux-x86_64
           path: source-x86_64
-      - name: Validate artifact authority
-        env:
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
-        run: |
-          set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/runtime-node24"
-          if [ "$OCI_REPOSITORY" != "$expected" ]; then
-            echo "::error::OCI repository must be $expected"
-            exit 1
-          fi
-          source_repository="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/runtime-node24-source"
-          echo "SOURCE_OCI_REPOSITORY=$source_repository" >> "$GITHUB_ENV"
       - name: Merge multi-arch Corresponding Source archives
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           RECIPE_SHA256: ${{ needs.plan.outputs.recipe_sha256 }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          release_tag="runtime-node24-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          release_page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
+          {
+            echo "RELEASE_TAG=${release_tag}"
+            echo "RELEASE_DOWNLOAD_URL=${release_download_url}"
+            echo "RELEASE_PAGE_URL=${release_page_url}"
+          } >> "$GITHUB_ENV"
+
           (cd source-arm64 && sha256sum -c SHA256SUMS)
           (cd source-x86_64 && sha256sum -c SHA256SUMS)
 
@@ -331,69 +320,14 @@ jobs:
             --x86-64-dir source-x86_64 \
             --output-dir source-dist \
             --build-key "$BUILD_KEY" \
-            --runtime-repository "$OCI_REPOSITORY" \
-            --source-repository "$SOURCE_OCI_REPOSITORY" \
+            --runtime-repository "$release_download_url" \
+            --source-repository "$release_download_url" \
             --recipe-sha256 "$RECIPE_SHA256" \
             --source-revision "$SOURCE_REVISION"
           (cd source-dist && sha256sum -c SHA256SUMS)
-      - name: Publish Corresponding Source OCI artifact
-        working-directory: source-dist
-        env:
-          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
-        run: |
-          set -euo pipefail
-          sha256sum -c SHA256SUMS
-          test "$(jq -er '.summary.missing_copyleft_srpms' MANIFEST.json)" = "0"
-          test "$(jq -er '.summary.missing_other_srpms' MANIFEST.json)" = "0"
-
-          node_tarball=$(jq -er '.nodejs.source_tarball' MANIFEST.json)
-          node_shasums=$(jq -er '.nodejs.shasums_file' MANIFEST.json)
-          test -f "$node_tarball"
-          test -f "$node_shasums"
-
-          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          source_reference="$SOURCE_OCI_REPOSITORY:$BUILD_KEY"
-          oras push "$source_reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.runtime-source.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.description=Complete Corresponding Source archive for multi-arch guest-sandbox runtime-node24 ($BUILD_KEY)" \
-            --annotation "com.vercel.guest-sandbox.build-key=$BUILD_KEY" \
-            "al2023-srpms.tar:application/vnd.vercel.guest-sandbox.runtime-source.srpms.v1+tar" \
-            "${node_tarball}:application/vnd.vercel.guest-sandbox.runtime-source.nodejs.v1+tar.xz" \
-            "${node_shasums}:application/vnd.vercel.guest-sandbox.runtime-source.shasums.v1+txt" \
-            "PACKAGES-arm64.tsv:application/vnd.vercel.guest-sandbox.runtime-source.packages.v1+tsv" \
-            "PACKAGES-x86_64.tsv:application/vnd.vercel.guest-sandbox.runtime-source.packages.v1+tsv" \
-            "LICENSES-arm64.txt:application/vnd.vercel.guest-sandbox.runtime-source.licenses.v1+txt" \
-            "LICENSES-x86_64.txt:application/vnd.vercel.guest-sandbox.runtime-source.licenses.v1+txt" \
-            "MANIFEST-arm64.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json" \
-            "MANIFEST-x86_64.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json" \
-            "SHA256SUMS:application/vnd.vercel.guest-sandbox.runtime-source.checksums.v1+txt" \
-            "MANIFEST.json:application/vnd.vercel.guest-sandbox.runtime-source.manifest.v1+json"
-          source_digest=$(oras manifest fetch --descriptor "$source_reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          {
-            echo "SOURCE_DIGEST=$source_digest"
-            echo "SOURCE_DIGEST_REFERENCE=$SOURCE_OCI_REPOSITORY@$source_digest"
-          } >> "$GITHUB_ENV"
-      - name: Pull and verify Corresponding Source OCI artifact
-        run: |
-          set -euo pipefail
-          mkdir verify-source
-          oras pull "$SOURCE_DIGEST_REFERENCE" -o verify-source
-          (cd verify-source && sha256sum -c SHA256SUMS)
-
-          expected_manifest_sha=$(sha256sum source-dist/MANIFEST.json | cut -d' ' -f1)
-          actual_manifest_sha=$(sha256sum verify-source/MANIFEST.json | cut -d' ' -f1)
-          test "$actual_manifest_sha" = "$expected_manifest_sha"
-
-          echo "Published verified multi-arch node24 corresponding source artifact: $SOURCE_DIGEST_REFERENCE"
       - name: Build runtime manifest and finalized SOURCE.txt
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           RECIPE_SHA256: ${{ needs.plan.outputs.recipe_sha256 }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
@@ -422,13 +356,11 @@ jobs:
           Complete Corresponding Source for guest-sandbox runtime-node24 (arm64 + x86_64)
           ===============================================================================
 
-          Runtime build key:           $BUILD_KEY
-          Runtime OCI repository:      $OCI_REPOSITORY
-          Source OCI repository:       $SOURCE_OCI_REPOSITORY
-          Source OCI tag reference:    $SOURCE_OCI_REPOSITORY:$BUILD_KEY
-          Source OCI digest reference: $SOURCE_DIGEST_REFERENCE
+          Runtime build key:          $BUILD_KEY
+          GitHub Release page:        $RELEASE_PAGE_URL
+          Asset download base URL:    $RELEASE_DOWNLOAD_URL
 
-          Corresponding source archive contents:
+          Corresponding source archive contents (published on the same GitHub Release):
             - Amazon Linux 2023 SRPMs ($srpm_count unique SRPMs across arm64 + x86_64, $copyleft_srpm_count copyleft):
                 al2023-srpms.tar (sha256: $srpms_tar_sha)
             - Node.js v$node_version official source tarball:
@@ -437,9 +369,11 @@ jobs:
             - Source manifest:
                 MANIFEST.json (sha256: $source_manifest_sha)
 
-          How to retrieve and verify the Complete Corresponding Source:
-            oras pull $SOURCE_DIGEST_REFERENCE -o runtime-node24-source
-            (cd runtime-node24-source && sha256sum -c SHA256SUMS)
+          How to retrieve and verify the Complete Corresponding Source anonymously over HTTPS:
+            mkdir -p runtime-node24-source && cd runtime-node24-source
+            curl -fsSLO ${RELEASE_DOWNLOAD_URL}/SHA256SUMS
+            awk '{print \$2}' SHA256SUMS | xargs -I{} curl -fsSLO ${RELEASE_DOWNLOAD_URL}/{}
+            sha256sum -c SHA256SUMS
           EOF
 
           arm_licenses_sha=$(sha256sum dist/LICENSES-arm64.txt | cut -d' ' -f1)
@@ -449,7 +383,7 @@ jobs:
           source_txt_sha=$(sha256sum dist/SOURCE.txt | cut -d' ' -f1)
 
           jq -n \
-            --arg repository "$OCI_REPOSITORY" \
+            --arg repository "$RELEASE_DOWNLOAD_URL" \
             --arg build_key "$BUILD_KEY" \
             --arg recipe_sha256 "$RECIPE_SHA256" \
             --arg source_revision "$SOURCE_REVISION" \
@@ -469,9 +403,8 @@ jobs:
             --arg arm_packages_sha "$arm_packages_sha" \
             --arg x86_packages_sha "$x86_packages_sha" \
             --arg source_txt_sha "$source_txt_sha" \
-            --arg source_repository "$SOURCE_OCI_REPOSITORY" \
-            --arg source_digest "$SOURCE_DIGEST" \
-            --arg source_reference "$SOURCE_DIGEST_REFERENCE" \
+            --arg source_repository "$RELEASE_DOWNLOAD_URL" \
+            --arg source_reference "$RELEASE_DOWNLOAD_URL" \
             --arg source_manifest_sha "$source_manifest_sha" \
             --arg srpms_tar_sha "$srpms_tar_sha" \
             --argjson srpm_count "$srpm_count" \
@@ -538,7 +471,6 @@ jobs:
               corresponding_source: {
                 repository: $source_repository,
                 tag: $build_key,
-                digest: $source_digest,
                 reference: $source_reference,
                 manifest_sha256: $source_manifest_sha,
                 srpms_tar_sha256: $srpms_tar_sha,
@@ -546,39 +478,105 @@ jobs:
                 copyleft_srpm_count: $copyleft_srpm_count
               }
             }' > dist/runtime-node24-manifest.json
-      - name: Publish runtime OCI artifact
-        working-directory: dist
+      - name: Publish GitHub Release with runtime disks and Complete Corresponding Source
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
-          reference="$OCI_REPOSITORY:$BUILD_KEY"
-          oras push "$reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.runtime-image.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "com.vercel.guest-sandbox.build-key=$BUILD_KEY" \
-            --annotation "com.vercel.guest-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
-            node24-arm64.ext4.zst:application/vnd.vercel.guest-sandbox.runtime-image.disk.v1+zstd \
-            node24-x86_64.ext4.zst:application/vnd.vercel.guest-sandbox.runtime-image.disk.v1+zstd \
-            runtime-node24-manifest.json:application/vnd.vercel.guest-sandbox.runtime-image.manifest.v1 \
-            LICENSES-arm64.txt:application/vnd.vercel.guest-sandbox.runtime-image.licenses.v1+txt \
-            LICENSES-x86_64.txt:application/vnd.vercel.guest-sandbox.runtime-image.licenses.v1+txt \
-            PACKAGES-arm64.tsv:application/vnd.vercel.guest-sandbox.runtime-image.packages.v1+tsv \
-            PACKAGES-x86_64.tsv:application/vnd.vercel.guest-sandbox.runtime-image.packages.v1+tsv \
-            SOURCE.txt:application/vnd.vercel.guest-sandbox.runtime-image.source.v1+txt
-          digest=$(oras manifest fetch --descriptor "$reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Pull with workflow credentials and verify runtime disks and compliance files
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $RELEASE_TAG already exists; refusing to overwrite immutable runtime assets"
+            exit 1
+          fi
+
+          (cd source-dist && sha256sum -c SHA256SUMS)
+          test "$(jq -er '.summary.missing_copyleft_srpms' source-dist/MANIFEST.json)" = "0"
+          test "$(jq -er '.summary.missing_other_srpms' source-dist/MANIFEST.json)" = "0"
+
+          node_tarball=$(jq -er '.nodejs.source_tarball' source-dist/MANIFEST.json)
+          node_shasums=$(jq -er '.nodejs.shasums_file' source-dist/MANIFEST.json)
+          node_version=$(jq -er '.nodejs.version' source-dist/MANIFEST.json)
+          srpm_count=$(jq -er '.summary.unique_srpms' source-dist/MANIFEST.json)
+          copyleft_srpm_count=$(jq -er '.summary.copyleft_srpms' source-dist/MANIFEST.json)
+
+          mkdir -p release-dist
+          for f in \
+            al2023-srpms.tar \
+            "$node_tarball" \
+            "$node_shasums" \
+            PACKAGES-arm64.tsv \
+            PACKAGES-x86_64.tsv \
+            LICENSES-arm64.txt \
+            LICENSES-x86_64.txt \
+            MANIFEST-arm64.json \
+            MANIFEST-x86_64.json \
+            SHA256SUMS \
+            MANIFEST.json; do
+            cp "source-dist/${f}" "release-dist/${f}"
+          done
+
+          for shared in \
+            PACKAGES-arm64.tsv \
+            PACKAGES-x86_64.tsv \
+            LICENSES-arm64.txt \
+            LICENSES-x86_64.txt; do
+            cmp -s "dist/${shared}" "release-dist/${shared}"
+          done
+
+          for f in \
+            node24-arm64.ext4.zst \
+            node24-x86_64.ext4.zst \
+            runtime-node24-manifest.json \
+            SOURCE.txt; do
+            cp "dist/${f}" "release-dist/${f}"
+          done
+
+          target_sha=$(git rev-parse HEAD)
+          cat > release-notes.md <<EOF
+          Immutable runtime artifact release for the \`node24\` default guest-sandbox ext4 root filesystem (\`arm64\` + \`x86_64\`) and Complete Corresponding Source.
+
+          - Build key: \`${BUILD_KEY}\`
+          - Node.js: \`v${node_version}\`
+          - Amazon Linux 2023 SRPMs archived: ${srpm_count} unique SRPMs (${copyleft_srpm_count} copyleft) in \`al2023-srpms.tar\`
+          - Source revision: \`${SOURCE_REVISION}\`
+          - Corresponding Source & verification: see attached \`SOURCE.txt\`, \`SHA256SUMS\`, and \`MANIFEST.json\`
+          EOF
+
+          gh release create "$RELEASE_TAG" release-dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$target_sha" \
+            --title "Runtime node24 (${BUILD_KEY})" \
+            --notes-file release-notes.md \
+            --latest=false
+      - name: Verify anonymous public download of runtime disks and Corresponding Source
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
         run: |
           set -euo pipefail
           mkdir verify
-          oras pull "$DIGEST_REFERENCE" -o verify
+          for asset in \
+            node24-arm64.ext4.zst \
+            node24-x86_64.ext4.zst \
+            runtime-node24-manifest.json \
+            SOURCE.txt \
+            SHA256SUMS \
+            MANIFEST.json; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${asset}" \
+              -o "verify/${asset}"
+          done
+
+          while read -r _sha filename; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${filename}" \
+              -o "verify/${filename}"
+          done < verify/SHA256SUMS
+          (cd verify && sha256sum -c SHA256SUMS)
+
+          expected_manifest_sha=$(sha256sum source-dist/MANIFEST.json | cut -d' ' -f1)
+          actual_manifest_sha=$(sha256sum verify/MANIFEST.json | cut -d' ' -f1)
+          test "$actual_manifest_sha" = "$expected_manifest_sha"
 
           for arch in arm64 x86_64; do
             expected_zst=$(jq -er ".arches[\"${arch}\"].disk.compressed_sha256 | select(test(\"^[0-9a-f]{64}$\"))" verify/runtime-node24-manifest.json)
@@ -603,15 +601,11 @@ jobs:
           test "$actual_source_txt" = "$expected_source_txt"
 
           recorded_source_ref=$(jq -er '.corresponding_source.reference' verify/runtime-node24-manifest.json)
-          test "$recorded_source_ref" = "$SOURCE_DIGEST_REFERENCE"
-          grep -Fq "$SOURCE_DIGEST_REFERENCE" verify/SOURCE.txt
-
-          annotated_source_ref=$(oras manifest fetch "$DIGEST_REFERENCE" | \
-            jq -er '.annotations["com.vercel.guest-sandbox.corresponding-source"]')
-          test "$annotated_source_ref" = "$SOURCE_DIGEST_REFERENCE"
+          test "$recorded_source_ref" = "$RELEASE_DOWNLOAD_URL"
+          grep -Fq "$RELEASE_DOWNLOAD_URL" verify/SOURCE.txt
 
           lock_snippet=$(jq \
-            --arg reference "$DIGEST_REFERENCE" \
+            --arg reference "$RELEASE_DOWNLOAD_URL" \
             --arg build_key "$BUILD_KEY" \
             '{
               default_image: {
@@ -641,13 +635,12 @@ jobs:
               }
             }' verify/runtime-node24-manifest.json)
 
-          echo "Published verified multi-arch node24 runtime artifact:              $DIGEST_REFERENCE"
-          echo "Published verified multi-arch node24 corresponding source artifact: $SOURCE_DIGEST_REFERENCE"
+          echo "Published verified multi-arch node24 runtime & Corresponding Source release: $RELEASE_PAGE_URL"
           {
-            echo "### Published multi-arch node24 runtime OCI artifact"
+            echo "### Published multi-arch node24 runtime & Corresponding Source GitHub Release"
             echo ""
-            echo "- Runtime artifact: \`$DIGEST_REFERENCE\`"
-            echo "- Corresponding Source artifact: \`$SOURCE_DIGEST_REFERENCE\`"
+            echo "- Release: $RELEASE_PAGE_URL"
+            echo "- Reference: \`$RELEASE_DOWNLOAD_URL\`"
             echo ""
             echo "#### \`runtime-lock.json\` snippet (\`default_image\`)"
             echo ""

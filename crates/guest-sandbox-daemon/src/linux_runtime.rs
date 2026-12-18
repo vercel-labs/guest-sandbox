@@ -29,7 +29,7 @@ fn linux_runtime_spec() -> RuntimePrepSpec {
         initrd_filename: default_initrd_filename(),
         canonicalize_non_explicit: false,
         platform_missing_hint: Some(
-            "or update runtime-lock.json after publishing Linux GHCR artifacts.",
+            "or update runtime-lock.json after publishing Linux runtime artifacts.",
         ),
     }
 }

@@ -1,13 +1,7 @@
-name: Kernel and initrd GHCR publication
+name: Kernel and initrd release publication
 
 on:
   workflow_dispatch:
-    inputs:
-      oci_repository:
-        description: OCI repository without tag or digest
-        required: true
-        default: ghcr.io/vercel-labs/guest-sandbox/kernel
-        type: string
 
 permissions:
   contents: read
@@ -430,12 +424,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish OCI artifact
+    name: Publish GitHub Release
     needs: [plan, kernel, initrd]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -483,8 +476,6 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
-      - name: Install ORAS
-        uses: oras-project/setup-oras@v1
       - name: Install verification tools
         run: |
           set -euo pipefail
@@ -496,30 +487,21 @@ jobs:
           pattern: "*-linux-*"
           path: dist
           merge-multiple: true
-      - name: Validate artifact authority
-        env:
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
-        run: |
-          set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/kernel"
-          if [ "$OCI_REPOSITORY" != "$expected" ]; then
-            echo "::error::OCI repository must be $expected"
-            exit 1
-          fi
-          source_repo="${OCI_REPOSITORY}-source"
-          expected_source="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/kernel-source"
-          if [ "$source_repo" != "$expected_source" ]; then
-            echo "::error::Corresponding Source OCI repository must be $expected_source"
-            exit 1
-          fi
-          echo "SOURCE_OCI_REPOSITORY=$source_repo" >> "$GITHUB_ENV"
       - name: Prepare GPLv2 Corresponding Source bundle
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          release_tag="runtime-kernel-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          release_page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
+          {
+            echo "RELEASE_TAG=${release_tag}"
+            echo "RELEASE_DOWNLOAD_URL=${release_download_url}"
+            echo "RELEASE_PAGE_URL=${release_page_url}"
+          } >> "$GITHUB_ENV"
+
           mkdir -p work/linux-licenses work/kata-repo source-dist
           config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
           config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
@@ -624,12 +606,12 @@ jobs:
           files_json=$(cargo run --locked -q -p guest-sandbox-xtask -- hash-dir-files source-dist --exclude MANIFEST.json)
 
           jq -n \
-            --arg repository "$SOURCE_OCI_REPOSITORY" \
-            --arg kernel_repository "$OCI_REPOSITORY" \
+            --arg repository "$release_download_url" \
+            --arg kernel_repository "$release_download_url" \
             --arg build_key "$BUILD_KEY" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg commit "$commit" \
-            --arg kernel_tag_reference "${OCI_REPOSITORY}:${BUILD_KEY}" \
+            --arg kernel_tag_reference "$release_page_url" \
             --arg arm_zst_sha "$arm_zst_sha" \
             --arg arm_raw_sha "$arm_raw_sha" \
             --arg arm_initrd_sha "$arm_initrd_sha" \
@@ -733,62 +715,10 @@ jobs:
               sha256sums_sha256: $sha256sums_sha,
               files: $files
             }' > source-dist/MANIFEST.json
-      - name: Publish Corresponding Source OCI artifact
-        working-directory: source-dist
-        env:
-          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
-        run: |
-          set -euo pipefail
-          config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
-          config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
-          kata_source_archive="kata-containers-${KATA_VERSION}.tar.xz"
-          e2fsprogs_tarball="e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
-
-          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          source_reference="${SOURCE_OCI_REPOSITORY}:${BUILD_KEY}"
-          oras push "$source_reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.kernel-source.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.licenses=GPL-2.0-only AND MIT" \
-            "${LINUX_TARBALL}:application/x-xz" \
-            "${kata_source_archive}:application/x-xz" \
-            "${e2fsprogs_tarball}:application/x-xz" \
-            "${config_arm64}:text/plain" \
-            "${config_x86_64}:text/plain" \
-            e2fsprogs-build-info-arm64.txt:text/plain \
-            e2fsprogs-build-info-x86_64.txt:text/plain \
-            kernel-ghcr.yml:text/plain \
-            build-initrd.sh:text/plain \
-            COPYING:text/plain \
-            LICENSE:text/plain \
-            e2fsprogs-NOTICE:text/plain \
-            e2fsprogs-libuuid-COPYING:text/plain \
-            musl-COPYRIGHT:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt:text/plain \
-            SHA256SUMS:text/plain \
-            MANIFEST.json:application/vnd.vercel.guest-sandbox.kernel-source.manifest.v1
-
-          source_digest=$(oras manifest fetch --descriptor "$source_reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          source_digest_ref="${SOURCE_OCI_REPOSITORY}@${source_digest}"
-          echo "SOURCE_DIGEST_REFERENCE=${source_digest_ref}" >> "$GITHUB_ENV"
-
-          # Verify remote OCI manifest layer digests match local SHA256SUMS.
-          oras manifest fetch "$source_digest_ref" > ../work/source-remote-manifest.json
-          cargo run --locked --manifest-path ../Cargo.toml -p guest-sandbox-xtask -- \
-            verify-oci-manifest-checksums \
-            ../work/source-remote-manifest.json \
-            SHA256SUMS \
-            --require-layer MANIFEST.json \
-            --require-layer SHA256SUMS
+          (cd source-dist && sha256sum -c SHA256SUMS)
       - name: Generate LICENSES.txt, SOURCE.txt, and kernel manifest
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
@@ -799,7 +729,7 @@ jobs:
           CORRESPONDING SOURCE FOR GUEST-SANDBOX KERNEL AND INITRD ARTIFACT
           ==================================================================
 
-          This OCI artifact distributes GNU General Public License version 2 (GPLv2)
+          This GitHub Release distributes GNU General Public License version 2 (GPLv2)
           binaries alongside permissive open-source components for arm64 and x86_64:
 
             - vmlinux-arm64.zst (Linux kernel ${KATA_KERNEL_VERSION}, GPL-2.0-only)
@@ -811,14 +741,18 @@ jobs:
           ${KATA_VERSION} commit ${KATA_SOURCE_COMMIT} patches/configs/build scripts,
           extracted kernel configs ${config_arm64} and ${config_x86_64}, e2fsprogs
           ${E2FSPROGS_VERSION} tarball, exact configure/build flags for both architectures,
-          initrd packaging scripts, and SHA256SUMS) is published alongside this artifact
-          on the same GHCR registry at:
+          initrd packaging scripts, and SHA256SUMS) is published directly on this same
+          public GitHub Release:
 
-            ${SOURCE_DIGEST_REFERENCE}
+            Release page: ${RELEASE_PAGE_URL}
+            Download URL: ${RELEASE_DOWNLOAD_URL}
 
-          Download Corresponding Source with ORAS:
+          Download and verify Corresponding Source anonymously over HTTPS:
 
-            oras pull ${SOURCE_DIGEST_REFERENCE}
+            mkdir -p kernel-source && cd kernel-source
+            curl -fsSLO ${RELEASE_DOWNLOAD_URL}/SHA256SUMS
+            awk '{print \$2}' SHA256SUMS | xargs -I{} curl -fsSLO ${RELEASE_DOWNLOAD_URL}/{}
+            sha256sum -c SHA256SUMS
 
           Pinned build metadata:
             - Build key: ${BUILD_KEY}
@@ -836,21 +770,21 @@ jobs:
           LICENSES AND THIRD-PARTY NOTICES FOR GUEST-SANDBOX KERNEL ARTIFACT
           ==================================================================
 
-          This OCI artifact (${OCI_REPOSITORY}:${BUILD_KEY}) bundles the following
-          components and their accompanying license texts:
+          This release (${RELEASE_PAGE_URL}) bundles the following components and
+          their accompanying license texts:
 
           1. Linux kernel ${KATA_KERNEL_VERSION} (vmlinux-arm64.zst, vmlinux-x86_64.zst)
              - Upstream: Kata Containers ${KATA_VERSION} (${KATA_TARBALL_ARM64}, ${KATA_TARBALL_AMD64})
-             - Kernel configs: ${config_arm64}, ${config_x86_64} (bundled in this artifact)
+             - Kernel configs: ${config_arm64}, ${config_x86_64} (attached to this release)
              - License: GPL-2.0-only WITH Linux-syscall-note
-             - License text: COPYING (bundled in this artifact)
-             - Corresponding Source: ${SOURCE_DIGEST_REFERENCE} (see SOURCE.txt)
+             - License text: COPYING (attached to this release)
+             - Corresponding Source: ${RELEASE_DOWNLOAD_URL} (see SOURCE.txt)
 
           2. e2fsprogs ${E2FSPROGS_VERSION} (/bin/mke2fs and /bin/mkfs.ext4 in initrd-{arm64,x86_64}.cpio.gz)
              - License: GPL-2.0-only (mke2fs), with LGPL-2.0-only (libext2fs, libe2p),
                BSD-3-Clause (libuuid), and MIT-style (libet, libss) libraries
              - License & notice texts: COPYING, e2fsprogs-NOTICE, e2fsprogs-libuuid-COPYING
-             - Corresponding Source: ${SOURCE_DIGEST_REFERENCE} (see SOURCE.txt)
+             - Corresponding Source: ${RELEASE_DOWNLOAD_URL} (see SOURCE.txt)
 
           3. guest-sandbox-guest-agent (/init in initrd-{arm64,x86_64}.cpio.gz)
              - First-party license: MIT (Copyright (c) 2026 Vercel, Inc.; see LICENSE)
@@ -892,7 +826,7 @@ jobs:
           musl_copyright_sha=$(cut -d' ' -f1 dist/musl-COPYRIGHT.sha256)
 
           jq -n \
-            --arg repository "$OCI_REPOSITORY" \
+            --arg repository "$RELEASE_DOWNLOAD_URL" \
             --arg build_key "$BUILD_KEY" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg kata_version "$KATA_VERSION" \
@@ -926,7 +860,7 @@ jobs:
             --arg x86_config "$config_x86_64" \
             --arg x86_config_sha "$x86_config_sha" \
             --arg x86_notices_sha "$x86_notices_sha" \
-            --arg source_ref "$SOURCE_DIGEST_REFERENCE" \
+            --arg source_ref "$RELEASE_DOWNLOAD_URL" \
             --arg copying_sha "$copying_sha" \
             --arg license_sha "$license_sha" \
             --arg licenses_txt_sha "$licenses_txt_sha" \
@@ -1049,75 +983,92 @@ jobs:
                 }
               }
             }' > dist/kernel-manifest.json
-      - name: Publish OCI artifact
-        working-directory: dist
+      - name: Publish GitHub Release with binaries and GPLv2 Corresponding Source
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $RELEASE_TAG already exists; refusing to overwrite immutable runtime assets"
+            exit 1
+          fi
+
           config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
           config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
-          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          reference="$OCI_REPOSITORY:$BUILD_KEY"
-          oras push "$reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.kernel.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.licenses=GPL-2.0-only AND MIT" \
-            --annotation "com.vercel.guest-sandbox.corresponding-source=$SOURCE_DIGEST_REFERENCE" \
-            vmlinux-arm64.zst:application/vnd.vercel.guest-sandbox.kernel.image.v1+zstd \
-            initrd-arm64.cpio.gz:application/vnd.vercel.guest-sandbox.initrd.v1+gzip \
-            vmlinux-x86_64.zst:application/vnd.vercel.guest-sandbox.kernel.image.v1+zstd \
-            initrd-x86_64.cpio.gz:application/vnd.vercel.guest-sandbox.initrd.v1+gzip \
-            kernel-manifest.json:application/vnd.vercel.guest-sandbox.kernel.manifest.v1 \
-            COPYING:text/plain \
-            LICENSE:text/plain \
-            LICENSES.txt:text/plain \
-            SOURCE.txt:text/plain \
-            "${config_arm64}:text/plain" \
-            "${config_x86_64}:text/plain" \
-            e2fsprogs-NOTICE:text/plain \
-            e2fsprogs-libuuid-COPYING:text/plain \
-            musl-COPYRIGHT:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt:text/plain \
-            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt:text/plain
-          digest=$(oras manifest fetch --descriptor "$reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Link kernel digest to Corresponding Source via OCI referrer
-        env:
-          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
-        run: |
-          set -euo pipefail
-          commit=$(git rev-parse HEAD)
-          jq -n \
-            --arg kernel_reference "$DIGEST_REFERENCE" \
-            --arg source_reference "$SOURCE_DIGEST_REFERENCE" \
-            --arg build_key "$BUILD_KEY" \
-            --arg source_revision "$SOURCE_REVISION" \
-            --arg commit "$commit" \
-            '{
-              schema_version: 1,
-              build_key: $build_key,
-              source_revision: $source_revision,
-              commit: $commit,
-              kernel_artifact: $kernel_reference,
-              corresponding_source: $source_reference
-            }' > work/kernel-binary-link.json
-          (
-            cd work
-            oras attach \
-              --artifact-type application/vnd.vercel.guest-sandbox.kernel-source.binary-link.v1 \
-              --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --annotation "vnd.vercel.guest-sandbox.kernel-artifact=$DIGEST_REFERENCE" \
-              "$SOURCE_DIGEST_REFERENCE" \
-              kernel-binary-link.json:application/vnd.vercel.guest-sandbox.kernel-source.binary-link.v1+json
-          )
-      - name: Pull with workflow credentials and verify kernel, initrd, and compliance artifacts
+          kata_source_archive="kata-containers-${KATA_VERSION}.tar.xz"
+          e2fsprogs_tarball="e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
+
+          mkdir -p release-dist
+          # Copy all Corresponding Source files first.
+          for f in \
+            "$LINUX_TARBALL" \
+            "$kata_source_archive" \
+            "$e2fsprogs_tarball" \
+            "$config_arm64" \
+            "$config_x86_64" \
+            e2fsprogs-build-info-arm64.txt \
+            e2fsprogs-build-info-x86_64.txt \
+            kernel-ghcr.yml \
+            build-initrd.sh \
+            COPYING \
+            LICENSE \
+            e2fsprogs-NOTICE \
+            e2fsprogs-libuuid-COPYING \
+            musl-COPYRIGHT \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt \
+            SHA256SUMS \
+            MANIFEST.json; do
+            cp "source-dist/${f}" "release-dist/${f}"
+          done
+
+          # Confirm shared license/config files match dist/ byte-for-byte.
+          for shared in \
+            "$config_arm64" \
+            "$config_x86_64" \
+            COPYING \
+            LICENSE \
+            e2fsprogs-NOTICE \
+            e2fsprogs-libuuid-COPYING \
+            musl-COPYRIGHT \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-arm64.txt \
+            GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt; do
+            cmp -s "dist/${shared}" "release-dist/${shared}"
+          done
+
+          # Add the binary kernel/initrd assets and top-level compliance files.
+          for f in \
+            vmlinux-arm64.zst \
+            initrd-arm64.cpio.gz \
+            vmlinux-x86_64.zst \
+            initrd-x86_64.cpio.gz \
+            kernel-manifest.json \
+            LICENSES.txt \
+            SOURCE.txt; do
+            cp "dist/${f}" "release-dist/${f}"
+          done
+
+          target_sha=$(git rev-parse HEAD)
+          cat > release-notes.md <<EOF
+          Immutable runtime artifact release for the guest-sandbox Linux ${KATA_KERNEL_VERSION} kernel, static initrd (\`arm64\` + \`x86_64\`), and Complete Corresponding Source under GPLv2.
+
+          - Build key: \`${BUILD_KEY}\`
+          - Kata Containers: \`${KATA_VERSION}\` (commit \`${KATA_SOURCE_COMMIT}\`)
+          - Linux kernel: \`${KATA_KERNEL_VERSION}\` (config \`${KATA_KERNEL_CONFIG_VERSION}\`)
+          - e2fsprogs: \`${E2FSPROGS_VERSION}\`
+          - Source revision: \`${SOURCE_REVISION}\`
+          - Licenses & Corresponding Source: see attached \`COPYING\`, \`LICENSES.txt\`, \`SOURCE.txt\`, \`SHA256SUMS\`, and \`MANIFEST.json\`
+          EOF
+
+          gh release create "$RELEASE_TAG" release-dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$target_sha" \
+            --title "Runtime kernel + initrd (${BUILD_KEY})" \
+            --notes-file release-notes.md \
+            --latest=false
+      - name: Verify anonymous public download of binaries and Corresponding Source
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
         run: |
@@ -1125,7 +1076,33 @@ jobs:
           config_arm64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-arm64"
           config_x86_64="config-${KATA_KERNEL_VERSION}-${KATA_KERNEL_CONFIG_VERSION}-x86_64"
           mkdir verify
-          oras pull "$DIGEST_REFERENCE" -o verify
+
+          for asset in \
+            vmlinux-arm64.zst \
+            initrd-arm64.cpio.gz \
+            vmlinux-x86_64.zst \
+            initrd-x86_64.cpio.gz \
+            kernel-manifest.json \
+            LICENSES.txt \
+            SOURCE.txt \
+            SHA256SUMS \
+            MANIFEST.json; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${asset}" \
+              -o "verify/${asset}"
+          done
+
+          # Download every Corresponding Source asset listed in SHA256SUMS anonymously and verify.
+          while read -r _sha filename; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${filename}" \
+              -o "verify/${filename}"
+          done < verify/SHA256SUMS
+          (cd verify && sha256sum -c SHA256SUMS)
+
+          expected_source_manifest_sha=$(sha256sum source-dist/MANIFEST.json | cut -d' ' -f1)
+          actual_source_manifest_sha=$(sha256sum verify/MANIFEST.json | cut -d' ' -f1)
+          test "$actual_source_manifest_sha" = "$expected_source_manifest_sha"
 
           for arch in arm64 x86_64; do
             expected_zst=$(jq -er ".artifacts[\"linux-${arch}\"].kernel.sha256 | select(test(\"^[0-9a-f]{64}$\"))" verify/kernel-manifest.json)
@@ -1142,8 +1119,8 @@ jobs:
           done
 
           expected_source_ref=$(jq -er '.corresponding_source.reference' verify/kernel-manifest.json)
-          test "$expected_source_ref" = "$SOURCE_DIGEST_REFERENCE"
-          grep -Fq "$SOURCE_DIGEST_REFERENCE" verify/SOURCE.txt
+          test "$expected_source_ref" = "$RELEASE_DOWNLOAD_URL"
+          grep -Fq "$RELEASE_DOWNLOAD_URL" verify/SOURCE.txt
           grep -q "GNU GENERAL PUBLIC LICENSE" verify/COPYING
 
           verify_sha() {
@@ -1169,7 +1146,7 @@ jobs:
           verify_sha '.licenses.guest_agent_third_party_notices.x86_64.sha256' GUEST_AGENT_THIRD_PARTY_NOTICES-x86_64.txt
 
           lock_snippet=$(jq \
-            --arg reference "$DIGEST_REFERENCE" \
+            --arg reference "$RELEASE_DOWNLOAD_URL" \
             --arg build_key "$BUILD_KEY" \
             '{
               kernel: {
@@ -1208,13 +1185,12 @@ jobs:
               }
             }' verify/kernel-manifest.json)
 
-          echo "Published verified multi-arch kernel+initrd artifact: $DIGEST_REFERENCE"
-          echo "Published verified Corresponding Source artifact: $SOURCE_DIGEST_REFERENCE"
+          echo "Published verified multi-arch kernel+initrd & Corresponding Source release: $RELEASE_PAGE_URL"
           {
-            echo "### Published multi-arch kernel + initrd and Corresponding Source OCI artifacts"
+            echo "### Published multi-arch kernel + initrd and Corresponding Source GitHub Release"
             echo ""
-            echo "- Kernel + initrd artifact: \`$DIGEST_REFERENCE\`"
-            echo "- Corresponding Source artifact: \`$SOURCE_DIGEST_REFERENCE\`"
+            echo "- Release: $RELEASE_PAGE_URL"
+            echo "- Reference: \`$RELEASE_DOWNLOAD_URL\`"
             echo ""
             echo "#### \`runtime-lock.json\` snippet (\`kernel\`)"
             echo ""

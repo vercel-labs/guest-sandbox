@@ -1,13 +1,7 @@
-name: Firecracker GHCR publication
+name: Firecracker release publication
 
 on:
   workflow_dispatch:
-    inputs:
-      oci_repository:
-        description: OCI repository without tag or digest
-        required: true
-        default: ghcr.io/vercel-labs/guest-sandbox/firecracker
-        type: string
 
 permissions:
   contents: read
@@ -187,12 +181,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish OCI artifact
+    name: Publish GitHub Release
     needs: [plan, prepare]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -212,30 +205,26 @@ jobs:
             echo "::error::planned firecracker build does not match current main; rerun the workflow from main"
             exit 1
           fi
-      - name: Install ORAS
-        uses: oras-project/setup-oras@v1
       - name: Download Firecracker bundle
         uses: actions/download-artifact@v4
         with:
           name: firecracker-binaries
           path: dist
-      - name: Validate artifact authority
-        env:
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
-        run: |
-          set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/firecracker"
-          if [ "$OCI_REPOSITORY" != "$expected" ]; then
-            echo "::error::OCI repository must be $expected"
-            exit 1
-          fi
-      - name: Build manifest
+      - name: Build manifest and checksums
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          release_tag="runtime-firecracker-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          release_page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
+          {
+            echo "RELEASE_TAG=${release_tag}"
+            echo "RELEASE_DOWNLOAD_URL=${release_download_url}"
+            echo "RELEASE_PAGE_URL=${release_page_url}"
+          } >> "$GITHUB_ENV"
+
           x86_sha=$(cut -d' ' -f1 dist/firecracker-linux-x86_64.sha256)
           x86_size=$(tr -d '\n' < dist/firecracker-linux-x86_64.size)
           arm_sha=$(cut -d' ' -f1 dist/firecracker-linux-arm64.sha256)
@@ -246,7 +235,7 @@ jobs:
           notices_sha=$(cut -d' ' -f1 dist/THIRD_PARTY_NOTICES.txt.sha256)
 
           jq -n \
-            --arg repository "$OCI_REPOSITORY" \
+            --arg repository "$release_download_url" \
             --arg build_key "$BUILD_KEY" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg version "$FIRECRACKER_VERSION" \
@@ -315,38 +304,71 @@ jobs:
                 }
               }
             }' > dist/firecracker-manifest.json
-      - name: Publish OCI artifact
-        working-directory: dist
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              firecracker-linux-x86_64 \
+              firecracker-linux-arm64 \
+              firecracker-manifest.json \
+              LICENSE \
+              NOTICE \
+              THIRD-PARTY \
+              THIRD_PARTY_NOTICES.txt \
+              > SHA256SUMS
+          )
+      - name: Publish GitHub Release
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
-          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          reference="$OCI_REPOSITORY:$BUILD_KEY"
-          oras push "$reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.firecracker.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.version=$FIRECRACKER_VERSION" \
-            --annotation "org.opencontainers.image.licenses=Apache-2.0" \
-            firecracker-linux-x86_64:application/vnd.vercel.guest-sandbox.firecracker.binary.v1 \
-            firecracker-linux-arm64:application/vnd.vercel.guest-sandbox.firecracker.binary.v1 \
-            firecracker-manifest.json:application/vnd.vercel.guest-sandbox.firecracker.manifest.v1 \
-            LICENSE:text/plain \
-            NOTICE:text/plain \
-            THIRD-PARTY:text/plain \
-            THIRD_PARTY_NOTICES.txt:text/plain
-          digest=$(oras manifest fetch --descriptor "$reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Pull with workflow credentials and verify artifacts
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $RELEASE_TAG already exists; refusing to overwrite immutable runtime assets"
+            exit 1
+          fi
+          target_sha=$(git rev-parse HEAD)
+          cat > release-notes.md <<EOF
+          Immutable runtime artifact release for Firecracker ${FIRECRACKER_VERSION} static Linux binaries (\`linux-x86_64\` and \`linux-arm64\`).
+
+          - Build key: \`${BUILD_KEY}\`
+          - Upstream Firecracker commit: \`${FIRECRACKER_SOURCE_COMMIT}\`
+          - Source revision: \`${SOURCE_REVISION}\`
+          - License: Apache-2.0 (see attached \`LICENSE\`, \`NOTICE\`, \`THIRD-PARTY\`, and \`THIRD_PARTY_NOTICES.txt\`)
+          EOF
+          gh release create "$RELEASE_TAG" \
+            dist/firecracker-linux-x86_64 \
+            dist/firecracker-linux-arm64 \
+            dist/firecracker-manifest.json \
+            dist/LICENSE \
+            dist/NOTICE \
+            dist/THIRD-PARTY \
+            dist/THIRD_PARTY_NOTICES.txt \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$target_sha" \
+            --title "Runtime Firecracker ${FIRECRACKER_VERSION} (${BUILD_KEY})" \
+            --notes-file release-notes.md \
+            --latest=false
+      - name: Verify anonymous public download and emit runtime-lock.json snippet
         run: |
           set -euo pipefail
           mkdir verify
-          oras pull "$DIGEST_REFERENCE" -o verify
+          for asset in \
+            firecracker-linux-x86_64 \
+            firecracker-linux-arm64 \
+            firecracker-manifest.json \
+            LICENSE \
+            NOTICE \
+            THIRD-PARTY \
+            THIRD_PARTY_NOTICES.txt \
+            SHA256SUMS; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${asset}" \
+              -o "verify/${asset}"
+          done
+          (cd verify && sha256sum -c SHA256SUMS)
 
           verify_sha() {
             local jq_expr="$1"
@@ -371,7 +393,7 @@ jobs:
           arm_size=$(jq -er '.binaries["linux-arm64"].size' verify/firecracker-manifest.json)
 
           snippet=$(jq -n \
-            --arg reference "$DIGEST_REFERENCE" \
+            --arg reference "$RELEASE_DOWNLOAD_URL" \
             --arg version "$FIRECRACKER_VERSION" \
             --arg x86_sha "$x86_sha" \
             --argjson x86_size "$x86_size" \
@@ -396,11 +418,12 @@ jobs:
               }
             }')
 
-          echo "Published verified Firecracker artifact: $DIGEST_REFERENCE"
+          echo "Published verified Firecracker release: $RELEASE_PAGE_URL"
           {
-            echo "### Published Firecracker OCI artifact"
+            echo "### Published Firecracker GitHub Release"
             echo ""
-            echo "- Reference: \`$DIGEST_REFERENCE\`"
+            echo "- Release: $RELEASE_PAGE_URL"
+            echo "- Reference: \`$RELEASE_DOWNLOAD_URL\`"
             echo "- Version: \`$FIRECRACKER_VERSION\`"
             echo "- \`firecracker-linux-x86_64\` SHA-256: \`$x86_sha\` ($x86_size bytes)"
             echo "- \`firecracker-linux-arm64\` SHA-256: \`$arm_sha\` ($arm_size bytes)"

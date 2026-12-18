@@ -1,15 +1,10 @@
-name: OpenVMM GHCR publication
+name: OpenVMM release publication
 
 on:
   workflow_dispatch:
     inputs:
-      oci_repository:
-        description: OCI repository without tag or digest
-        required: true
-        default: ghcr.io/vercel-labs/guest-sandbox/openvmm
-        type: string
       publish:
-        description: Publish artifact to GHCR (set false for a dry-run build)
+        description: Publish artifact to GitHub Releases (set false for a dry-run build)
         required: true
         default: true
         type: boolean
@@ -306,7 +301,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish OCI artifact
+    name: Publish GitHub Release
     needs: [plan, build]
     if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
@@ -314,8 +309,7 @@ jobs:
       run:
         shell: bash
     permissions:
-      contents: read
-      packages: write
+      contents: write
       id-token: write
       attestations: write
     steps:
@@ -348,8 +342,6 @@ jobs:
             echo "::error::planned openvmm build does not match current main; rerun the workflow from main"
             exit 1
           fi
-      - name: Install ORAS
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
       - name: Install verification tools
         run: |
           set -euo pipefail
@@ -360,68 +352,83 @@ jobs:
         with:
           name: openvmm-windows-x86_64
           path: dist
-      - name: Validate artifact authority
-        env:
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
-        run: |
-          set -euo pipefail
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/openvmm"
-          if [ "$OCI_REPOSITORY" != "$expected" ]; then
-            echo "::error::OCI repository must be $expected"
-            exit 1
-          fi
-      - name: Publish OCI artifact
+      - name: Verify bundle and publish GitHub Release
         id: push
-        working-directory: dist
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
         run: |
           set -euo pipefail
+          release_tag="runtime-openvmm-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          release_page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
+          {
+            echo "RELEASE_TAG=${release_tag}"
+            echo "RELEASE_DOWNLOAD_URL=${release_download_url}"
+            echo "RELEASE_PAGE_URL=${release_page_url}"
+          } >> "$GITHUB_ENV"
 
-          expected_zst=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
-          expected_raw=$(jq -er '.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
-          expected_license=$(jq -er '.license_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
-          expected_notices=$(jq -er '.notices_sha256 | select(test("^[0-9a-f]{64}$"))' build-metadata.json)
-
-          test "$(sha256sum openvmm-windows-x86_64.exe.zst | cut -d' ' -f1)" = "$expected_zst"
-          test "$(zstd -dc openvmm-windows-x86_64.exe.zst | sha256sum | cut -d' ' -f1)" = "$expected_raw"
-          test "$(sha256sum LICENSE | cut -d' ' -f1)" = "$expected_license"
-          test "$(sha256sum THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)" = "$expected_notices"
-
-          mkdir -p "$HOME/.docker"
-          if [ ! -f "$HOME/.docker/config.json" ]; then
-            printf '{}\n' > "$HOME/.docker/config.json"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $release_tag already exists; refusing to overwrite immutable runtime assets"
+            exit 1
           fi
-          echo "$GHCR_TOKEN" | oras login --registry-config "$HOME/.docker/config.json" ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-          reference="$OCI_REPOSITORY:$BUILD_KEY"
-          oras push --registry-config "$HOME/.docker/config.json" "$reference" \
-            --format json \
-            --export-manifest ../pushed-manifest.json \
-            --artifact-type application/vnd.vercel.guest-sandbox.openvmm.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.version=$OPENVMM_VERSION" \
-            --annotation "org.opencontainers.image.licenses=MIT" \
-            --annotation "org.vercel.guest-sandbox.build-key=$BUILD_KEY" \
-            "openvmm-windows-x86_64.exe.zst:application/vnd.vercel.guest-sandbox.openvmm.binary.v1+zstd" \
-            "LICENSE:text/plain; charset=utf-8" \
-            "THIRD_PARTY_NOTICES.txt:text/plain; charset=utf-8" \
-            > ../push-result.json
+          expected_zst=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          expected_raw=$(jq -er '.uncompressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          expected_license=$(jq -er '.license_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
+          expected_notices=$(jq -er '.notices_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
 
-          digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' ../push-result.json)
-          exported_digest="sha256:$(sha256sum ../pushed-manifest.json | cut -d' ' -f1)"
-          test "$digest" = "$exported_digest"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Pull by immutable digest and verify artifacts before attestation
+          test "$(sha256sum dist/openvmm-windows-x86_64.exe.zst | cut -d' ' -f1)" = "$expected_zst"
+          test "$(zstd -dc dist/openvmm-windows-x86_64.exe.zst | sha256sum | cut -d' ' -f1)" = "$expected_raw"
+          test "$(sha256sum dist/LICENSE | cut -d' ' -f1)" = "$expected_license"
+          test "$(sha256sum dist/THIRD_PARTY_NOTICES.txt | cut -d' ' -f1)" = "$expected_notices"
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              openvmm-windows-x86_64.exe.zst \
+              LICENSE \
+              THIRD_PARTY_NOTICES.txt \
+              build-metadata.json \
+              > SHA256SUMS
+          )
+
+          target_sha=$(git rev-parse HEAD)
+          cat > release-notes.md <<EOF
+          Immutable runtime artifact release for OpenVMM ${OPENVMM_VERSION} (\`windows-x86_64\`, \`virt_whp\`, static CRT).
+
+          - Build key: \`${BUILD_KEY}\`
+          - Upstream OpenVMM commit: \`${OPENVMM_COMMIT}\`
+          - Source revision: \`${SOURCE_REVISION}\`
+          - License: MIT (see attached \`LICENSE\` and \`THIRD_PARTY_NOTICES.txt\`)
+          EOF
+          gh release create "$release_tag" \
+            dist/openvmm-windows-x86_64.exe.zst \
+            dist/LICENSE \
+            dist/THIRD_PARTY_NOTICES.txt \
+            dist/build-metadata.json \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$target_sha" \
+            --title "Runtime OpenVMM ${OPENVMM_VERSION} (${BUILD_KEY})" \
+            --notes-file release-notes.md \
+            --latest=false
+      - name: Verify anonymous public download before attestation
         run: |
           set -euo pipefail
           mkdir verify
-          oras pull --registry-config "$HOME/.docker/config.json" "$DIGEST_REFERENCE" -o verify
+          for asset in \
+            openvmm-windows-x86_64.exe.zst \
+            LICENSE \
+            THIRD_PARTY_NOTICES.txt \
+            build-metadata.json \
+            SHA256SUMS; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${asset}" \
+              -o "verify/${asset}"
+          done
+          (cd verify && sha256sum -c SHA256SUMS)
 
           compressed_sha=$(jq -er '.compressed_sha256 | select(test("^[0-9a-f]{64}$"))' dist/build-metadata.json)
           compressed_size=$(jq -er '.compressed_size' dist/build-metadata.json)
@@ -446,10 +453,11 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-name: ${{ inputs.oci_repository }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
+          subject-path: |
+            verify/openvmm-windows-x86_64.exe.zst
+            verify/openvmm.exe
+            verify/LICENSE
+            verify/THIRD_PARTY_NOTICES.txt
       - name: Write runtime-lock.json summary
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
@@ -461,7 +469,7 @@ jobs:
           uncompressed_size=$(jq -er '.uncompressed_size' dist/build-metadata.json)
 
           snippet=$(jq -n \
-            --arg reference "$DIGEST_REFERENCE" \
+            --arg reference "$RELEASE_DOWNLOAD_URL" \
             --arg version "$OPENVMM_VERSION" \
             --arg build_key "$BUILD_KEY" \
             --arg compressed_sha "$compressed_sha" \
@@ -485,11 +493,12 @@ jobs:
               }
             }')
 
-          echo "Published verified OpenVMM artifact: $DIGEST_REFERENCE"
+          echo "Published verified OpenVMM release: $RELEASE_PAGE_URL"
           {
-            echo "### Published OpenVMM OCI artifact"
+            echo "### Published OpenVMM GitHub Release"
             echo ""
-            echo "- Reference: \`$DIGEST_REFERENCE\`"
+            echo "- Release: $RELEASE_PAGE_URL"
+            echo "- Reference: \`$RELEASE_DOWNLOAD_URL\`"
             echo "- Version: \`$OPENVMM_VERSION\` (commit \`$OPENVMM_COMMIT\`)"
             echo "- Build key: \`$BUILD_KEY\`"
             echo "- \`openvmm-windows-x86_64.exe.zst\` compressed SHA-256: \`$compressed_sha\` ($compressed_size bytes)"

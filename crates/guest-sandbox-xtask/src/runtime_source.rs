@@ -60,9 +60,14 @@ pub(crate) struct CollectRuntimeSourceArgs {
     #[arg(long)]
     pub(crate) build_key: String,
 
-    /// Runtime OCI repository (`ghcr.io/.../runtime-node24`).
-    #[arg(long)]
+    /// Runtime OCI repository (`ghcr.io/.../runtime-node24`), when publishing to OCI.
+    #[arg(long, default_value = "")]
     pub(crate) oci_repository: String,
+
+    /// Public GitHub Release download base URL
+    /// (`https://github.com/<owner>/<repo>/releases/download/<tag>`).
+    #[arg(long)]
+    pub(crate) release_url: Option<String>,
 
     /// SHA-256 of the Dockerfile recipe.
     #[arg(long)]
@@ -1311,7 +1316,21 @@ pub(crate) fn run_collect_runtime_source(args: &CollectRuntimeSourceArgs) -> Res
     fs::write(&sha256sums_dst, &sha256sums_body)?;
     let (sha256sums_sha256, sha256sums_size) = sha256_file_with_size(&sha256sums_dst)?;
 
-    let source_repository = format!("{}-source", args.oci_repository);
+    let (runtime_repository, source_repository, release_download_url) = if let Some(release_url) =
+        args.release_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let normalized = release_url.trim_end_matches('/').to_string();
+        (normalized.clone(), normalized.clone(), Some(normalized))
+    } else if !args.oci_repository.trim().is_empty() {
+        let repo = args.oci_repository.trim().to_string();
+        let src = format!("{repo}-source");
+        (repo, src, None)
+    } else {
+        bail!("either --release-url or --oci-repository must be provided");
+    };
 
     let manifest = SingleArchManifest {
         schema_version: 1,
@@ -1320,7 +1339,7 @@ pub(crate) fn run_collect_runtime_source(args: &CollectRuntimeSourceArgs) -> Res
         build_key: args.build_key.clone(),
         recipe_sha256: args.recipe_sha256.clone(),
         source_revision: args.source_revision.clone(),
-        runtime_repository: args.oci_repository.clone(),
+        runtime_repository: runtime_repository.clone(),
         source_repository: source_repository.clone(),
         al2023_releasever: releasever.clone(),
         al2023_source_mirrors: mirrors_used,
@@ -1368,59 +1387,111 @@ pub(crate) fn run_collect_runtime_source(args: &CollectRuntimeSourceArgs) -> Res
     fs::write(&manifest_dst, &manifest_json)?;
     let manifest_sha256 = sha256_file(&manifest_dst)?;
 
-    let source_notice_lines = [
-        "Complete Corresponding Source for guest-sandbox runtime-node24".to_string(),
-        "==============================================================".to_string(),
-        String::new(),
-        format!("Runtime build key:          {}", args.build_key),
-        format!("Runtime OCI repository:     {}", args.oci_repository),
-        format!("Source OCI repository:      {source_repository}"),
-        format!(
-            "Source OCI tag reference:   {source_repository}:{}",
-            args.build_key
-        ),
-        String::new(),
-        "Embedded compliance files in this image:".to_string(),
-        "  - /usr/share/licenses/guest-sandbox/PACKAGES.tsv".to_string(),
-        "  - /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt".to_string(),
-        "  - /usr/share/licenses/guest-sandbox/nodejs/LICENSE".to_string(),
-        "  - /usr/share/licenses/guest-sandbox/SOURCE.txt".to_string(),
-        String::new(),
-        "Corresponding source archive contents:".to_string(),
-        format!(
-            "  - Amazon Linux 2023 SRPMs ({} unique SRPMs, {} copyleft, releasever {releasever}):",
-            expected_srpms.len(),
-            copyleft_srpms.len()
-        ),
-        format!("      al2023-srpms.tar (sha256: {srpms_tar_sha256})"),
-        format!("  - Node.js v{node_version} official source tarball:"),
-        format!(
-            "      {} (sha256: {})",
-            nodejs_info.source_tarball, nodejs_info.source_sha256
-        ),
-        format!(
-            "      {} (sha256: {})",
-            nodejs_info.shasums_file, nodejs_info.shasums_sha256
-        ),
-        "  - Inventory and verification manifests:".to_string(),
-        format!("      PACKAGES.tsv (sha256: {packages_sha256})"),
-        format!("      LICENSES.txt (sha256: {licenses_sha256})"),
-        format!("      SHA256SUMS   (sha256: {sha256sums_sha256})"),
-        format!("      MANIFEST.json (sha256: {manifest_sha256})"),
-        String::new(),
-        "How to retrieve and verify the Complete Corresponding Source:".to_string(),
-        format!(
-            "  oras pull {source_repository}:{} -o runtime-node24-source",
-            args.build_key
-        ),
-        "  (cd runtime-node24-source && sha256sum -c SHA256SUMS)".to_string(),
-        String::new(),
-        "Note: The exact immutable digest reference (runtime-node24-source@sha256:...)".to_string(),
-        "is recorded on the published runtime-node24 OCI artifact's manifest,".to_string(),
-        "com.vercel.guest-sandbox.corresponding-source annotation, and bundled".to_string(),
-        "SOURCE.txt layer.".to_string(),
-        String::new(),
-    ];
+    let source_notice_lines = if let Some(download_base) = release_download_url {
+        let release_page = download_base.replacen("/releases/download/", "/releases/tag/", 1);
+        vec![
+            "Complete Corresponding Source for guest-sandbox runtime-node24".to_string(),
+            "==============================================================".to_string(),
+            String::new(),
+            format!("Runtime build key:          {}", args.build_key),
+            format!("GitHub Release page:        {release_page}"),
+            format!("Asset download base URL:    {download_base}"),
+            String::new(),
+            "Embedded compliance files in this image:".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/PACKAGES.tsv".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/nodejs/LICENSE".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/SOURCE.txt".to_string(),
+            String::new(),
+            "Corresponding source archive contents (published on the same GitHub Release):".to_string(),
+            format!(
+                "  - Amazon Linux 2023 SRPMs ({} unique SRPMs for this arch, {} copyleft, releasever {releasever}):",
+                expected_srpms.len(),
+                copyleft_srpms.len()
+            ),
+            "      al2023-srpms.tar (merged multi-arch SRPM archive; see SHA256SUMS on the release)".to_string(),
+            format!("  - Node.js v{node_version} official source tarball:"),
+            format!(
+                "      {} (sha256: {})",
+                nodejs_info.source_tarball, nodejs_info.source_sha256
+            ),
+            format!(
+                "      {} (sha256: {})",
+                nodejs_info.shasums_file, nodejs_info.shasums_sha256
+            ),
+            "  - Per-arch inventory and verification manifests:".to_string(),
+            format!("      PACKAGES.tsv (this arch sha256: {packages_sha256})"),
+            format!("      LICENSES.txt (this arch sha256: {licenses_sha256})"),
+            format!("      SHA256SUMS   (this arch sha256: {sha256sums_sha256})"),
+            format!("      MANIFEST.json (this arch sha256: {manifest_sha256})"),
+            String::new(),
+            "How to retrieve and verify the Complete Corresponding Source:".to_string(),
+            "  mkdir -p runtime-node24-source && cd runtime-node24-source".to_string(),
+            format!("  curl -fsSLO {download_base}/SHA256SUMS"),
+            format!(
+                "  awk '{{print $2}}' SHA256SUMS | xargs -I{{}} curl -fsSLO {download_base}/{{}}"
+            ),
+            "  sha256sum -c SHA256SUMS".to_string(),
+            String::new(),
+            "Note: The merged multi-arch SHA256SUMS, MANIFEST.json, and finalized SOURCE.txt".to_string(),
+            "are published alongside the runtime disk images on the GitHub Release above.".to_string(),
+            String::new(),
+        ]
+    } else {
+        vec![
+            "Complete Corresponding Source for guest-sandbox runtime-node24".to_string(),
+            "==============================================================".to_string(),
+            String::new(),
+            format!("Runtime build key:          {}", args.build_key),
+            format!("Runtime OCI repository:     {runtime_repository}"),
+            format!("Source OCI repository:      {source_repository}"),
+            format!(
+                "Source OCI tag reference:   {source_repository}:{}",
+                args.build_key
+            ),
+            String::new(),
+            "Embedded compliance files in this image:".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/PACKAGES.tsv".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/nodejs/LICENSE".to_string(),
+            "  - /usr/share/licenses/guest-sandbox/SOURCE.txt".to_string(),
+            String::new(),
+            "Corresponding source archive contents:".to_string(),
+            format!(
+                "  - Amazon Linux 2023 SRPMs ({} unique SRPMs, {} copyleft, releasever {releasever}):",
+                expected_srpms.len(),
+                copyleft_srpms.len()
+            ),
+            format!("      al2023-srpms.tar (sha256: {srpms_tar_sha256})"),
+            format!("  - Node.js v{node_version} official source tarball:"),
+            format!(
+                "      {} (sha256: {})",
+                nodejs_info.source_tarball, nodejs_info.source_sha256
+            ),
+            format!(
+                "      {} (sha256: {})",
+                nodejs_info.shasums_file, nodejs_info.shasums_sha256
+            ),
+            "  - Inventory and verification manifests:".to_string(),
+            format!("      PACKAGES.tsv (sha256: {packages_sha256})"),
+            format!("      LICENSES.txt (sha256: {licenses_sha256})"),
+            format!("      SHA256SUMS   (sha256: {sha256sums_sha256})"),
+            format!("      MANIFEST.json (sha256: {manifest_sha256})"),
+            String::new(),
+            "How to retrieve and verify the Complete Corresponding Source:".to_string(),
+            format!(
+                "  oras pull {source_repository}:{} -o runtime-node24-source",
+                args.build_key
+            ),
+            "  (cd runtime-node24-source && sha256sum -c SHA256SUMS)".to_string(),
+            String::new(),
+            "Note: The exact immutable digest reference (runtime-node24-source@sha256:...)".to_string(),
+            "is recorded on the published runtime-node24 OCI artifact's manifest,".to_string(),
+            "com.vercel.guest-sandbox.corresponding-source annotation, and bundled".to_string(),
+            "SOURCE.txt layer.".to_string(),
+            String::new(),
+        ]
+    };
     fs::write(&args.source_notice_output, source_notice_lines.join("\n"))?;
     Ok(())
 }

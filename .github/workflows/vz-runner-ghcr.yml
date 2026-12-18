@@ -1,13 +1,8 @@
-name: Virtualization runner GHCR publication
+name: Virtualization runner release publication
 
 on:
   workflow_dispatch:
     inputs:
-      oci_repository:
-        description: OCI repository without tag or digest
-        required: true
-        default: ghcr.io/vercel-labs/guest-sandbox/vz-runner
-        type: string
       signing_mode:
         description: Code signing mode (developer-id requires Apple signing and notarization secrets)
         required: true
@@ -236,12 +231,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish OCI artifact
+    name: Publish GitHub Release
     needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -261,22 +255,11 @@ jobs:
             echo "::error::planned runner build does not match current main; rerun the workflow from main"
             exit 1
           fi
-      - name: Install ORAS
-        uses: oras-project/setup-oras@v1
       - name: Download runner artifact
         uses: actions/download-artifact@v4
         with:
           name: guest-sandbox-vz-darwin-arm64
           path: dist
-      - name: Validate artifact authority
-        env:
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
-        run: |
-          expected="ghcr.io/$GITHUB_REPOSITORY_OWNER/guest-sandbox/vz-runner"
-          if [ "$OCI_REPOSITORY" != "$expected" ]; then
-            echo "::error::OCI repository must be $expected"
-            exit 1
-          fi
       - name: Stage license and verify no unattributed Swift packages
         run: |
           set -euo pipefail
@@ -287,25 +270,35 @@ jobs:
           cp LICENSE dist/LICENSE
           test -s dist/LICENSE
           sha256sum dist/LICENSE | awk '{print $1 "  LICENSE"}' > dist/LICENSE.sha256
-      - name: Build manifest
+      - name: Build manifest and checksums
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
           PROTOCOL_VERSION: ${{ needs.build.outputs.protocol_version }}
           SIGNING: ${{ needs.build.outputs.signing }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          release_tag="runtime-vz-runner-${BUILD_KEY}"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          release_page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
+          {
+            echo "RELEASE_TAG=${release_tag}"
+            echo "RELEASE_DOWNLOAD_URL=${release_download_url}"
+            echo "RELEASE_PAGE_URL=${release_page_url}"
+          } >> "$GITHUB_ENV"
+
           arm64_sha=$(cut -d' ' -f1 dist/guest-sandbox-vz-darwin-arm64.sha256)
+          arm64_size=$(stat -c '%s' dist/guest-sandbox-vz-darwin-arm64)
           license_sha=$(cut -d' ' -f1 dist/LICENSE.sha256)
           jq -n \
-            --arg repository "$OCI_REPOSITORY" \
+            --arg repository "$release_download_url" \
             --arg build_key "$BUILD_KEY" \
             --arg version "$VERSION" \
             --arg source_revision "$SOURCE_REVISION" \
             --arg signing "$SIGNING" \
             --arg arm64_sha "$arm64_sha" \
+            --argjson arm64_size "$arm64_size" \
             --arg license_sha "$license_sha" \
             --argjson protocol_version "$PROTOCOL_VERSION" \
             '{
@@ -319,7 +312,8 @@ jobs:
               binaries: {
                 "darwin-arm64": {
                   file: "guest-sandbox-vz-darwin-arm64",
-                  sha256: $arm64_sha
+                  sha256: $arm64_sha,
+                  size: $arm64_size
                 }
               },
               licenses: {
@@ -331,40 +325,111 @@ jobs:
                 }
               }
             }' > dist/vz-runner-manifest.json
-      - name: Publish OCI artifact
-        working-directory: dist
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              guest-sandbox-vz-darwin-arm64 \
+              vz-runner-manifest.json \
+              LICENSE \
+              > SHA256SUMS
+          )
+      - name: Publish GitHub Release
         env:
           BUILD_KEY: ${{ needs.plan.outputs.build_key }}
-          GHCR_TOKEN: ${{ github.token }}
-          OCI_REPOSITORY: ${{ inputs.oci_repository }}
+          GH_TOKEN: ${{ github.token }}
+          PROTOCOL_VERSION: ${{ needs.build.outputs.protocol_version }}
+          SIGNING: ${{ needs.build.outputs.signing }}
           SOURCE_REVISION: ${{ needs.plan.outputs.source_revision }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          reference="$OCI_REPOSITORY:$BUILD_KEY"
-          oras push "$reference" \
-            --artifact-type application/vnd.vercel.guest-sandbox.vz-runner.v1 \
-            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "org.opencontainers.image.revision=$SOURCE_REVISION" \
-            --annotation "org.opencontainers.image.version=$VERSION" \
-            --annotation "org.opencontainers.image.licenses=MIT" \
-            guest-sandbox-vz-darwin-arm64:application/vnd.vercel.guest-sandbox.vz-runner.binary.v1 \
-            vz-runner-manifest.json:application/vnd.vercel.guest-sandbox.vz-runner.manifest.v1 \
-            LICENSE:text/plain
-          digest=$(oras manifest fetch --descriptor "$reference" | \
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          echo "DIGEST_REFERENCE=$OCI_REPOSITORY@$digest" >> "$GITHUB_ENV"
-      - name: Pull with workflow credentials and verify artifact
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $RELEASE_TAG already exists; refusing to overwrite immutable runtime assets"
+            exit 1
+          fi
+          target_sha=$(git rev-parse HEAD)
+          cat > release-notes.md <<EOF
+          Immutable runtime artifact release for \`guest-sandbox-vz\` (macOS Virtualization.framework runner).
+
+          - Build key: \`${BUILD_KEY}\`
+          - Version: \`${VERSION}\`
+          - Protocol version: \`${PROTOCOL_VERSION}\`
+          - Signing: \`${SIGNING}\`
+          - Source revision: \`${SOURCE_REVISION}\`
+          - License: MIT (see attached \`LICENSE\`)
+          EOF
+          gh release create "$RELEASE_TAG" \
+            dist/guest-sandbox-vz-darwin-arm64 \
+            dist/vz-runner-manifest.json \
+            dist/LICENSE \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$target_sha" \
+            --title "Runtime vz-runner (${BUILD_KEY})" \
+            --notes-file release-notes.md \
+            --latest=false
+      - name: Verify anonymous public download and emit runtime-lock.json snippet
+        env:
+          BUILD_KEY: ${{ needs.plan.outputs.build_key }}
+          PROTOCOL_VERSION: ${{ needs.build.outputs.protocol_version }}
+          SIGNING: ${{ needs.build.outputs.signing }}
         run: |
           set -euo pipefail
           mkdir verify
-          oras pull "$DIGEST_REFERENCE" -o verify
+          for asset in guest-sandbox-vz-darwin-arm64 vz-runner-manifest.json LICENSE SHA256SUMS; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              "${RELEASE_DOWNLOAD_URL}/${asset}" \
+              -o "verify/${asset}"
+          done
+          (cd verify && sha256sum -c SHA256SUMS)
+
           expected=$(jq -er '.binaries["darwin-arm64"].sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
+          expected_size=$(jq -er '.binaries["darwin-arm64"].size' verify/vz-runner-manifest.json)
           actual=$(sha256sum verify/guest-sandbox-vz-darwin-arm64 | cut -d' ' -f1)
+          actual_size=$(stat -c '%s' verify/guest-sandbox-vz-darwin-arm64)
           test "$actual" = "$expected"
+          test "$actual_size" = "$expected_size"
+
           expected_license=$(jq -er '.licenses.license.sha256 | select(test("^[0-9a-f]{64}$"))' verify/vz-runner-manifest.json)
           actual_license=$(sha256sum verify/LICENSE | cut -d' ' -f1)
           test "$actual_license" = "$expected_license"
           test -s verify/LICENSE
-          echo "Published verified runner artifact: $DIGEST_REFERENCE"
+
+          snippet=$(jq -n \
+            --arg reference "$RELEASE_DOWNLOAD_URL" \
+            --argjson protocol_version "$PROTOCOL_VERSION" \
+            --arg build_key "$BUILD_KEY" \
+            --arg signing "$SIGNING" \
+            --arg sha "$actual" \
+            --argjson size "$actual_size" \
+            '{
+              vz: {
+                reference: $reference,
+                protocol_version: $protocol_version,
+                build_key: $build_key,
+                signing: $signing,
+                binaries: {
+                  "darwin-arm64": {
+                    file: "guest-sandbox-vz-darwin-arm64",
+                    sha256: $sha,
+                    size: $size
+                  }
+                }
+              }
+            }')
+
+          echo "Published verified runner release: $RELEASE_PAGE_URL"
+          {
+            echo "### Published vz-runner GitHub Release"
+            echo ""
+            echo "- Release: $RELEASE_PAGE_URL"
+            echo "- Reference: \`$RELEASE_DOWNLOAD_URL\`"
+            echo "- \`guest-sandbox-vz-darwin-arm64\` SHA-256: \`$actual\` ($actual_size bytes)"
+            echo ""
+            echo "#### \`runtime-lock.json\` snippet (\`runners.vz\`)"
+            echo ""
+            echo '```json'
+            echo "$snippet"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
