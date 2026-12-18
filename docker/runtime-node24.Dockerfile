@@ -88,7 +88,7 @@ RUN set -eu \
        '' \
        '3. Complete Corresponding Source' \
        '   - See /usr/share/licenses/guest-sandbox/SOURCE.txt for retrieval' \
-       '     instructions and the published sibling OCI corresponding-source artifact.' \
+       '     instructions and the published GitHub Release corresponding-source archive.' \
        > /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt \
   && printf '%s\n' \
        'Complete Corresponding Source for guest-sandbox runtime-node24' \
@@ -101,10 +101,9 @@ RUN set -eu \
        '- Third-party notices:      /usr/share/licenses/guest-sandbox/THIRD_PARTY_NOTICES.txt' \
        '- Node.js license:          /usr/share/licenses/guest-sandbox/nodejs/LICENSE' \
        '' \
-       'For official GHCR-published runtime-node24 images, this file is updated during' \
-       'the release build with the exact sibling GHCR OCI artifact reference' \
-       '(ghcr.io/<owner>/guest-sandbox/runtime-node24-source) archiving all matching' \
-       "Amazon Linux 2023 SRPMs and the official Node.js v${NODE_VERSION} source tarball." \
+       'For official published runtime-node24 images, this file is updated during' \
+       'the release build with the exact public GitHub Release URL archiving all' \
+       "matching Amazon Linux 2023 SRPMs and the official Node.js v${NODE_VERSION} source tarball." \
        '' \
        'Upstream source locations:' \
        "- Amazon Linux 2023 SRPMs (releasever ${releasever}):" \

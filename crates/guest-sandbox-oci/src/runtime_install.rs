@@ -1,16 +1,16 @@
-//! Pinned GHCR runtime artifact installer and local cache verifier.
+//! Pinned runtime artifact installer and local cache verifier.
 
 use crate::{
     client::{find_artifact_descriptor, FetchedManifest, OciClient, OciClientConfig},
     error::{OciError, OciResult},
     reference::ImageReference,
     runtime_lock::{
-        current_host_arch, current_host_target, CompressedBinaryArtifact, KernelArchArtifacts,
-        PlainArtifact, RuntimeLock, RUNTIME_LOCK_SCHEMA_VERSION,
+        current_host_arch, current_host_target, ArtifactReference, CompressedBinaryArtifact,
+        KernelArchArtifacts, PlainArtifact, RuntimeLock, RUNTIME_LOCK_SCHEMA_VERSION,
     },
     sparse::{
         atomic_write_bytes, decompress_zstd_verified_cancellable, open_regular_nofollow,
-        reject_if_symlink, sha256_file_hex, validate_ext4_magic,
+        reject_if_symlink, sha256_bytes, sha256_file_hex, validate_ext4_magic,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -257,7 +257,7 @@ struct StatusCheck {
     key: String,
 }
 
-/// Installs and verifies GHCR artifacts pinned in a [`RuntimeLock`].
+/// Installs and verifies runtime artifacts pinned in a [`RuntimeLock`].
 #[derive(Debug)]
 pub struct RuntimeInstaller {
     lock: RuntimeLock,
@@ -495,7 +495,7 @@ impl RuntimeInstaller {
         for component in needed {
             if let Some(cb) = progress {
                 cb(&format!(
-                    "Pulling pinned {} runtime artifact from GHCR",
+                    "Pulling pinned {} runtime artifact",
                     component.as_str()
                 ));
             }
@@ -580,13 +580,24 @@ impl RuntimeInstaller {
     }
 
     fn immutable_kernel_paths(&self, kernel_arch: &KernelArchArtifacts) -> (PathBuf, PathBuf) {
-        let dir_key = self.lock.kernel.reference.split_once("@sha256:").map_or(
-            kernel_arch.vmlinux_zst.uncompressed_sha256.as_str(),
-            |(_, hex)| hex,
-        );
+        let dir_key = if let Some((_, hex)) = self.lock.kernel.reference.split_once("@sha256:") {
+            hex.to_ascii_lowercase()
+        } else {
+            // Hash both kernel and initrd content digests together so updating only the
+            // initrd never collides with an earlier cached pair under by-sha256/.
+            let combined = format!(
+                "{}:{}",
+                kernel_arch
+                    .vmlinux_zst
+                    .uncompressed_sha256
+                    .to_ascii_lowercase(),
+                kernel_arch.initrd_gz.sha256.to_ascii_lowercase(),
+            );
+            sha256_bytes(combined.as_bytes())
+        };
         (
-            self.immutable_binary_path(dir_key, &format!("vmlinux-{}", self.target_arch)),
-            self.immutable_binary_path(dir_key, &format!("initrd-{}.cpio.gz", self.target_arch)),
+            self.immutable_binary_path(&dir_key, &format!("vmlinux-{}", self.target_arch)),
+            self.immutable_binary_path(&dir_key, &format!("initrd-{}.cpio.gz", self.target_arch)),
         )
     }
 
@@ -829,38 +840,20 @@ impl RuntimeInstaller {
         receipt: &mut InstalledLockState,
     ) -> OciResult<()> {
         let kernel_arch = self.lock.kernel_for_arch(&self.target_arch)?;
-        let img_ref = ImageReference::parse(&self.lock.kernel.reference)?;
-        let manifest = fetch_single_manifest(client, &img_ref).await?;
-
-        let vmlinux_desc = require_verified_layer(
-            &manifest,
-            &img_ref,
-            &kernel_arch.vmlinux_zst.file,
-            VMLINUX_MEDIA_TYPE,
-            "kernel.vmlinux_zst",
-            &kernel_arch.vmlinux_zst.compressed_sha256,
-        )?;
-        let initrd_layer = require_verified_layer(
-            &manifest,
-            &img_ref,
-            &kernel_arch.initrd_gz.file,
-            INITRD_MEDIA_TYPE,
-            "kernel.initrd_gz",
-            &kernel_arch.initrd_gz.sha256,
-        )?;
-
         let staging = tempfile::Builder::new()
             .prefix(".tmp-kernel-")
             .tempdir_in(&self.paths.runtime_dir)?;
         let zst_path = staging.path().join(&kernel_arch.vmlinux_zst.file);
-        client
-            .download_blob_to_file(
-                &img_ref,
-                &vmlinux_desc.digest,
-                &zst_path,
-                MAX_KERNEL_OR_BINARY_BYTES,
-            )
-            .await?;
+        let initrd_tmp = staging.path().join(&kernel_arch.initrd_gz.file);
+
+        download_kernel_assets(
+            client,
+            &self.lock.kernel.reference,
+            kernel_arch,
+            &zst_path,
+            &initrd_tmp,
+        )
+        .await?;
 
         let kernel_staged = staging.path().join(format!("vmlinux-{}", self.target_arch));
         decompress_zstd_blocking(
@@ -873,22 +866,6 @@ impl RuntimeInstaller {
             0o644,
         )
         .await?;
-
-        let initrd_tmp = staging.path().join(&kernel_arch.initrd_gz.file);
-        let initrd_len = client
-            .download_blob_to_file(
-                &img_ref,
-                &initrd_layer.digest,
-                &initrd_tmp,
-                MAX_KERNEL_OR_BINARY_BYTES,
-            )
-            .await?;
-        if initrd_len != kernel_arch.initrd_gz.size {
-            return Err(OciError::DigestMismatch(format!(
-                "initrd size {initrd_len} differed from lock {}",
-                kernel_arch.initrd_gz.size
-            )));
-        }
 
         // Publish both files into an immutable digest-keyed pair before updating shared aliases
         // so concurrent pulls never expose a mismatched kernel/initrd pair.
@@ -987,36 +964,21 @@ impl RuntimeInstaller {
     ) -> OciResult<()> {
         let ov = self.lock.openvmm_runner()?;
         let bin = self.selected_openvmm_binary()?.clone();
-        let img_ref = ImageReference::parse(&ov.reference)?;
-        let manifest = fetch_single_manifest(client, &img_ref).await?;
-        let layer = find_artifact_descriptor(&manifest, &bin.file, OPENVMM_MEDIA_TYPE).ok_or_else(
-            || {
-                OciError::InvalidManifest(format!(
-                    "OCI artifact {img_ref} missing layer {}",
-                    bin.file
-                ))
-            },
-        )?;
-        verify_layer_digest(&bin.file, &layer.digest, &bin.compressed_sha256)?;
-
         let staging = tempfile::Builder::new()
             .prefix(".tmp-openvmm-")
             .tempdir_in(&self.paths.runtime_dir)?;
         let zst_path = staging.path().join(&bin.file);
-        let len = client
-            .download_blob_to_file(
-                &img_ref,
-                &layer.digest,
-                &zst_path,
-                MAX_KERNEL_OR_BINARY_BYTES,
-            )
-            .await?;
-        if len != bin.compressed_size {
-            return Err(OciError::DigestMismatch(format!(
-                "downloaded {} size {len} differed from lock {}",
-                bin.file, bin.compressed_size
-            )));
-        }
+        download_pinned_file(
+            client,
+            &ov.reference,
+            &bin.file,
+            OPENVMM_MEDIA_TYPE,
+            &bin.compressed_sha256,
+            bin.compressed_size,
+            &zst_path,
+            MAX_KERNEL_OR_BINARY_BYTES,
+        )
+        .await?;
 
         let immutable_dest = self.immutable_binary_path(&bin.uncompressed_sha256, "openvmm.exe");
         decompress_zstd_blocking(
@@ -1052,30 +1014,21 @@ impl RuntimeInstaller {
         dest: &Path,
         immutable_dest: &Path,
     ) -> OciResult<()> {
-        let img_ref = ImageReference::parse(reference)?;
-        let manifest = fetch_single_manifest(client, &img_ref).await?;
-        let layer =
-            find_artifact_descriptor(&manifest, &artifact.file, media_type).ok_or_else(|| {
-                OciError::InvalidManifest(format!(
-                    "OCI artifact {img_ref} missing layer {}",
-                    artifact.file
-                ))
-            })?;
-        verify_layer_digest(&artifact.file, &layer.digest, &artifact.sha256)?;
-
         let staging = tempfile::Builder::new()
             .prefix(".tmp-bin-")
             .tempdir_in(&self.paths.runtime_dir)?;
         let tmp = staging.path().join(&artifact.file);
-        let len = client
-            .download_blob_to_file(&img_ref, &layer.digest, &tmp, MAX_KERNEL_OR_BINARY_BYTES)
-            .await?;
-        if len != artifact.size {
-            return Err(OciError::DigestMismatch(format!(
-                "downloaded {} size {len} differed from lock {}",
-                artifact.file, artifact.size
-            )));
-        }
+        download_pinned_file(
+            client,
+            reference,
+            &artifact.file,
+            media_type,
+            &artifact.sha256,
+            artifact.size,
+            &tmp,
+            MAX_KERNEL_OR_BINARY_BYTES,
+        )
+        .await?;
         persist_file_atomic(&tmp, immutable_dest, 0o755)?;
         persist_file_atomic(&tmp, dest, 0o755)
     }
@@ -1089,35 +1042,21 @@ impl RuntimeInstaller {
             .lock
             .default_image_for_arch(&self.target_arch)?
             .disk_zst;
-        let img_ref = ImageReference::parse(&self.lock.default_image.reference)?;
-        let manifest = fetch_single_manifest(client, &img_ref).await?;
-        let layer = find_artifact_descriptor(&manifest, &disk.file, NODE24_DISK_MEDIA_TYPE)
-            .ok_or_else(|| {
-                OciError::InvalidManifest(format!(
-                    "node24 runtime artifact {} missing {}",
-                    img_ref, disk.file
-                ))
-            })?;
-        verify_layer_digest(&disk.file, &layer.digest, &disk.compressed_sha256)?;
-
         let staging = tempfile::Builder::new()
             .prefix(".tmp-node24-")
             .tempdir_in(&self.paths.images_dir)?;
         let zst_path = staging.path().join(&disk.file);
-        let len = client
-            .download_blob_to_file(
-                &img_ref,
-                &layer.digest,
-                &zst_path,
-                MAX_COMPRESSED_ROOTFS_BYTES,
-            )
-            .await?;
-        if len != disk.compressed_size {
-            return Err(OciError::DigestMismatch(format!(
-                "node24 compressed disk size {len} differed from lock {}",
-                disk.compressed_size
-            )));
-        }
+        download_pinned_file(
+            client,
+            &self.lock.default_image.reference,
+            &disk.file,
+            NODE24_DISK_MEDIA_TYPE,
+            &disk.compressed_sha256,
+            disk.compressed_size,
+            &zst_path,
+            MAX_COMPRESSED_ROOTFS_BYTES,
+        )
+        .await?;
 
         let dest = self.paths.default_image_path();
         decompress_zstd_blocking(
@@ -1235,6 +1174,127 @@ async fn decompress_zstd_blocking(
         let _ = handle.join();
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_pinned_file(
+    client: &OciClient,
+    reference: &str,
+    file: &str,
+    oci_media_type: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    dest: &Path,
+    max_bytes: u64,
+) -> OciResult<()> {
+    match ArtifactReference::parse(reference)? {
+        ArtifactReference::HttpsBaseUrl(base_url) => {
+            let url = ArtifactReference::asset_url_for_base(&base_url, file)?;
+            client
+                .download_url_to_file(&url, expected_sha256, Some(expected_size), dest, max_bytes)
+                .await?;
+            Ok(())
+        }
+        ArtifactReference::OciDigest(img_ref) => {
+            let manifest = fetch_single_manifest(client, &img_ref).await?;
+            let layer =
+                find_artifact_descriptor(&manifest, file, oci_media_type).ok_or_else(|| {
+                    OciError::InvalidManifest(format!(
+                        "OCI artifact {img_ref} missing layer {file}"
+                    ))
+                })?;
+            verify_layer_digest(file, &layer.digest, expected_sha256)?;
+            let len = client
+                .download_blob_to_file(&img_ref, &layer.digest, dest, max_bytes)
+                .await?;
+            if len != expected_size {
+                return Err(OciError::DigestMismatch(format!(
+                    "downloaded {file} size {len} differed from lock {expected_size}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn download_kernel_assets(
+    client: &OciClient,
+    reference: &str,
+    kernel_arch: &KernelArchArtifacts,
+    zst_path: &Path,
+    initrd_tmp: &Path,
+) -> OciResult<()> {
+    match ArtifactReference::parse(reference)? {
+        ArtifactReference::HttpsBaseUrl(base_url) => {
+            let vmlinux_url =
+                ArtifactReference::asset_url_for_base(&base_url, &kernel_arch.vmlinux_zst.file)?;
+            client
+                .download_url_to_file(
+                    &vmlinux_url,
+                    &kernel_arch.vmlinux_zst.compressed_sha256,
+                    Some(kernel_arch.vmlinux_zst.compressed_size),
+                    zst_path,
+                    MAX_KERNEL_OR_BINARY_BYTES,
+                )
+                .await?;
+
+            let initrd_url =
+                ArtifactReference::asset_url_for_base(&base_url, &kernel_arch.initrd_gz.file)?;
+            client
+                .download_url_to_file(
+                    &initrd_url,
+                    &kernel_arch.initrd_gz.sha256,
+                    Some(kernel_arch.initrd_gz.size),
+                    initrd_tmp,
+                    MAX_KERNEL_OR_BINARY_BYTES,
+                )
+                .await?;
+        }
+        ArtifactReference::OciDigest(img_ref) => {
+            let manifest = fetch_single_manifest(client, &img_ref).await?;
+            let vmlinux_desc = require_verified_layer(
+                &manifest,
+                &img_ref,
+                &kernel_arch.vmlinux_zst.file,
+                VMLINUX_MEDIA_TYPE,
+                "kernel.vmlinux_zst",
+                &kernel_arch.vmlinux_zst.compressed_sha256,
+            )?;
+            let initrd_layer = require_verified_layer(
+                &manifest,
+                &img_ref,
+                &kernel_arch.initrd_gz.file,
+                INITRD_MEDIA_TYPE,
+                "kernel.initrd_gz",
+                &kernel_arch.initrd_gz.sha256,
+            )?;
+
+            client
+                .download_blob_to_file(
+                    &img_ref,
+                    &vmlinux_desc.digest,
+                    zst_path,
+                    MAX_KERNEL_OR_BINARY_BYTES,
+                )
+                .await?;
+
+            let initrd_len = client
+                .download_blob_to_file(
+                    &img_ref,
+                    &initrd_layer.digest,
+                    initrd_tmp,
+                    MAX_KERNEL_OR_BINARY_BYTES,
+                )
+                .await?;
+            if initrd_len != kernel_arch.initrd_gz.size {
+                return Err(OciError::DigestMismatch(format!(
+                    "initrd size {initrd_len} differed from lock {}",
+                    kernel_arch.initrd_gz.size
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn fetch_single_manifest(
@@ -2086,6 +2146,434 @@ mod tests {
                 .ensure_components(&[RuntimeComponent::Openvmm], false, false, None)
                 .await,
             Err(OciError::PlatformNotFound { .. })
+        ));
+
+        handle.abort();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn start_mock_github_releases() -> (
+        String,
+        RuntimeLock,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        #[derive(Clone)]
+        struct MockReleaseState {
+            assets: HashMap<String, Vec<u8>>,
+            requests: Arc<AtomicUsize>,
+            auth_headers_seen: Arc<AtomicUsize>,
+        }
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let auth_headers_seen = Arc::new(AtomicUsize::new(0));
+        let mut assets = HashMap::new();
+
+        let kernel_arm_raw = b"fake-release-vmlinux-arm64".to_vec();
+        let kernel_arm_zst = zstd_compress(&kernel_arm_raw);
+        let initrd_arm_gz = b"fake-release-initrd-arm64".to_vec();
+
+        let kernel_x86_raw = b"fake-release-vmlinux-x86_64".to_vec();
+        let kernel_x86_zst = zstd_compress(&kernel_x86_raw);
+        let initrd_x86_gz = b"fake-release-initrd-x86_64".to_vec();
+
+        let vz_bin = b"fake-release-guest-sandbox-vz".to_vec();
+        let fc_x86_bin = b"fake-release-firecracker-x86_64".to_vec();
+        let openvmm_x86_raw = b"MZ-fake-release-openvmm-x86_64".to_vec();
+        let openvmm_x86_zst = zstd_compress(&openvmm_x86_raw);
+
+        let mut ext4_arm_raw = vec![0_u8; 2 * 1024 * 1024];
+        ext4_arm_raw[0x438] = 0x53;
+        ext4_arm_raw[0x439] = 0xEF;
+        ext4_arm_raw[1024 * 1024..1024 * 1024 + 14].copy_from_slice(b"release-arm-24");
+        let ext4_arm_zst = zstd_compress(&ext4_arm_raw);
+
+        let mut ext4_x86_raw = vec![0_u8; 2 * 1024 * 1024];
+        ext4_x86_raw[0x438] = 0x53;
+        ext4_x86_raw[0x439] = 0xEF;
+        ext4_x86_raw[1024 * 1024..1024 * 1024 + 14].copy_from_slice(b"release-x86-24");
+        let ext4_x86_zst = zstd_compress(&ext4_x86_raw);
+
+        assets.insert(
+            "runtime-kernel-test/vmlinux-arm64.zst".to_string(),
+            kernel_arm_zst.clone(),
+        );
+        assets.insert(
+            "runtime-kernel-test/initrd-arm64.cpio.gz".to_string(),
+            initrd_arm_gz.clone(),
+        );
+        assets.insert(
+            "runtime-kernel-test/vmlinux-x86_64.zst".to_string(),
+            kernel_x86_zst.clone(),
+        );
+        assets.insert(
+            "runtime-kernel-test/initrd-x86_64.cpio.gz".to_string(),
+            initrd_x86_gz.clone(),
+        );
+        assets.insert(
+            "runtime-vz-runner-test/guest-sandbox-vz-darwin-arm64".to_string(),
+            vz_bin.clone(),
+        );
+        assets.insert(
+            "runtime-firecracker-test/firecracker-linux-x86_64".to_string(),
+            fc_x86_bin.clone(),
+        );
+        assets.insert(
+            "runtime-openvmm-test/openvmm-windows-x86_64.exe.zst".to_string(),
+            openvmm_x86_zst.clone(),
+        );
+        assets.insert(
+            "runtime-node24-test/node24-arm64.ext4.zst".to_string(),
+            ext4_arm_zst.clone(),
+        );
+        assets.insert(
+            "runtime-node24-test/node24-x86_64.ext4.zst".to_string(),
+            ext4_x86_zst.clone(),
+        );
+
+        let state = MockReleaseState {
+            assets,
+            requests: Arc::clone(&requests),
+            auth_headers_seen: Arc::clone(&auth_headers_seen),
+        };
+
+        let app = Router::new()
+            // Mirror GitHub Releases: /releases/download/<tag>/<file> -> 302 -> /cdn/<tag>/<file>
+            .route(
+                "/vercel-labs/guest-sandbox/releases/download/{tag}/{file}",
+                get(
+                    |State(st): State<MockReleaseState>,
+                     headers: axum::http::HeaderMap,
+                     AxumPath((tag, file)): AxumPath<(String, String)>| async move {
+                        st.requests.fetch_add(1, Ordering::SeqCst);
+                        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                            st.auth_headers_seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let key = format!("{tag}/{file}");
+                        if !st.assets.contains_key(&key) {
+                            return AxumResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        AxumResponse::builder()
+                            .status(StatusCode::FOUND)
+                            .header(axum::http::header::LOCATION, format!("/cdn/{tag}/{file}"))
+                            .body(Body::empty())
+                            .unwrap()
+                    },
+                ),
+            )
+            .route(
+                "/cdn/{tag}/{file}",
+                get(
+                    |State(st): State<MockReleaseState>,
+                     headers: axum::http::HeaderMap,
+                     AxumPath((tag, file)): AxumPath<(String, String)>| async move {
+                        st.requests.fetch_add(1, Ordering::SeqCst);
+                        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                            st.auth_headers_seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let key = format!("{tag}/{file}");
+                        match st.assets.get(&key) {
+                            Some(bytes) => AxumResponse::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", bytes.len().to_string())
+                                .body(Body::from(bytes.clone()))
+                                .unwrap(),
+                            None => AxumResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap(),
+                        }
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}/vercel-labs/guest-sandbox/releases/download");
+        let lock = RuntimeLock {
+            schema_version: 2,
+            kernel: KernelLockEntry {
+                reference: format!("{base}/runtime-kernel-test"),
+                build_key: "kata-test".to_string(),
+                arches: BTreeMap::from([
+                    (
+                        "arm64".to_string(),
+                        KernelArchArtifacts {
+                            vmlinux_zst: CompressedKernelArtifact {
+                                file: "vmlinux-arm64.zst".to_string(),
+                                compressed_sha256: blob_sha256(&kernel_arm_zst),
+                                compressed_size: kernel_arm_zst.len() as u64,
+                                uncompressed_sha256: blob_sha256(&kernel_arm_raw),
+                                uncompressed_size: kernel_arm_raw.len() as u64,
+                            },
+                            initrd_gz: PlainArtifact {
+                                file: "initrd-arm64.cpio.gz".to_string(),
+                                sha256: blob_sha256(&initrd_arm_gz),
+                                size: initrd_arm_gz.len() as u64,
+                            },
+                        },
+                    ),
+                    (
+                        "x86_64".to_string(),
+                        KernelArchArtifacts {
+                            vmlinux_zst: CompressedKernelArtifact {
+                                file: "vmlinux-x86_64.zst".to_string(),
+                                compressed_sha256: blob_sha256(&kernel_x86_zst),
+                                compressed_size: kernel_x86_zst.len() as u64,
+                                uncompressed_sha256: blob_sha256(&kernel_x86_raw),
+                                uncompressed_size: kernel_x86_raw.len() as u64,
+                            },
+                            initrd_gz: PlainArtifact {
+                                file: "initrd-x86_64.cpio.gz".to_string(),
+                                sha256: blob_sha256(&initrd_x86_gz),
+                                size: initrd_x86_gz.len() as u64,
+                            },
+                        },
+                    ),
+                ]),
+            },
+            runners: RunnersLockEntry {
+                vz: RunnerLockEntry {
+                    reference: format!("{base}/runtime-vz-runner-test"),
+                    protocol_version: 1,
+                    build_key: "vz-test".to_string(),
+                    signing: "ad-hoc".to_string(),
+                    binaries: BTreeMap::from([(
+                        "darwin-arm64".to_string(),
+                        PlainArtifact {
+                            file: "guest-sandbox-vz-darwin-arm64".to_string(),
+                            sha256: blob_sha256(&vz_bin),
+                            size: vz_bin.len() as u64,
+                        },
+                    )]),
+                },
+                firecracker: Some(FirecrackerRunnerLockEntry {
+                    reference: format!("{base}/runtime-firecracker-test"),
+                    version: "v1.18.0".to_string(),
+                    binaries: BTreeMap::from([(
+                        "linux-x86_64".to_string(),
+                        PlainArtifact {
+                            file: "firecracker-linux-x86_64".to_string(),
+                            sha256: blob_sha256(&fc_x86_bin),
+                            size: fc_x86_bin.len() as u64,
+                        },
+                    )]),
+                }),
+                openvmm: Some(OpenvmmRunnerLockEntry {
+                    reference: format!("{base}/runtime-openvmm-test"),
+                    version: "v0.6.0".to_string(),
+                    build_key: "openvmm-test".to_string(),
+                    binaries: BTreeMap::from([(
+                        "windows-x86_64".to_string(),
+                        CompressedBinaryArtifact {
+                            file: "openvmm-windows-x86_64.exe.zst".to_string(),
+                            compressed_sha256: blob_sha256(&openvmm_x86_zst),
+                            compressed_size: openvmm_x86_zst.len() as u64,
+                            uncompressed_sha256: blob_sha256(&openvmm_x86_raw),
+                            uncompressed_size: openvmm_x86_raw.len() as u64,
+                        },
+                    )]),
+                }),
+            },
+            default_image: DefaultImageLockEntry {
+                runtime: "node24".to_string(),
+                reference: format!("{base}/runtime-node24-test"),
+                build_key: "node24-test".to_string(),
+                arches: BTreeMap::from([
+                    (
+                        "arm64".to_string(),
+                        DefaultImageArchArtifacts {
+                            disk_zst: CompressedExt4Artifact {
+                                file: "node24-arm64.ext4.zst".to_string(),
+                                compressed_sha256: blob_sha256(&ext4_arm_zst),
+                                compressed_size: ext4_arm_zst.len() as u64,
+                                expanded_sha256: blob_sha256(&ext4_arm_raw),
+                                expanded_size: ext4_arm_raw.len() as u64,
+                            },
+                        },
+                    ),
+                    (
+                        "x86_64".to_string(),
+                        DefaultImageArchArtifacts {
+                            disk_zst: CompressedExt4Artifact {
+                                file: "node24-x86_64.ext4.zst".to_string(),
+                                compressed_sha256: blob_sha256(&ext4_x86_zst),
+                                compressed_size: ext4_x86_zst.len() as u64,
+                                expanded_sha256: blob_sha256(&ext4_x86_raw),
+                                expanded_size: ext4_x86_raw.len() as u64,
+                            },
+                        },
+                    ),
+                ]),
+            },
+        };
+        lock.validate().expect("mock release lock must validate");
+        (addr, lock, requests, auth_headers_seen, handle)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn runtime_installer_pulls_verifies_and_caches_https_release_assets() {
+        let (_addr, lock, requests, auth_headers_seen, handle) = start_mock_github_releases().await;
+
+        // 1. macOS arm64 (kernel + vz-runner + node24) via 302 redirect without credentials
+        let mac_dir = tempfile::tempdir().unwrap();
+        let mac_paths = RuntimeInstallPaths {
+            runtime_dir: mac_dir.path().join("runtime"),
+            images_dir: mac_dir.path().join("images"),
+            default_image_filename: "default.ext4".to_string(),
+        };
+        let mac_installer =
+            RuntimeInstaller::new(lock.clone(), mac_paths.clone(), test_client_config())
+                .with_target("arm64", "darwin-arm64");
+        let mac_components = mac_installer.default_components();
+        let report = mac_installer
+            .ensure_components(mac_components, false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(report.pulled, mac_components);
+        assert!(report.cached.is_empty());
+        assert_eq!(
+            fs::read(&report.kernel_path).unwrap(),
+            b"fake-release-vmlinux-arm64"
+        );
+        assert_eq!(
+            fs::read(&report.initrd_path).unwrap(),
+            b"fake-release-initrd-arm64"
+        );
+        assert_eq!(
+            fs::read(&report.vz_runner_path).unwrap(),
+            b"fake-release-guest-sandbox-vz"
+        );
+        validate_ext4_magic(&mac_paths.default_image_path()).unwrap();
+
+        // Confirm immutable kernel cache key changes if only initrd changes.
+        let mut modified_initrd_lock = lock.clone();
+        modified_initrd_lock
+            .kernel
+            .arches
+            .get_mut("arm64")
+            .unwrap()
+            .initrd_gz
+            .sha256 = "f".repeat(64);
+        let other_installer = RuntimeInstaller::new(
+            modified_initrd_lock,
+            mac_paths.clone(),
+            test_client_config(),
+        )
+        .with_target("arm64", "darwin-arm64");
+        let (other_imm_kernel, _) = other_installer
+            .immutable_kernel_paths(other_installer.lock.kernel_for_arch("arm64").unwrap());
+        assert_ne!(other_imm_kernel, report.immutable_kernel_path);
+
+        // Offline reuse makes zero additional HTTP requests.
+        let reqs_after_mac = requests.load(Ordering::SeqCst);
+        let cached = mac_installer
+            .ensure_components(mac_components, true, false, None)
+            .await
+            .unwrap();
+        assert!(cached.pulled.is_empty());
+        assert_eq!(cached.cached, mac_components);
+        assert_eq!(requests.load(Ordering::SeqCst), reqs_after_mac);
+
+        // 2. Linux x86_64 (firecracker) and Windows x86_64 (openvmm)
+        let linux_dir = tempfile::tempdir().unwrap();
+        let linux_installer = RuntimeInstaller::new(
+            lock.clone(),
+            RuntimeInstallPaths {
+                runtime_dir: linux_dir.path().join("runtime"),
+                images_dir: linux_dir.path().join("images"),
+                default_image_filename: "default.ext4".to_string(),
+            },
+            test_client_config(),
+        )
+        .with_target("x86_64", "linux-x86_64");
+        let linux_report = linux_installer
+            .ensure_components(linux_installer.default_components(), false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(&linux_report.firecracker_path).unwrap(),
+            b"fake-release-firecracker-x86_64"
+        );
+
+        let win_dir = tempfile::tempdir().unwrap();
+        let win_installer = RuntimeInstaller::new(
+            lock.clone(),
+            RuntimeInstallPaths {
+                runtime_dir: win_dir.path().join("runtime"),
+                images_dir: win_dir.path().join("images"),
+                default_image_filename: "default.ext4".to_string(),
+            },
+            test_client_config(),
+        )
+        .with_target("x86_64", "windows-x86_64");
+        let win_report = win_installer
+            .ensure_components(win_installer.default_components(), false, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(win_report.immutable_openvmm_path.as_ref().unwrap()).unwrap(),
+            b"MZ-fake-release-openvmm-x86_64"
+        );
+
+        // Anonymous downloads never transmit Authorization headers.
+        assert_eq!(auth_headers_seen.load(Ordering::SeqCst), 0);
+
+        // 3. Tampered hash in lockfile fails with DigestMismatch and leaves cache clean.
+        let mut bad_hash_lock = lock.clone();
+        bad_hash_lock
+            .runners
+            .vz
+            .binaries
+            .get_mut("darwin-arm64")
+            .unwrap()
+            .sha256 = "e".repeat(64);
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_paths = RuntimeInstallPaths {
+            runtime_dir: bad_dir.path().join("runtime"),
+            images_dir: bad_dir.path().join("images"),
+            default_image_filename: "default.ext4".to_string(),
+        };
+        let bad_installer =
+            RuntimeInstaller::new(bad_hash_lock, bad_paths.clone(), test_client_config())
+                .with_target("arm64", "darwin-arm64");
+        assert!(matches!(
+            bad_installer
+                .ensure_components(&[RuntimeComponent::VzRunner], false, false, None)
+                .await
+                .unwrap_err(),
+            OciError::DigestMismatch(_)
+        ));
+        assert!(!bad_paths.vz_runner_path().exists());
+
+        // 4. Size mismatch fails fast with DigestMismatch.
+        let mut bad_size_lock = lock;
+        bad_size_lock
+            .runners
+            .vz
+            .binaries
+            .get_mut("darwin-arm64")
+            .unwrap()
+            .size += 1;
+        let bad_size_installer =
+            RuntimeInstaller::new(bad_size_lock, bad_paths.clone(), test_client_config())
+                .with_target("arm64", "darwin-arm64");
+        assert!(matches!(
+            bad_size_installer
+                .ensure_components(&[RuntimeComponent::VzRunner], false, false, None)
+                .await
+                .unwrap_err(),
+            OciError::DigestMismatch(_)
         ));
 
         handle.abort();

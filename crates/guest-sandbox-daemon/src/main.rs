@@ -20,7 +20,7 @@ struct Args {
     #[arg(long)]
     image: Option<PathBuf>,
 
-    /// Disable automatic GHCR runtime/image downloads; require pre-cached or explicit artifacts.
+    /// Disable automatic runtime/image downloads; require pre-cached or explicit artifacts.
     #[arg(long, env = "GUEST_SANDBOX_OFFLINE", conflicts_with = "in_memory")]
     offline: bool,
 

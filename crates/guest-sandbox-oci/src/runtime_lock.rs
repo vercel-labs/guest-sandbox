@@ -1,11 +1,132 @@
-//! Pinned GHCR runtime artifact lockfile schema (v2) and verification helpers.
+//! Pinned runtime artifact lockfile schema (v2) and verification helpers.
 
 use crate::error::{OciError, OciResult};
+use crate::reference::ImageReference;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Default embedded runtime lockfile pinned to exact verified GHCR digests.
+/// Default embedded runtime lockfile pinned to exact verified artifact hashes.
 pub const EMBEDDED_RUNTIME_LOCK_JSON: &str = include_str!("../../../runtime-lock.json");
+
+/// Parsed runtime artifact source from `runtime-lock.json`.
+///
+/// Supports both direct HTTPS release base URLs (for example GitHub Releases
+/// `https://github.com/vercel-labs/guest-sandbox/releases/download/<tag>`, where
+/// every downloaded file is verified against its pinned SHA-256 and byte size in
+/// the lockfile) and digest-pinned OCI Distribution v2 references
+/// (`ghcr.io/.../artifact@sha256:...`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArtifactReference {
+    /// Base HTTPS release URL; individual asset URLs are formed as `<base>/<file>`.
+    HttpsBaseUrl(Url),
+    /// Digest-pinned OCI Distribution v2 reference (`...@sha256:...`).
+    OciDigest(ImageReference),
+}
+
+impl ArtifactReference {
+    /// Parse a pinned runtime artifact reference from `runtime-lock.json`.
+    pub fn parse(raw: &str) -> OciResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed != raw
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(OciError::InvalidReference(format!(
+                "invalid runtime artifact reference {raw:?}"
+            )));
+        }
+
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            if let Some((_, rest)) = trimmed.split_once("://") {
+                if let Some((_, raw_path)) = rest.split_once('/') {
+                    if raw_path.split('/').any(|seg| seg == "." || seg == "..") {
+                        return Err(OciError::InvalidReference(format!(
+                            "release URL {raw:?} must not contain relative path segments"
+                        )));
+                    }
+                }
+            }
+            let url = Url::parse(trimmed).map_err(|err| {
+                OciError::InvalidReference(format!("invalid release URL {raw:?}: {err}"))
+            })?;
+            if url.scheme() == "http" && !is_localhost_url(&url) {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} must use https://"
+                )));
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} must not contain credentials"
+                )));
+            }
+            if url.query().is_some() || url.fragment().is_some() {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} must not contain query parameters or fragments"
+                )));
+            }
+            if url.host_str().is_none_or(str::is_empty) {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} is missing a host"
+                )));
+            }
+            let Some(segments) = url.path_segments() else {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} cannot be a base URL"
+                )));
+            };
+            let mut non_empty = 0usize;
+            for seg in segments {
+                if seg == "." || seg == ".." {
+                    return Err(OciError::InvalidReference(format!(
+                        "release URL {raw:?} must not contain relative path segments"
+                    )));
+                }
+                if !seg.is_empty() {
+                    non_empty += 1;
+                }
+            }
+            if non_empty == 0 {
+                return Err(OciError::InvalidReference(format!(
+                    "release URL {raw:?} must include a release path"
+                )));
+            }
+            return Ok(Self::HttpsBaseUrl(url));
+        }
+
+        let parsed = ImageReference::parse(trimmed)?;
+        if !parsed.is_digest_pinned() {
+            return Err(OciError::InvalidManifest(format!(
+                "runtime lock reference {raw:?} must be an HTTPS release URL or pinned with @sha256:..."
+            )));
+        }
+        Ok(Self::OciDigest(parsed))
+    }
+
+    /// Construct the direct asset URL `<base>/<file>` for an HTTPS release reference.
+    pub fn asset_url_for_base(base: &Url, file: &str) -> OciResult<Url> {
+        validate_artifact_filename("artifact.file", file)?;
+        let mut url = base.clone();
+        {
+            let mut segs = url.path_segments_mut().map_err(|()| {
+                OciError::InvalidReference(format!("release URL {base} cannot be a base URL"))
+            })?;
+            segs.pop_if_empty();
+            segs.push(file);
+        }
+        Ok(url)
+    }
+}
+
+fn is_localhost_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
 
 /// Supported `runtime-lock.json` schema version.
 pub const RUNTIME_LOCK_SCHEMA_VERSION: u32 = 2;
@@ -323,6 +444,10 @@ impl RuntimeLock {
             ));
         }
         for (arch, entry) in &self.kernel.arches {
+            validate_artifact_filename(
+                &format!("kernel.arches.{arch}.vmlinux_zst.file"),
+                &entry.vmlinux_zst.file,
+            )?;
             validate_hex64(
                 &format!("kernel.arches.{arch}.vmlinux_zst.compressed_sha256"),
                 &entry.vmlinux_zst.compressed_sha256,
@@ -330,6 +455,10 @@ impl RuntimeLock {
             validate_hex64(
                 &format!("kernel.arches.{arch}.vmlinux_zst.uncompressed_sha256"),
                 &entry.vmlinux_zst.uncompressed_sha256,
+            )?;
+            validate_artifact_filename(
+                &format!("kernel.arches.{arch}.initrd_gz.file"),
+                &entry.initrd_gz.file,
             )?;
             validate_hex64(
                 &format!("kernel.arches.{arch}.initrd_gz.sha256"),
@@ -344,6 +473,10 @@ impl RuntimeLock {
             ));
         }
         for (arch, entry) in &self.default_image.arches {
+            validate_artifact_filename(
+                &format!("default_image.arches.{arch}.disk_zst.file"),
+                &entry.disk_zst.file,
+            )?;
             validate_hex64(
                 &format!("default_image.arches.{arch}.disk_zst.compressed_sha256"),
                 &entry.disk_zst.compressed_sha256,
@@ -354,7 +487,12 @@ impl RuntimeLock {
             )?;
         }
 
+        self.validate_runners()
+    }
+
+    fn validate_runners(&self) -> OciResult<()> {
         for (target, bin) in &self.runners.vz.binaries {
+            validate_artifact_filename(&format!("runners.vz.binaries.{target}.file"), &bin.file)?;
             validate_hex64(&format!("runners.vz.binaries.{target}"), &bin.sha256)?;
         }
 
@@ -366,6 +504,10 @@ impl RuntimeLock {
                 ));
             }
             for (target, bin) in &fc.binaries {
+                validate_artifact_filename(
+                    &format!("runners.firecracker.binaries.{target}.file"),
+                    &bin.file,
+                )?;
                 validate_hex64(
                     &format!("runners.firecracker.binaries.{target}"),
                     &bin.sha256,
@@ -386,6 +528,10 @@ impl RuntimeLock {
                 ));
             }
             for (target, bin) in &ov.binaries {
+                validate_artifact_filename(
+                    &format!("runners.openvmm.binaries.{target}.file"),
+                    &bin.file,
+                )?;
                 validate_hex64(
                     &format!("runners.openvmm.binaries.{target}.compressed_sha256"),
                     &bin.compressed_sha256,
@@ -401,10 +547,25 @@ impl RuntimeLock {
 }
 
 fn validate_pinned_ref(label: &str, raw: &str) -> OciResult<()> {
-    let parsed = crate::ImageReference::parse(raw)?;
-    if !parsed.is_digest_pinned() {
+    ArtifactReference::parse(raw).map_err(|err| {
+        OciError::InvalidManifest(format!("runtime lock entry {label} ({raw}): {err}"))
+    })?;
+    Ok(())
+}
+
+fn validate_artifact_filename(label: &str, file: &str) -> OciResult<()> {
+    let valid_chars = file
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    if file.is_empty()
+        || file.starts_with('.')
+        || file == "."
+        || file == ".."
+        || file.contains("..")
+        || !valid_chars
+    {
         return Err(OciError::InvalidManifest(format!(
-            "runtime lock entry {label} ({raw}) must be pinned with @sha256:..."
+            "runtime lock filename {label} ({file:?}) must be a single safe filename"
         )));
     }
     Ok(())
@@ -600,5 +761,66 @@ mod tests {
             "windows-arm64"
         );
         assert!(host_target_for("freebsd", "x86_64").is_err());
+    }
+
+    #[test]
+    fn artifact_reference_parses_https_release_urls_and_rejects_unsafe_forms() {
+        let parsed = ArtifactReference::parse(
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-kernel-test",
+        )
+        .expect("https release URL must parse");
+        let ArtifactReference::HttpsBaseUrl(base) = parsed else {
+            panic!("expected HttpsBaseUrl");
+        };
+        let asset = ArtifactReference::asset_url_for_base(&base, "vmlinux-arm64.zst").unwrap();
+        assert_eq!(
+            asset.as_str(),
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-kernel-test/vmlinux-arm64.zst"
+        );
+
+        let with_slash = ArtifactReference::parse(
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-kernel-test/",
+        )
+        .unwrap();
+        let ArtifactReference::HttpsBaseUrl(base_slash) = with_slash else {
+            panic!("expected HttpsBaseUrl");
+        };
+        assert_eq!(
+            ArtifactReference::asset_url_for_base(&base_slash, "initrd-arm64.cpio.gz")
+                .unwrap()
+                .as_str(),
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-kernel-test/initrd-arm64.cpio.gz"
+        );
+
+        // Localhost HTTP allowed at parse time for tests; client enforces allow_insecure_localhost.
+        assert!(matches!(
+            ArtifactReference::parse("http://127.0.0.1:8080/releases/download/test"),
+            Ok(ArtifactReference::HttpsBaseUrl(_))
+        ));
+
+        for invalid in [
+            "http://github.com/vercel-labs/guest-sandbox/releases/download/tag",
+            "https://user:pass@github.com/vercel-labs/guest-sandbox/releases/download/tag",
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/tag?foo=bar",
+            "https://github.com/vercel-labs/guest-sandbox/releases/download/tag#frag",
+            "https://github.com/",
+            "https://github.com/vercel-labs/../etc",
+            "ghcr.io/vercel-labs/guest-sandbox/kernel:latest",
+            "",
+        ] {
+            assert!(
+                ArtifactReference::parse(invalid).is_err(),
+                "expected {invalid:?} to fail"
+            );
+        }
+
+        for bad_file in [
+            "", ".", "..", "../evil", "dir/file", ".hidden", "a?b", "a b",
+        ] {
+            assert!(
+                ArtifactReference::asset_url_for_base(&base, bad_file).is_err(),
+                "expected filename {bad_file:?} to fail"
+            );
+        }
     }
 }

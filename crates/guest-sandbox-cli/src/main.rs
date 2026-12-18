@@ -52,7 +52,7 @@ use std::{path::PathBuf, time::Duration};
 #[command(name = "guest-sandbox", version)]
 #[command(about = "Run commands, coding agents, and local microVMs safely in isolated sandboxes")]
 struct Args {
-    /// Disable automatic GHCR runtime/image downloads; require pre-cached or explicit files.
+    /// Disable automatic runtime/image downloads; require pre-cached or explicit files.
     #[arg(long, global = true, env = "GUEST_SANDBOX_OFFLINE")]
     offline: bool,
     #[command(subcommand)]
@@ -90,7 +90,7 @@ enum Command {
     Env(sandbox_cmd::EnvArgs),
     /// Check host virtualization, storage, capabilities, and runtime cache readiness.
     Doctor(doctor::DoctorArgs),
-    /// Pull or inspect pinned GHCR runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`).
+    /// Pull or inspect pinned runtime artifacts (`kernel`, `vz-runner`, `firecracker`, `openvmm`, `node24`).
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,

@@ -494,7 +494,7 @@ fn check_runtime_artifacts() -> RuntimeArtifactsCheck {
         Err(OciError::PlatformNotFound { detail, .. }) => RuntimeArtifactsCheck {
             status: "info".to_string(),
             detail: format!(
-                "pinned GHCR runtime artifacts not yet published for this host target ({detail}); \
+                "pinned runtime artifacts not yet published for this host target ({detail}); \
                  pass explicit --vmm-binary / --kernel / --initrd / --image overrides"
             ),
             artifacts: Vec::new(),

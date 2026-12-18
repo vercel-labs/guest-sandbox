@@ -621,23 +621,105 @@ impl OciClient {
     ) -> OciResult<u64> {
         let digest = validate_sha256_digest(digest)?;
         let expected_hex = normalize_sha256_hex(&digest)?;
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| {
-                OciError::Io(std::io::Error::other(
-                    "blob destination has no parent directory",
-                ))
-            })?;
-        fs::create_dir_all(parent)?;
-        reject_if_symlink(dest)?;
-
+        prepare_download_destination(dest)?;
         let response = self.open_blob_stream(reference, &digest).await?;
+        self.stream_verified_response_to_file(
+            response,
+            &format!("blob {digest}"),
+            &expected_hex,
+            None,
+            dest,
+            max_bytes,
+        )
+        .await
+    }
+
+    /// Download a SHA-256-pinned HTTPS artifact (such as a public GitHub Release asset)
+    /// anonymously without sending credentials, verifying size and SHA-256 while streaming,
+    /// and atomically persisting it into `dest`.
+    pub async fn download_url_to_file(
+        &self,
+        url: &Url,
+        expected_sha256_hex: &str,
+        expected_size: Option<u64>,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> OciResult<u64> {
+        validate_redirect_scheme(url, self.config.allow_insecure_localhost)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(OciError::InvalidReference(format!(
+                "refusing artifact URL with embedded credentials: {}",
+                sanitize_url(url)
+            )));
+        }
+        let digest = if expected_sha256_hex.starts_with("sha256:") {
+            validate_sha256_digest(expected_sha256_hex)?
+        } else {
+            validate_sha256_digest(&format!("sha256:{expected_sha256_hex}"))?
+        };
+        let expected_hex = normalize_sha256_hex(&digest)?;
+        prepare_download_destination(dest)?;
+
+        let display_url = sanitize_url(url);
+        let response = timeout(
+            self.config.blob_timeout,
+            self.send_following_redirects(Method::GET, url.clone(), HeaderMap::new(), None),
+        )
+        .await
+        .map_err(|_| OciError::Network(format!("timed out requesting {display_url}")))??;
+
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(OciError::NotFound(display_url));
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(OciError::Unauthorized {
+                registry: url.host_str().unwrap_or("https").to_string(),
+                detail: format!("HTTP {} fetching {display_url}", status.as_u16()),
+            });
+        }
+        if !status.is_success() {
+            return Err(OciError::HttpStatus {
+                status: status.as_u16(),
+                url: sanitize_url(response.url()),
+                detail: format!("artifact download failed for {display_url}"),
+            });
+        }
+
+        self.stream_verified_response_to_file(
+            response,
+            &display_url,
+            &expected_hex,
+            expected_size,
+            dest,
+            max_bytes,
+        )
+        .await
+    }
+
+    async fn stream_verified_response_to_file(
+        &self,
+        response: Response,
+        label: &str,
+        expected_hex: &str,
+        expected_size: Option<u64>,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> OciResult<u64> {
+        let parent = prepare_download_destination(dest)?;
+
         if let Some(len) = response.content_length() {
             if len > max_bytes {
                 return Err(OciError::DigestMismatch(format!(
-                    "blob {digest} content-length {len} exceeds max limit {max_bytes}"
+                    "{label} content-length {len} exceeds max limit {max_bytes}"
                 )));
+            }
+            if let Some(expected_len) = expected_size {
+                if len != expected_len {
+                    return Err(OciError::DigestMismatch(format!(
+                        "{label} content-length {len} differed from expected size {expected_len}"
+                    )));
+                }
             }
         }
 
@@ -657,7 +739,7 @@ impl OciClient {
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res.map_err(|err| {
                     OciError::Network(format!(
-                        "blob stream error for {digest}: {}",
+                        "download stream error for {label}: {}",
                         sanitize_reqwest_error(err)
                     ))
                 })?;
@@ -666,8 +748,15 @@ impl OciClient {
                     .ok_or_else(|| OciError::DigestMismatch("blob byte count overflow".into()))?;
                 if next > max_bytes {
                     return Err(OciError::DigestMismatch(format!(
-                        "blob {digest} exceeded max limit {max_bytes} bytes"
+                        "{label} exceeded max limit {max_bytes} bytes"
                     )));
+                }
+                if let Some(expected_len) = expected_size {
+                    if next > expected_len {
+                        return Err(OciError::DigestMismatch(format!(
+                            "{label} exceeded expected size {expected_len} bytes"
+                        )));
+                    }
                 }
                 hasher.update(&chunk);
                 temp.as_file_mut().write_all(&chunk)?;
@@ -676,12 +765,20 @@ impl OciClient {
             Ok::<_, OciError>(())
         })
         .await
-        .map_err(|_| OciError::Network(format!("timed out downloading blob {digest}")))??;
+        .map_err(|_| OciError::Network(format!("timed out downloading {label}")))??;
+
+        if let Some(expected_len) = expected_size {
+            if written != expected_len {
+                return Err(OciError::DigestMismatch(format!(
+                    "{label} downloaded {written} bytes, expected {expected_len}"
+                )));
+            }
+        }
 
         let actual_hex = hex_digest(hasher.finalize().as_slice());
         if actual_hex != expected_hex {
             return Err(OciError::DigestMismatch(format!(
-                "blob {digest} computed sha256:{actual_hex}, expected sha256:{expected_hex}"
+                "{label} computed sha256:{actual_hex}, expected sha256:{expected_hex}"
             )));
         }
 
@@ -1120,6 +1217,20 @@ async fn read_bounded_bytes(
     })
     .await
     .map_err(|_| OciError::Network(format!("timed out reading {label} body")))?
+}
+
+fn prepare_download_destination(dest: &Path) -> OciResult<&Path> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            OciError::Io(std::io::Error::other(
+                "download destination has no parent directory",
+            ))
+        })?;
+    fs::create_dir_all(parent)?;
+    reject_if_symlink(dest)?;
+    Ok(parent)
 }
 
 fn verify_bytes_digest(bytes: &[u8], expected: &str) -> OciResult<()> {
