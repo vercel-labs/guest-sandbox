@@ -328,8 +328,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          release_args=()
+          if [[ "$VERSION" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
           gh release create "$TAG" release-assets/* \
             --title "guest-sandbox $TAG" \
-            --generate-notes
+            --generate-notes \
+            "${release_args[@]}"
