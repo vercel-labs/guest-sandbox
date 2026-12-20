@@ -103,7 +103,7 @@ test("GuestSandboxClient.create posts to /v2/sandboxes", async () => {
   });
 
   assert.equal(sandbox.name, "demo");
-  assert.equal(sandbox.sandboxId, "session-1");
+  assert.equal(sandbox.sandboxId, "demo");
   assert.equal(sandbox.sessionId, "session-1");
   assert.equal(sandbox.persistent, true);
   assert.equal(sandbox.status, "running");
@@ -622,7 +622,71 @@ test("client.create sends persistent: 'processes' and exposes persistenceMode", 
   assert.equal(sandbox.sandbox.persistenceMode, "processes");
 });
 
-test("Sandbox.setGrants, listGrants, and revokeGrant map to /v1/local/sandboxes grants endpoints", async () => {
+test("Sandbox.sandboxId stays durable across session rotation and works with client.get and client.delete", async () => {
+  const s1 = "se_0123456789abcdef0123456789abcdef";
+  const s2 = "se_fedcba9876543210fedcba9876543210";
+  const created = sandboxEnvelope({
+    name: "durable-box",
+    sessionId: s1,
+    persistent: true,
+    status: "running",
+  });
+  const loaded = sandboxEnvelope({
+    name: "durable-box",
+    sessionId: s1,
+    persistent: true,
+    status: "stopped",
+  });
+  const resumed = sandboxEnvelope({
+    name: "durable-box",
+    sessionId: s2,
+    persistent: true,
+    status: "running",
+  });
+  const fetch = createMockFetch([
+    jsonResponse(created, 201),
+    jsonResponse(loaded),
+    jsonResponse(resumed),
+    jsonResponse({ sandbox: { ...resumed.sandbox, status: "stopped" } }),
+  ]);
+  const client = new GuestSandboxClient({
+    endpoint: "http://daemon.test",
+    fetch,
+  });
+
+  const sandbox = await client.create({
+    name: "durable-box",
+    persistent: true,
+  });
+  assert.equal(sandbox.sandboxId, "durable-box");
+  assert.equal(sandbox.sessionId, s1);
+  assert.notEqual(sandbox.sandboxId, sandbox.sessionId);
+
+  const fetched = await client.get({ sandboxId: sandbox.sandboxId });
+  assert.equal(
+    fetch.calls[1].url,
+    "http://daemon.test/v2/sandboxes/durable-box",
+  );
+  assert.equal(fetched.sandboxId, "durable-box");
+  assert.equal(fetched.sessionId, s1);
+
+  await fetched.resume();
+  assert.equal(
+    fetch.calls[2].url,
+    "http://daemon.test/v2/sandboxes/durable-box?resume=true",
+  );
+  assert.equal(fetched.sandboxId, "durable-box");
+  assert.equal(fetched.sessionId, s2);
+
+  await client.delete({ sandboxId: fetched.sandboxId });
+  assert.equal(
+    fetch.calls[3].url,
+    "http://daemon.test/v2/sandboxes/durable-box",
+  );
+  assert.equal(fetch.calls[3].init.method, "DELETE");
+});
+
+test("Sandbox.setGrants, listGrants, and revokeGrant map to /v1/local/sessions grants endpoints", async () => {
   const summary = {
     grant_id: "gr-gh",
     profile_id: "github",
@@ -653,7 +717,7 @@ test("Sandbox.setGrants, listGrants, and revokeGrant map to /v1/local/sandboxes 
   const setResult = await sandbox.setGrants(grantsInput);
   assert.equal(
     fetch.calls[0].url,
-    "http://daemon.test/v1/local/sandboxes/session-1/grants",
+    "http://daemon.test/v1/local/sessions/session-1/grants",
   );
   assert.equal(fetch.calls[0].init.method, "PUT");
   assert.deepEqual(JSON.parse(fetch.calls[0].init.body), grantsInput);
@@ -666,7 +730,7 @@ test("Sandbox.setGrants, listGrants, and revokeGrant map to /v1/local/sandboxes 
   const listed = await sandbox.listGrants();
   assert.equal(
     fetch.calls[1].url,
-    "http://daemon.test/v1/local/sandboxes/session-1/grants",
+    "http://daemon.test/v1/local/sessions/session-1/grants",
   );
   assert.equal(fetch.calls[1].init.method, "GET");
   assert.deepEqual(listed, [summary]);
@@ -674,7 +738,7 @@ test("Sandbox.setGrants, listGrants, and revokeGrant map to /v1/local/sandboxes 
   const revoked = await sandbox.revokeGrant("gr-gh");
   assert.equal(
     fetch.calls[2].url,
-    "http://daemon.test/v1/local/sandboxes/session-1/grants/gr-gh",
+    "http://daemon.test/v1/local/sessions/session-1/grants/gr-gh",
   );
   assert.equal(fetch.calls[2].init.method, "DELETE");
   assert.equal(revoked.revoked, true);

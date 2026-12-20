@@ -14,13 +14,14 @@ use guest_sandbox_core::{
         NetworkAttachment, NetworkHandle, NetworkManager, NetworkSession, ProcessHandle,
         ProcessSpawner, RuntimeComponents, RuntimeConfig, SystemClock, DISK_IMAGE_FILE,
     },
-    CreateCommandRequest, CreateSandboxRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest,
-    GuestSandboxNetworkRuntimeDiagnostics, HostRule, InMemorySandboxProvider, ListSandboxesRequest,
-    ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy,
-    NetworkPolicyMode, ProviderFuture, ReadFileRequest, ReadFileResponse, SandboxCapabilities,
-    SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxServiceBinding,
-    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, SubnetPolicy, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
+    CreateCommandRequest, CreateSandboxRequest, CreateSnapshotRequest, EmbeddedScbSession,
+    ExtendSandboxTimeoutRequest, GuestSandboxNetworkRuntimeDiagnostics, HostRule,
+    InMemorySandboxProvider, ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest,
+    ListSnapshotsResponse, NetworkPolicy, NetworkPolicyMode, ProviderFuture, ReadFileRequest,
+    ReadFileResponse, ResolvedSession, SandboxCapabilities, SandboxId, SandboxInfo,
+    SandboxProvider, SandboxResult, SandboxServiceBinding, SandboxTimeoutInfo, SessionId,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SubnetPolicy,
+    UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
 };
 use guest_sandbox_daemon::{
     api_router, network_policy_to_dial_policy, redacted_policy_to_dial_policy, router, DaemonState,
@@ -238,6 +239,15 @@ impl SandboxProvider for RecordingInMemoryProvider {
     fn embedded_scb_proxy(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, Option<ScbProxy>> {
         self.inner.embedded_scb_proxy(sandbox_id)
     }
+    fn embedded_scb_session(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> ProviderFuture<'_, Option<EmbeddedScbSession>> {
+        self.inner.embedded_scb_session(sandbox_id)
+    }
+    fn resolve_session(&self, session_id: SessionId) -> ProviderFuture<'_, ResolvedSession> {
+        self.inner.resolve_session(session_id)
+    }
     fn create_snapshot(
         &self,
         sandbox_id: SandboxId,
@@ -325,11 +335,10 @@ async fn grant_crud_renders_placeholders_binds_embedded_proxy_and_never_leaks_se
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let created_body = json_body(created).await;
+    let sandbox_name = created_body["sandbox"]["name"].as_str().unwrap().to_owned();
+    let sandbox_id = provider.resolve_sandbox_id(&sandbox_name).await.unwrap();
+    let session_id = created_body["session"]["id"].as_str().unwrap().to_owned();
 
     // Initially empty, and embedded_scb_proxy is immediately present.
     let initial_get = send(
@@ -439,7 +448,7 @@ async fn grant_crud_renders_placeholders_binds_embedded_proxy_and_never_leaks_se
     let cmd_resp = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_id}/cmd"),
+        &format!("/v2/sandboxes/sessions/{session_id}/cmd"),
         Some(json!({ "command": "env" })),
     )
     .await;
@@ -469,7 +478,7 @@ async fn grant_crud_renders_placeholders_binds_embedded_proxy_and_never_leaks_se
     let cmd2 = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_id}/cmd"),
+        &format!("/v2/sandboxes/sessions/{session_id}/cmd"),
         Some(json!({ "command": "env" })),
     )
     .await;
@@ -520,7 +529,8 @@ async fn embedded_scb_proxy_refuses_plaintext_and_enforces_revocation_tombstone(
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
@@ -787,7 +797,8 @@ async fn put_grants_fails_closed_with_501_when_embedded_scb_proxy_is_absent() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
@@ -866,7 +877,7 @@ async fn snapshot_fork_and_resume_start_with_empty_grants_and_secret_free_disk_r
         images: None,
     };
     let managed = ManagedSandboxProvider::with_components(config, components);
-    let app = api_router(DaemonState::new(managed));
+    let app = api_router(DaemonState::new(managed.clone()));
 
     let created = send(
         &app,
@@ -880,11 +891,10 @@ async fn snapshot_fork_and_resume_start_with_empty_grants_and_secret_free_disk_r
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let created_body = json_body(created).await;
+    let sandbox_name = created_body["sandbox"]["name"].as_str().unwrap().to_owned();
+    let sandbox_id = managed.resolve_sandbox_id(&sandbox_name).await.unwrap();
+    let session_id = created_body["session"]["id"].as_str().unwrap().to_owned();
 
     let secret = "sk_live_never_persist_on_disk";
     let ph = "scb_ph_v1_snapshotcccccccccccccccc";
@@ -918,7 +928,7 @@ async fn snapshot_fork_and_resume_start_with_empty_grants_and_secret_free_disk_r
     let snap_resp = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_id}/snapshot"),
+        &format!("/v2/sandboxes/sessions/{session_id}/snapshot"),
         Some(json!({})),
     )
     .await;
@@ -964,7 +974,7 @@ async fn snapshot_fork_and_resume_start_with_empty_grants_and_secret_free_disk_r
     let stopped = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_id}/stop"),
+        &format!("/v2/sandboxes/sessions/{session_id}/stop"),
         None,
     )
     .await;
@@ -1122,7 +1132,8 @@ async fn policy_aware_dialer_blocks_deny_all_and_put_rejects_traversal_without_l
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
@@ -1263,11 +1274,13 @@ async fn managed_provider_network_policy_updates_sync_scb_dial_policy() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
+    let session_id = created_body["session"]["id"].as_str().unwrap().to_owned();
 
     let secret = "live_sync_secret_never_leaked";
     let ph = "scb_ph_v1_syncdialercccccccccccccc";
@@ -1301,7 +1314,7 @@ async fn managed_provider_network_policy_updates_sync_scb_dial_policy() {
     let policy_resp = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_id}/network-policy"),
+        &format!("/v2/sandboxes/sessions/{session_id}/network-policy"),
         Some(json!({ "mode": "deny-all" })),
     )
     .await;
@@ -1529,7 +1542,8 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
@@ -1789,7 +1803,8 @@ async fn put_grants_rejects_secret_echo_on_json_data_error_and_preserves_prior_g
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()
@@ -1977,6 +1992,15 @@ async fn phase3_hardening_regressions() {
         fn embedded_scb_proxy(&self, id: SandboxId) -> ProviderFuture<'_, Option<ScbProxy>> {
             self.0.embedded_scb_proxy(id)
         }
+        fn embedded_scb_session(
+            &self,
+            id: SandboxId,
+        ) -> ProviderFuture<'_, Option<EmbeddedScbSession>> {
+            self.0.embedded_scb_session(id)
+        }
+        fn resolve_session(&self, session_id: SessionId) -> ProviderFuture<'_, ResolvedSession> {
+            self.0.resolve_session(session_id)
+        }
         fn create_snapshot(
             &self,
             id: SandboxId,
@@ -1992,7 +2016,8 @@ async fn phase3_hardening_regressions() {
 
     let created = send(&app, "POST", "/v2/sandboxes", Some(json!({}))).await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let sandbox_id: SandboxId = json_body(created).await["session"]["id"]
+    let created_body = json_body(created).await;
+    let sandbox_id: SandboxId = created_body["sandbox"]["name"]
         .as_str()
         .unwrap()
         .parse()

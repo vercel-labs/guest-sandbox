@@ -171,15 +171,16 @@ async fn fs_write_resolves_relative_entries_against_x_cwd_and_reads_back() {
 #[tokio::test]
 async fn fs_write_rejects_invalid_cwd_and_defaults_to_root() {
     let app = app();
-    create_named(&app, "cwd-validation", &[]).await;
-    let uri = "/v2/sandboxes/sessions/cwd-validation/fs/write";
+    let sandbox = create_named(&app, "cwd-validation", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
+    let uri = format!("/v2/sandboxes/sessions/{session_id}/fs/write");
     for cwd in ["relative", "/root/../escape", "/root\\..\\escape"] {
-        let response = write_tar(&app, uri, Some(cwd), &[("file", b"x".to_vec())]).await;
+        let response = write_tar(&app, &uri, Some(cwd), &[("file", b"x".to_vec())]).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    let response = write_tar(&app, uri, None, &[("root.txt", b"root".to_vec())]).await;
+    let response = write_tar(&app, &uri, None, &[("root.txt", b"root".to_vec())]).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let read = read_file(&app, "cwd-validation", "/root.txt").await;
+    let read = read_file(&app, session_id, "/root.txt").await;
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(body_bytes(read).await, b"root");
 }
@@ -187,17 +188,18 @@ async fn fs_write_rejects_invalid_cwd_and_defaults_to_root() {
 #[tokio::test]
 async fn fs_read_returns_binary_contents_as_raw_body() {
     let app = app();
-    create_named(&app, "bin-box", &[]).await;
+    let sandbox = create_named(&app, "bin-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
     let contents: Vec<u8> = vec![0x00, 0xff, 0x10, 0x80, b'A', 0x0d, 0x0a];
     write_tar(
         &app,
-        "/v2/sandboxes/sessions/bin-box/fs/write",
+        &format!("/v2/sandboxes/sessions/{session_id}/fs/write"),
         None,
         &[("/data/blob.bin", contents.clone())],
     )
     .await;
 
-    let read = read_file(&app, "bin-box", "/data/blob.bin").await;
+    let read = read_file(&app, session_id, "/data/blob.bin").await;
 
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(
@@ -212,9 +214,10 @@ async fn fs_read_returns_binary_contents_as_raw_body() {
 #[tokio::test]
 async fn fs_read_missing_file_returns_not_found() {
     let app = app();
-    create_named(&app, "missing-box", &[]).await;
+    let sandbox = create_named(&app, "missing-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
 
-    let read = read_file(&app, "missing-box", "/does/not/exist.txt").await;
+    let read = read_file(&app, session_id, "/does/not/exist.txt").await;
 
     assert_eq!(read.status(), StatusCode::NOT_FOUND);
 }
@@ -222,25 +225,27 @@ async fn fs_read_missing_file_returns_not_found() {
 #[tokio::test]
 async fn fs_read_rejects_files_above_the_limit() {
     let app = app();
-    create_named(&app, "large-box", &[]).await;
+    let sandbox = create_named(&app, "large-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
     let written = write_tar(
         &app,
-        "/v2/sandboxes/sessions/large-box/fs/write",
+        &format!("/v2/sandboxes/sessions/{session_id}/fs/write"),
         None,
         &[("large.bin", vec![b'x'; MAX_FILE_READ_BYTES + 1])],
     )
     .await;
     assert_eq!(written.status(), StatusCode::OK);
-    let read = read_file(&app, "large-box", "/large.bin").await;
+    let read = read_file(&app, session_id, "/large.bin").await;
     assert_eq!(read.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
 async fn fs_read_rejects_parent_directory_traversal() {
     let app = app();
-    create_named(&app, "read-traverse-box", &[]).await;
+    let sandbox = create_named(&app, "read-traverse-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
 
-    let read = read_file(&app, "read-traverse-box", "/data/../../etc/passwd").await;
+    let read = read_file(&app, session_id, "/data/../../etc/passwd").await;
 
     assert_eq!(read.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_body(read).await["code"], json!("invalid_request"));
@@ -249,11 +254,12 @@ async fn fs_read_rejects_parent_directory_traversal() {
 #[tokio::test]
 async fn fs_write_rejects_parent_directory_traversal() {
     let app = app();
-    create_named(&app, "traverse-box", &[]).await;
+    let sandbox = create_named(&app, "traverse-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
 
     let response = write_tar(
         &app,
-        "/v2/sandboxes/sessions/traverse-box/fs/write",
+        &format!("/v2/sandboxes/sessions/{session_id}/fs/write"),
         None,
         &[("../escape.txt", b"nope".to_vec())],
     )
@@ -431,17 +437,18 @@ async fn patch_with_unsupported_network_policy_leaves_ports_and_timeout_unchange
 #[tokio::test]
 async fn fs_read_resolves_relative_paths_against_default_and_explicit_cwd() {
     let app = app();
-    create_named(&app, "cwd-read-box", &[]).await;
+    let sandbox = create_named(&app, "cwd-read-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
     let written = write_tar(
         &app,
-        "/v2/sandboxes/sessions/cwd-read-box/fs/write",
+        &format!("/v2/sandboxes/sessions/{session_id}/fs/write"),
         Some("/vercel/sandbox/sub"),
         &[("note.txt", b"hello-cwd".to_vec())],
     )
     .await;
     assert_eq!(written.status(), StatusCode::OK);
 
-    let via_default = read_file(&app, "cwd-read-box", "sub/note.txt").await;
+    let via_default = read_file(&app, session_id, "sub/note.txt").await;
     assert_eq!(via_default.status(), StatusCode::OK);
     assert_eq!(body_bytes(via_default).await, b"hello-cwd");
 
@@ -449,7 +456,7 @@ async fn fs_read_resolves_relative_paths_against_default_and_explicit_cwd() {
         &app,
         json_request(
             "POST",
-            "/v2/sandboxes/sessions/cwd-read-box/fs/read",
+            &format!("/v2/sandboxes/sessions/{session_id}/fs/read"),
             &json!({ "cwd": "/vercel/sandbox/sub", "path": "note.txt" }),
         ),
     )
@@ -461,7 +468,7 @@ async fn fs_read_resolves_relative_paths_against_default_and_explicit_cwd() {
         &app,
         json_request(
             "POST",
-            "/v2/sandboxes/sessions/cwd-read-box/fs/read",
+            &format!("/v2/sandboxes/sessions/{session_id}/fs/read"),
             &json!({ "cwd": "/vercel/../etc", "path": "passwd" }),
         ),
     )
@@ -472,7 +479,8 @@ async fn fs_read_resolves_relative_paths_against_default_and_explicit_cwd() {
 #[tokio::test]
 async fn fs_write_rejects_archive_exceeding_entry_limit() {
     let app = app();
-    create_named(&app, "bomb-box", &[]).await;
+    let sandbox = create_named(&app, "bomb-box", &[]).await;
+    let session_id = sandbox["session"]["id"].as_str().unwrap();
     let entries: Vec<(String, Vec<u8>)> = (0..4_097)
         .map(|i| (format!("empty-{i}.txt"), Vec::new()))
         .collect();
@@ -482,7 +490,7 @@ async fn fs_write_rejects_archive_exceeding_entry_limit() {
         .collect();
     let response = write_tar(
         &app,
-        "/v2/sandboxes/sessions/bomb-box/fs/write",
+        &format!("/v2/sandboxes/sessions/{session_id}/fs/write"),
         Some("/work"),
         &refs,
     )

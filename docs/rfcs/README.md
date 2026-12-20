@@ -49,6 +49,14 @@ interfaces, and failure semantics.
   branching across macOS, Linux, and Windows, atomic staging, and fail-closed
   `NetworkPolicy::deny_all()` and SCB isolation (with live-process fork deferred
   to Phase 2).
+- [RFC 0017: First-Class Sandbox Sessions (`sandbox` vs. `sandboxSession`)](stage-2/0017-first-class-sandbox-sessions.md) (Stage 2):
+  Separating durable `sandbox` identity from ephemeral `sandboxSession`
+  incarnations (`se_<32 lowercase hex>`), minting fresh `SessionId`s on
+  `create`, `resume`, and `fork`, enforcing strict retired-session fencing
+  across daemon restarts, binding `ScbRegistry` structurally to `SessionId` and
+  `NetworkHandle` shutdown for crash-safe grant revocation, and adding canonical
+  `/v1/local/sessions/{sessionId}/{grants,pty}` routes alongside compatible
+  sandbox aliases (with session-scoped bearer tokens deferred to Phase 2).
 
 ## Superseded RFCs
 

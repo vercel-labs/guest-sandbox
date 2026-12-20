@@ -75,6 +75,120 @@ id_type! {
     pub struct SnapshotId;
 }
 
+/// Wire prefix for [`SessionId`] values.
+pub const SESSION_ID_PREFIX: &str = "se_";
+
+/// Maximum number of retired sessions retained per sandbox for `sandbox_stopped` fencing.
+pub const MAX_RETIRED_SESSIONS: usize = 32;
+
+/// Ephemeral runtime session identifier minted on every sandbox boot (`create`, `resume`, `fork`).
+///
+/// Serializes as `se_<32 lowercase hex chars>`, making session identifiers syntactically distinct
+/// from [`SandboxId`] UUIDs and sandbox names.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SessionId(Uuid);
+
+impl SessionId {
+    /// Generate a fresh random session identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// Derive a deterministic session identifier for a legacy persisted sandbox record
+    /// created before `current_session_id` was recorded on disk.
+    #[must_use]
+    pub const fn from_legacy_sandbox_id(sandbox_id: SandboxId) -> Self {
+        Self(*sandbox_id.as_uuid())
+    }
+
+    /// Return the underlying `Uuid`.
+    #[must_use]
+    pub const fn as_uuid(&self) -> &Uuid {
+        &self.0
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{SESSION_ID_PREFIX}{}", self.0.simple())
+    }
+}
+
+/// Error returned when parsing a [`SessionId`] fails.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParseSessionIdError;
+
+impl fmt::Display for ParseSessionIdError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid session identifier (expected `se_<32 hex chars>`)")
+    }
+}
+
+impl std::error::Error for ParseSessionIdError {}
+
+impl std::str::FromStr for SessionId {
+    type Err = ParseSessionIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let Some(rest) = value.strip_prefix(SESSION_ID_PREFIX) else {
+            return Err(ParseSessionIdError);
+        };
+        if rest.len() != 32 || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(ParseSessionIdError);
+        }
+        Uuid::parse_str(rest)
+            .map(Self)
+            .map_err(|_| ParseSessionIdError)
+    }
+}
+
+impl Serialize for SessionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Compact record of a retired sandbox session retained after `resume` mints a newer session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetiredSessionInfo {
+    /// Retired session identifier.
+    pub id: SessionId,
+    /// Terminal lifecycle status of the retired session (`Stopped` or `Failed`).
+    pub status: SandboxStatus,
+    /// Timestamp when this session started, in Unix milliseconds.
+    pub created_at_unix_ms: u64,
+    /// Timestamp when this session stopped or failed, in Unix milliseconds.
+    pub stopped_at_unix_ms: u64,
+}
+
+/// Outcome of resolving a [`SessionId`] against a [`crate::SandboxProvider`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResolvedSession {
+    /// The identifier refers to the sandbox's current session (live or stopped/failed).
+    Current(SandboxInfo),
+    /// The identifier refers to an earlier boot of the sandbox that was retired on `resume`.
+    Retired {
+        /// Owning sandbox metadata (which now points at a newer `current_session_id`).
+        sandbox: SandboxInfo,
+        /// Historical metadata for the retired session.
+        retired: RetiredSessionInfo,
+    },
+}
+
 /// CPU architecture requested for a sandbox runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -847,6 +961,12 @@ pub fn guest_paths_overlap(a: &str, b: &str) -> bool {
 pub struct SandboxInfo {
     /// Sandbox identifier.
     pub id: SandboxId,
+    /// Active or most recent runtime session identifier for this sandbox.
+    #[serde(default)]
+    pub current_session_id: SessionId,
+    /// Timestamp when `current_session_id` started, in Unix milliseconds.
+    #[serde(default)]
+    pub current_session_created_at_unix_ms: u64,
     /// Human-readable name, when the sandbox was created with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1222,6 +1342,9 @@ pub struct SnapshotInfo {
     pub id: SnapshotId,
     /// Sandbox that owns the snapshot.
     pub sandbox_id: SandboxId,
+    /// Runtime session from which the snapshot was captured, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<SessionId>,
     /// Name of the owning sandbox when the snapshot was taken, kept after the sandbox is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sandbox_name: Option<String>,
@@ -2070,6 +2193,45 @@ mod tests {
                 read_only: true,
             }])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn session_id_round_trips_and_rejects_bare_uuids_or_names() {
+        let session_id = SessionId::new();
+        let formatted = session_id.to_string();
+        assert!(formatted.starts_with(SESSION_ID_PREFIX));
+        assert_eq!(formatted.len(), SESSION_ID_PREFIX.len() + 32);
+        assert_eq!(formatted.parse::<SessionId>().unwrap(), session_id);
+
+        let serialized = serde_json::to_string(&session_id).unwrap();
+        assert_eq!(serialized, format!("\"{formatted}\""));
+        assert_eq!(
+            serde_json::from_str::<SessionId>(&serialized).unwrap(),
+            session_id
+        );
+
+        let sandbox_id = SandboxId::new();
+        let legacy = SessionId::from_legacy_sandbox_id(sandbox_id);
+        assert_eq!(legacy, SessionId::from_legacy_sandbox_id(sandbox_id));
+        assert!(legacy.to_string().starts_with(SESSION_ID_PREFIX));
+
+        for invalid in [
+            "",
+            "se_",
+            "se_1234",
+            &sandbox_id.to_string(),
+            "my-sandbox",
+            &format!(
+                "se_{}",
+                sandbox_id.to_string().replace('-', "").to_uppercase()
+            ),
+            &format!("sbx_{}", sandbox_id.to_string().replace('-', "")),
+        ] {
+            assert!(
+                invalid.parse::<SessionId>().is_err(),
+                "expected invalid SessionId to fail: {invalid}"
+            );
         }
     }
 }

@@ -18,6 +18,8 @@ pub enum SandboxErrorCode {
     SnapshotNotFound,
     /// No live sandbox has the requested name.
     SandboxNameNotFound,
+    /// Requested runtime session does not exist.
+    SessionNotFound,
     /// Requested file does not exist within the sandbox.
     FileNotFound,
     /// Requested file exceeds the maximum readable size.
@@ -64,6 +66,12 @@ pub enum SandboxError {
     SandboxNameNotFound {
         /// Missing sandbox name.
         name: String,
+    },
+    /// Requested runtime session does not exist.
+    #[error("session not found: {session_id}")]
+    SessionNotFound {
+        /// Missing or invalid session identifier.
+        session_id: String,
     },
     /// Requested file does not exist within the sandbox.
     #[error("file not found: {path}")]
@@ -126,6 +134,7 @@ impl SandboxError {
             Self::CommandNotFound { .. } => SandboxErrorCode::CommandNotFound,
             Self::SnapshotNotFound { .. } => SandboxErrorCode::SnapshotNotFound,
             Self::SandboxNameNotFound { .. } => SandboxErrorCode::SandboxNameNotFound,
+            Self::SessionNotFound { .. } => SandboxErrorCode::SessionNotFound,
             Self::FileNotFound { .. } => SandboxErrorCode::FileNotFound,
             Self::FileTooLarge { .. } => SandboxErrorCode::FileTooLarge,
             Self::SandboxStopped { .. } => SandboxErrorCode::SandboxStopped,
@@ -153,6 +162,14 @@ impl SandboxError {
     #[must_use]
     pub fn sandbox_name_not_found(name: impl Into<String>) -> Self {
         Self::SandboxNameNotFound { name: name.into() }
+    }
+
+    /// Build a session-not-found error.
+    #[must_use]
+    pub fn session_not_found(session_id: impl Into<String>) -> Self {
+        Self::SessionNotFound {
+            session_id: session_id.into(),
+        }
     }
 
     /// Build an unsupported-operation error.

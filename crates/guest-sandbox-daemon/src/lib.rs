@@ -35,8 +35,8 @@ use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
 use guest_sandbox_core::SandboxArchitecture;
 use guest_sandbox_core::{
     normalize_sandbox_identity, CommandId, CommandInfo, CommandStatus, CommandWait,
-    CreateSandboxRequest, SandboxError, SandboxErrorCode, SandboxId, SandboxInfo, SandboxProvider,
-    SandboxResult, SandboxStatus, SANDBOX_SERVICE_GUEST_PORT,
+    CreateSandboxRequest, ResolvedSession, SandboxError, SandboxErrorCode, SandboxId, SandboxInfo,
+    SandboxProvider, SandboxResult, SandboxStatus, SessionId, SANDBOX_SERVICE_GUEST_PORT,
 };
 #[cfg(target_os = "linux")]
 use guest_sandbox_linux::{LinuxConfig, LinuxProvider};
@@ -358,6 +358,29 @@ impl DaemonState {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
             state.scb.teardown_sandbox(sandbox_id).await;
             provider.stop_sandbox(sandbox_id).await
+        })
+        .await
+    }
+
+    pub(crate) async fn stop_session(
+        &self,
+        sandbox_id: SandboxId,
+        session_id: SessionId,
+    ) -> Result<ResolvedSession, SandboxError> {
+        let state = self.clone();
+        self.run_admitted_provider_operation("stop session", move |provider| async move {
+            let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
+            match provider.resolve_session(session_id).await? {
+                ResolvedSession::Current(current) if current.id == sandbox_id => {
+                    state.scb.teardown_sandbox(sandbox_id).await;
+                    let stopped = provider.stop_sandbox(sandbox_id).await?;
+                    Ok(ResolvedSession::Current(stopped))
+                }
+                ResolvedSession::Current(_) => {
+                    Err(SandboxError::session_not_found(session_id.to_string()))
+                }
+                retired @ ResolvedSession::Retired { .. } => Ok(retired),
+            }
         })
         .await
     }
@@ -1392,6 +1415,7 @@ async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, D
             "scb": {
                 "specVersion": guest_sandbox_scb::SPEC_VERSION,
                 "endpoint": "/v1/local/sandboxes/{id}/grants",
+                "sessionEndpoint": "/v1/local/sessions/{sessionId}/grants",
                 "capabilities": guest_sandbox_scb::SUPPORTED_CAPABILITIES,
             }
         }
@@ -1685,6 +1709,7 @@ fn sandbox_error_code_str(code: SandboxErrorCode) -> &'static str {
         SandboxErrorCode::CommandNotFound => "command_not_found",
         SandboxErrorCode::SnapshotNotFound => "snapshot_not_found",
         SandboxErrorCode::SandboxNameNotFound => "sandbox_name_not_found",
+        SandboxErrorCode::SessionNotFound => "session_not_found",
         SandboxErrorCode::FileNotFound => "file_not_found",
         SandboxErrorCode::FileTooLarge => "file_too_large",
         SandboxErrorCode::SandboxStopped => "sandbox_stopped",
@@ -1707,6 +1732,7 @@ impl IntoResponse for DaemonError {
                     | SandboxErrorCode::CommandNotFound
                     | SandboxErrorCode::SnapshotNotFound
                     | SandboxErrorCode::SandboxNameNotFound
+                    | SandboxErrorCode::SessionNotFound
                     | SandboxErrorCode::FileNotFound => StatusCode::NOT_FOUND,
                     SandboxErrorCode::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
                     SandboxErrorCode::SandboxStopped => StatusCode::GONE,
@@ -1823,6 +1849,10 @@ mod tests {
     }
 
     async fn create_sdk_sandbox(app: &Router) -> String {
+        create_sdk_sandbox_ids(app).await.1
+    }
+
+    async fn create_sdk_sandbox_ids(app: &Router) -> (String, String) {
         let response = app
             .clone()
             .oneshot(request("POST", "/v2/sandboxes", Some(json!({}))))
@@ -1830,7 +1860,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = json_body::<Value>(response).await;
-        body["sandbox"]["name"].as_str().unwrap().to_string()
+        (
+            body["sandbox"]["name"].as_str().unwrap().to_string(),
+            body["session"]["id"].as_str().unwrap().to_string(),
+        )
     }
 
     async fn shutdown_after_quiescence(state: &DaemonState) {
@@ -1971,6 +2004,7 @@ mod tests {
                 "scb": {
                     "specVersion": guest_sandbox_scb::SPEC_VERSION,
                     "endpoint": "/v1/local/sandboxes/{id}/grants",
+                    "sessionEndpoint": "/v1/local/sessions/{sessionId}/grants",
                     "capabilities": guest_sandbox_scb::SUPPORTED_CAPABILITIES,
                 }
             })
@@ -2153,7 +2187,7 @@ mod tests {
             "GET",
             &format!(
                 "/v2/sandboxes/sessions/{}/cmd/{}?wait=true",
-                sandbox.id, command.id
+                sandbox.current_session_id, command.id
             ),
             None,
         )));
@@ -2191,7 +2225,10 @@ mod tests {
         let app = api_router(state.clone());
         let request_task = tokio::spawn(app.oneshot(request(
             "POST",
-            &format!("/v2/sandboxes/sessions/{}/extend-timeout", sandbox.id),
+            &format!(
+                "/v2/sandboxes/sessions/{}/extend-timeout",
+                sandbox.current_session_id
+            ),
             Some(json!({ "duration": 1000 })),
         )));
 
@@ -2293,7 +2330,7 @@ mod tests {
             .clone()
             .oneshot(request(
                 "POST",
-                &format!("/v2/sandboxes/sessions/{}/cmd", existing.id),
+                &format!("/v2/sandboxes/sessions/{}/cmd", existing.current_session_id),
                 Some(json!({ "command": "echo", "args": ["ready"] })),
             ))
             .await
@@ -2341,7 +2378,7 @@ mod tests {
                 "GET",
                 &format!(
                     "/v2/sandboxes/sessions/{}/cmd/{command_id}?wait=false",
-                    existing.id
+                    existing.current_session_id
                 ),
                 None,
             ))
@@ -2397,7 +2434,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = json_body::<Value>(response).await;
         let sandbox_name = body["sandbox"]["name"].as_str().unwrap();
-        assert_eq!(body["session"]["id"], json!(sandbox_name));
+        let session_id = body["session"]["id"].as_str().unwrap();
+        assert!(session_id.starts_with(guest_sandbox_core::SESSION_ID_PREFIX));
+        assert_eq!(body["sandbox"]["currentSessionId"], json!(session_id));
+        assert_ne!(session_id, sandbox_name);
         assert_eq!(body["sandbox"]["status"], json!("running"));
         assert_eq!(body["sandbox"]["vcpus"], json!(SDK_DEFAULT_VCPUS));
         assert_eq!(body["sandbox"]["memory"], json!(SDK_DEFAULT_MEMORY_MIB));
@@ -2428,14 +2468,14 @@ mod tests {
             .clone()
             .oneshot(request(
                 "GET",
-                &format!("/v2/sandboxes/sessions/{sandbox_name}"),
+                &format!("/v2/sandboxes/sessions/{session_id}"),
                 None,
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body::<Value>(response).await;
-        assert_eq!(body["session"]["id"], json!(sandbox_name));
+        assert_eq!(body["session"]["id"], json!(session_id));
         assert_eq!(body["routes"].as_array().unwrap().len(), 2);
 
         let response = app
@@ -2942,7 +2982,7 @@ mod tests {
             json!("sandbox_not_found")
         );
 
-        let sandbox_name = create_sdk_sandbox(&app).await;
+        let (sandbox_name, session_id) = create_sdk_sandbox_ids(&app).await;
 
         let response = app
             .clone()
@@ -2962,7 +3002,7 @@ mod tests {
         let response = app
             .oneshot(request(
                 "POST",
-                &format!("/v2/sandboxes/sessions/{sandbox_name}/network-policy"),
+                &format!("/v2/sandboxes/sessions/{session_id}/network-policy"),
                 Some(json!({ "mode": "deny-all" })),
             ))
             .await
@@ -3139,6 +3179,7 @@ mod tests {
             capabilities() -> SandboxCapabilities;
             create_sandbox(request: CreateSandboxRequest) -> SandboxInfo;
             get_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
+            resolve_session(session_id: SessionId) -> ResolvedSession;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             stop_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
@@ -3184,6 +3225,7 @@ mod tests {
             capabilities() -> SandboxCapabilities;
             create_sandbox(request: CreateSandboxRequest) -> SandboxInfo;
             get_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
+            resolve_session(session_id: SessionId) -> ResolvedSession;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
             get_command(sandbox_id: SandboxId, command_id: CommandId, wait: CommandWait) -> CommandInfo;
@@ -3227,6 +3269,7 @@ mod tests {
             capabilities() -> SandboxCapabilities;
             create_sandbox(request: CreateSandboxRequest) -> SandboxInfo;
             get_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
+            resolve_session(session_id: SessionId) -> ResolvedSession;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;
             write_files(sandbox_id: SandboxId, request: WriteFilesRequest) -> WriteFilesResponse;
@@ -3334,6 +3377,7 @@ mod tests {
     impl SandboxProvider for ControlledShutdownProvider {
         forward_to_inner! {
             capabilities() -> SandboxCapabilities;
+            resolve_session(session_id: SessionId) -> ResolvedSession;
             delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
             create_command(sandbox_id: SandboxId, request: CreateCommandRequest) -> CommandInfo;
             signal_command(sandbox_id: SandboxId, command_id: CommandId, signal: i32) -> CommandInfo;

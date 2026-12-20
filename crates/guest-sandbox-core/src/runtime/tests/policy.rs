@@ -269,6 +269,8 @@ fn revocation_does_not_require_a_live_grant_deadline() {
     let info = SandboxInfo {
         id: SandboxId::new(),
         name: None,
+        current_session_id: crate::SessionId::new(),
+        current_session_created_at_unix_ms: 1,
         persistent: true,
         persist_processes: false,
         labels: BTreeMap::default(),

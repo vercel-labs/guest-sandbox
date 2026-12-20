@@ -69,6 +69,9 @@ pub struct SandboxRecord {
     /// Opt-in host directory mounts to re-attach when a stopped disk-persistent sandbox resumes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_mounts: Vec<HostMountSpec>,
+    /// Bounded history of retired sessions for stale-session `sandbox_stopped` fencing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_sessions: Vec<crate::RetiredSessionInfo>,
 }
 
 /// Non-secret network policy a sandbox must restore after a daemon restart.
@@ -251,7 +254,7 @@ fn reject_legacy_hosts(mode: NetworkPolicyMode, allowed_hosts: &[String]) -> San
 
 #[derive(Deserialize)]
 struct SandboxRecordWire {
-    info: SandboxInfo,
+    info: serde_json::Value,
     runtime: String,
     timeout_ms: Option<u64>,
     routes: Vec<CreateSandboxRouteRequest>,
@@ -263,22 +266,39 @@ struct SandboxRecordWire {
     network_policy: Option<PersistedNetworkPolicy>,
     #[serde(default)]
     local_mounts: Vec<HostMountSpec>,
+    #[serde(default)]
+    retired_sessions: Vec<crate::RetiredSessionInfo>,
 }
 
 impl<'de> Deserialize<'de> for SandboxRecord {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = SandboxRecordWire::deserialize(deserializer)?;
+        let had_session_id = wire.info.get("current_session_id").is_some();
+        let mut info: SandboxInfo =
+            serde_json::from_value(wire.info).map_err(serde::de::Error::custom)?;
+        if !had_session_id {
+            info.current_session_id = crate::SessionId::from_legacy_sandbox_id(info.id);
+        }
+        if info.current_session_created_at_unix_ms == 0 {
+            info.current_session_created_at_unix_ms = info.created_at_unix_ms;
+        }
         let launch_state = wire
             .launch_state
-            .unwrap_or_else(|| legacy_launch_state(wire.info.status, wire.runtime_pid));
+            .unwrap_or_else(|| legacy_launch_state(info.status, wire.runtime_pid));
+        let mut retired_sessions = wire.retired_sessions;
+        if retired_sessions.len() > crate::MAX_RETIRED_SESSIONS {
+            let excess = retired_sessions.len() - crate::MAX_RETIRED_SESSIONS;
+            retired_sessions.drain(0..excess);
+        }
         Ok(Self {
-            info: wire.info,
+            info,
             runtime: wire.runtime,
             timeout_ms: wire.timeout_ms,
             routes: wire.routes,
             launch_state,
             network_policy: wire.network_policy.unwrap_or_default(),
             local_mounts: wire.local_mounts,
+            retired_sessions,
         })
     }
 }
@@ -1527,6 +1547,8 @@ mod tests {
             info: SandboxInfo {
                 id: sandbox_id,
                 name: None,
+                current_session_id: crate::SessionId::from_legacy_sandbox_id(sandbox_id),
+                current_session_created_at_unix_ms: 0,
                 persistent: true,
                 persist_processes: false,
                 labels: BTreeMap::new(),
@@ -1548,6 +1570,7 @@ mod tests {
             launch_state: LaunchState::NotLaunched,
             network_policy: PersistedNetworkPolicy::Unrestricted,
             local_mounts: Vec::new(),
+            retired_sessions: Vec::new(),
         }
     }
 
@@ -1831,6 +1854,7 @@ mod tests {
             id: snapshot_id,
             sandbox_id,
             source_sandbox_name: Some("dev".to_string()),
+            source_session_id: None,
             status: SnapshotStatus::Ready,
             created_at_unix_ms: 1,
             label: Some("checkpoint".to_string()),
@@ -2371,5 +2395,54 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"base-image-bytes");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_sandbox_record_without_session_id_upgrades_deterministically_and_caps_retired() {
+        let sandbox_id = SandboxId::new();
+        let mut raw = serde_json::to_value(sample_record(sandbox_id)).unwrap();
+        let info_obj = raw.get_mut("info").unwrap().as_object_mut().unwrap();
+        info_obj.remove("current_session_id");
+        info_obj.remove("current_session_created_at_unix_ms");
+        info_obj.insert("created_at_unix_ms".to_string(), serde_json::json!(42_000));
+        raw.as_object_mut().unwrap().remove("retired_sessions");
+
+        let decoded: SandboxRecord = serde_json::from_value(raw.clone()).unwrap();
+        let decoded_again: SandboxRecord = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            decoded.info.current_session_id,
+            crate::SessionId::from_legacy_sandbox_id(sandbox_id)
+        );
+        assert_eq!(
+            decoded.info.current_session_id,
+            decoded_again.info.current_session_id
+        );
+        assert_eq!(decoded.info.current_session_created_at_unix_ms, 42_000);
+        assert!(decoded.retired_sessions.is_empty());
+
+        // Over-limit retired_sessions are capped to MAX_RETIRED_SESSIONS keeping newest tail.
+        let mut record = sample_record(sandbox_id);
+        let mut ids = Vec::new();
+        for idx in 0..(crate::MAX_RETIRED_SESSIONS + 5) {
+            let sid = crate::SessionId::new();
+            ids.push(sid);
+            record.retired_sessions.push(crate::RetiredSessionInfo {
+                id: sid,
+                created_at_unix_ms: idx as u64,
+                stopped_at_unix_ms: (idx as u64) + 10,
+                status: SandboxStatus::Stopped,
+            });
+        }
+        let round_trip: SandboxRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.retired_sessions.len(),
+            crate::MAX_RETIRED_SESSIONS
+        );
+        assert_eq!(round_trip.retired_sessions[0].id, ids[5]);
+        assert_eq!(
+            round_trip.retired_sessions.last().unwrap().id,
+            *ids.last().unwrap()
+        );
     }
 }

@@ -516,7 +516,7 @@ async fn setup_sandbox_grants_and_workspace(
     local_mounts: &[guest_sandbox_core::HostMountSpec],
 ) -> anyhow::Result<Option<String>> {
     if !all_grants.is_empty() {
-        let grants_path = format!("/v1/local/sandboxes/{session_id}/grants");
+        let grants_path = format!("/v1/local/sessions/{session_id}/grants");
         let payload = serde_json::to_vec(all_grants).context("serialize SCB grants")?;
         let _ = request_json(conn, Method::PUT, &grants_path, Some(Bytes::from(payload)))
             .await

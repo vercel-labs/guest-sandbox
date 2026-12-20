@@ -185,6 +185,7 @@ impl ManagedSandboxProvider {
                 _ => None,
             };
             recovered.persisted_policy = policy;
+            recovered.retired_sessions = record.retired_sessions;
             match &recovered.persisted_policy {
                 PersistedNetworkPolicy::NonSecret { policy, .. } => {
                     recovered.info.network_policy = Some(policy.redacted());
@@ -229,6 +230,8 @@ impl ManagedSandboxProvider {
         let now = self.clock.now_unix_ms();
         let created_info = SandboxInfo {
             id: sandbox_id,
+            current_session_id: crate::SessionId::new(),
+            current_session_created_at_unix_ms: now,
             name,
             persistent: request.persistent,
             persist_processes: request.persist_processes,
@@ -449,6 +452,8 @@ impl ManagedSandboxProvider {
         let now = self.clock.now_unix_ms();
         let created_info = SandboxInfo {
             id: fork_id,
+            current_session_id: crate::SessionId::new(),
+            current_session_created_at_unix_ms: now,
             name,
             persistent,
             persist_processes,
@@ -501,6 +506,7 @@ impl ManagedSandboxProvider {
             },
             launch_state: LaunchState::NotLaunched,
             local_mounts: Vec::new(),
+            retired_sessions: Vec::new(),
         };
         let stage_fork = || {
             self.disk
@@ -1118,7 +1124,12 @@ impl ManagedSandboxProvider {
                 }
             };
             self.set_launch(sandbox_id, LaunchState::NotLaunched)?;
-            self.lock_state()?.clear_desired_services(sandbox_id);
+            {
+                let now = self.clock.now_unix_ms();
+                let mut state = self.lock_state()?;
+                state.clear_desired_services(sandbox_id);
+                state.rotate_session_on_resume(sandbox_id, now)?;
+            }
             self.advance(sandbox_id, SandboxStatus::Starting, None)?;
 
             self.boot_runtime(
@@ -2347,6 +2358,28 @@ impl SandboxProvider for ManagedSandboxProvider {
         provider_future(result)
     }
 
+    fn embedded_scb_session(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> ProviderFuture<'_, Option<crate::EmbeddedScbSession>> {
+        let result = (|| {
+            let state = self.lock_state()?;
+            let record = state.record(sandbox_id)?;
+            let Some(network) = record.network.as_ref() else {
+                return Ok(None);
+            };
+            let Some(proxy) = network.embedded_scb_proxy() else {
+                return Ok(None);
+            };
+            Ok(Some(crate::EmbeddedScbSession {
+                session_id: record.info.current_session_id,
+                proxy,
+                shutdown: network.shutdown_receiver(),
+            }))
+        })();
+        provider_future(result)
+    }
+
     fn create_snapshot(
         &self,
         sandbox_id: SandboxId,
@@ -2364,6 +2397,7 @@ impl SandboxProvider for ManagedSandboxProvider {
                         provider.fail_sandbox_after_control_error(fence, "guest snapshot", error)
                     })?;
                 let info = provider.info_of(sandbox_id)?;
+                snapshot.source_session_id = Some(info.current_session_id);
                 snapshot.source_sandbox_name = info.name;
                 snapshot.architecture = Some(info.architecture);
                 snapshot.image = info.image;
@@ -2386,6 +2420,14 @@ impl SandboxProvider for ManagedSandboxProvider {
 
     fn resolve_sandbox_id(&self, name_or_id: &str) -> ProviderFuture<'_, SandboxId> {
         provider_future(self.resolve_sandbox_id_sync(name_or_id))
+    }
+
+    fn resolve_session(
+        &self,
+        session_id: crate::SessionId,
+    ) -> ProviderFuture<'_, crate::ResolvedSession> {
+        let result = (|| self.lock_state()?.resolve_session(session_id))();
+        provider_future(result)
     }
 
     fn list_sandboxes(
@@ -2468,6 +2510,7 @@ pub(crate) fn persisted_record(record: &SandboxRecord, info: &SandboxInfo) -> Di
         },
         network_policy,
         local_mounts: record.spec.local_mounts.clone(),
+        retired_sessions: record.retired_sessions.clone(),
     }
 }
 

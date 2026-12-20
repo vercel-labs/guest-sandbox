@@ -8,9 +8,10 @@ use crate::runtime::{
     proxy::ServiceEndpoint,
 };
 use crate::{
-    resolve_sandbox_reference, CreateSandboxRouteRequest, HostMountSpec, SandboxError, SandboxId,
-    SandboxInfo, SandboxResult, SandboxServiceBinding, SandboxServiceProtocol, SandboxStatus,
-    SetNetworkPolicyRequest, SnapshotId, SnapshotInfo, SANDBOX_SERVICE_GUEST_PORT,
+    resolve_sandbox_reference, CreateSandboxRouteRequest, HostMountSpec, ResolvedSession,
+    RetiredSessionInfo, SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxServiceBinding,
+    SandboxServiceProtocol, SandboxStatus, SessionId, SetNetworkPolicyRequest, SnapshotId,
+    SnapshotInfo, MAX_RETIRED_SESSIONS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -96,6 +97,7 @@ impl ClientServiceAuthority {
 pub(crate) struct RuntimeState {
     pub(crate) sandboxes: BTreeMap<SandboxId, SandboxRecord>,
     pub(crate) names: BTreeMap<String, SandboxId>,
+    pub(crate) sessions: BTreeMap<SessionId, SandboxId>,
     pub(crate) snapshots: BTreeMap<SnapshotId, SnapshotInfo>,
     pub(crate) service_authority: BTreeMap<SandboxId, ClientServiceAuthority>,
     last_incarnation: u64,
@@ -134,6 +136,7 @@ pub(crate) struct SandboxRecord {
     pub(crate) launch: LaunchState,
     pub(crate) policy: Option<SetNetworkPolicyRequest>,
     pub(crate) persisted_policy: PersistedNetworkPolicy,
+    pub(crate) retired_sessions: Vec<RetiredSessionInfo>,
 }
 
 impl SandboxRecord {
@@ -154,6 +157,7 @@ impl SandboxRecord {
             launch: LaunchState::NotLaunched,
             policy: None,
             persisted_policy: PersistedNetworkPolicy::Unrestricted,
+            retired_sessions: Vec::new(),
         }
     }
 
@@ -246,6 +250,11 @@ impl RuntimeState {
         if let Some(name) = record.info.name.clone() {
             self.names.insert(name, sandbox_id);
         }
+        self.sessions
+            .insert(record.info.current_session_id, sandbox_id);
+        for retired in &record.retired_sessions {
+            self.sessions.insert(retired.id, sandbox_id);
+        }
         self.last_incarnation = incarnation;
         record.incarnation = incarnation;
         self.sandboxes.insert(sandbox_id, record);
@@ -258,8 +267,78 @@ impl RuntimeState {
         if let Some(name) = &record.info.name {
             self.names.remove(name);
         }
+        self.sessions.remove(&record.info.current_session_id);
+        for retired in &record.retired_sessions {
+            self.sessions.remove(&retired.id);
+        }
         self.clear_desired_services(sandbox_id);
         Some(record)
+    }
+
+    /// Retire the sandbox's previous session and mint a fresh [`SessionId`] for a resumed boot.
+    pub(crate) fn rotate_session_on_resume(
+        &mut self,
+        sandbox_id: SandboxId,
+        now_unix_ms: u64,
+    ) -> SandboxResult<SessionId> {
+        let record = self.record_mut(sandbox_id)?;
+        let old_id = record.info.current_session_id;
+        let old_created = if record.info.current_session_created_at_unix_ms > 0 {
+            record.info.current_session_created_at_unix_ms
+        } else {
+            record.info.created_at_unix_ms
+        };
+        let old_stopped = if record.info.status_updated_at_unix_ms > 0 {
+            record.info.status_updated_at_unix_ms
+        } else {
+            now_unix_ms
+        };
+        let retired = RetiredSessionInfo {
+            id: old_id,
+            status: record.info.status,
+            created_at_unix_ms: old_created,
+            stopped_at_unix_ms: old_stopped,
+        };
+        let new_id = SessionId::new();
+        record.info.current_session_id = new_id;
+        record.info.current_session_created_at_unix_ms = now_unix_ms;
+        record.retired_sessions.push(retired);
+        let mut evicted = Vec::new();
+        if record.retired_sessions.len() > MAX_RETIRED_SESSIONS {
+            let excess = record.retired_sessions.len() - MAX_RETIRED_SESSIONS;
+            for old in record.retired_sessions.drain(0..excess) {
+                evicted.push(old.id);
+            }
+        }
+        for id in evicted {
+            self.sessions.remove(&id);
+        }
+        self.sessions.insert(new_id, sandbox_id);
+        Ok(new_id)
+    }
+
+    /// Resolve a [`SessionId`] to either the sandbox's current session or a retired session.
+    pub(crate) fn resolve_session(&self, session_id: SessionId) -> SandboxResult<ResolvedSession> {
+        let Some(&sandbox_id) = self.sessions.get(&session_id) else {
+            return Err(SandboxError::session_not_found(session_id.to_string()));
+        };
+        let Some(record) = self.sandboxes.get(&sandbox_id) else {
+            return Err(SandboxError::session_not_found(session_id.to_string()));
+        };
+        if record.info.current_session_id == session_id {
+            return Ok(ResolvedSession::Current(record.info.clone()));
+        }
+        if let Some(retired) = record
+            .retired_sessions
+            .iter()
+            .find(|entry| entry.id == session_id)
+        {
+            return Ok(ResolvedSession::Retired {
+                sandbox: record.info.clone(),
+                retired: retired.clone(),
+            });
+        }
+        Err(SandboxError::session_not_found(session_id.to_string()))
     }
 
     /// Clear configured service bindings while keeping any unconfirmed network authority intact.

@@ -231,13 +231,13 @@ pub(crate) fn normalize_term(term: &str) -> String {
     }
 }
 
-/// Build the `ws://` URL and authenticated upgrade request for `/v1/local/sandboxes/{id}/pty`.
+/// Build the `ws://` URL and authenticated upgrade request for `/v1/local/sessions/{id}/pty`.
 fn build_pty_ws_request(
     conn: &DaemonConnection,
-    sandbox_id: &str,
+    session_id: &str,
 ) -> anyhow::Result<http::Request<()>> {
     let ws_url = format!(
-        "ws://{}{}/v1/local/sandboxes/{sandbox_id}/pty",
+        "ws://{}{}/v1/local/sessions/{session_id}/pty",
         conn.authority, conn.base_path
     );
     let mut req = ws_url
@@ -760,7 +760,7 @@ mod tests {
 
         let exit_code = drive_pty_ws_session(
             &conn,
-            &sandbox.id.to_string(),
+            &sandbox.current_session_id.to_string(),
             &PtyAttachOptions {
                 cmd: Some("/bin/sh".to_string()),
                 args: Vec::new(),

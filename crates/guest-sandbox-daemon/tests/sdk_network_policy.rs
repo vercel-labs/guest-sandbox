@@ -118,15 +118,15 @@ async fn create_rejects_an_invalid_network_policy() {
 async fn patch_network_policy_accepts_unrestricted_and_rejects_demands() {
     let app = app();
     let created = created_sandbox(&app, json!({ "name": "policy-patch" })).await;
-    let sandbox_id = created["session"]["id"]
+    let sandbox_name = created["sandbox"]["name"]
         .as_str()
-        .expect("session id")
+        .expect("sandbox name")
         .to_string();
 
     let accepted = send(
         &app,
         "PATCH",
-        &format!("/v2/sandboxes/{sandbox_id}"),
+        &format!("/v2/sandboxes/{sandbox_name}"),
         Some(json!({ "networkPolicy": { "mode": "allow-all" } })),
     )
     .await;
@@ -135,7 +135,7 @@ async fn patch_network_policy_accepts_unrestricted_and_rejects_demands() {
     let rejected = send(
         &app,
         "PATCH",
-        &format!("/v2/sandboxes/{sandbox_id}"),
+        &format!("/v2/sandboxes/{sandbox_name}"),
         Some(json!({ "networkPolicy": transform_policy() })),
     )
     .await;

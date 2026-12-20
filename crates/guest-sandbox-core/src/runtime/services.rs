@@ -383,6 +383,7 @@ impl ManagedSandboxProvider {
         handle: &NetworkHandle,
         _service_guard: &std::sync::MutexGuard<'_, ()>,
     ) -> SandboxResult<()> {
+        handle.signal_shutdown();
         self.network.stop(handle)?;
         if let Ok(mut state) = self.lock_state() {
             state.confirm_network_stopped(sandbox_id, handle);
