@@ -278,12 +278,40 @@ pub trait NetworkSession: Send + Sync + std::fmt::Debug {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Drop-triggered shutdown signal tied to a single [`NetworkHandle`] instance.
+#[derive(Debug)]
+struct NetworkShutdownSignal {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl NetworkShutdownSignal {
+    fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx }
+    }
+
+    fn signal(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+impl Drop for NetworkShutdownSignal {
+    fn drop(&mut self) {
+        let _ = self.tx.send(true);
+    }
+}
+
 /// Runtime handle for one sandbox network backend.
 #[derive(Clone, Debug)]
 pub struct NetworkHandle {
     session: Arc<dyn NetworkSession>,
     /// Per-instance serialization lock for service registration and target revocation.
     pub service_sync: Arc<Mutex<()>>,
+    shutdown: Arc<NetworkShutdownSignal>,
 }
 
 impl NetworkHandle {
@@ -293,7 +321,20 @@ impl NetworkHandle {
         Self {
             session,
             service_sync: Arc::new(Mutex::new(())),
+            shutdown: Arc::new(NetworkShutdownSignal::new()),
         }
+    }
+
+    /// Notify watchers (such as embedded SCB grant refresh loops) that this network session
+    /// is stopping or has been torn down.
+    pub fn signal_shutdown(&self) {
+        self.shutdown.signal();
+    }
+
+    /// Subscribe to teardown notification for this network session instance.
+    #[must_use]
+    pub fn shutdown_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Sandbox that owns this network session.

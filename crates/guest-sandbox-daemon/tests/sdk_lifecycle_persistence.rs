@@ -495,12 +495,12 @@ fn snapshot_ids(body: &Value) -> Vec<&str> {
 async fn snapshots_list_by_deleted_sandbox_name_until_snapshot_is_deleted() {
     let app = app();
     let created = create_named(&app, "snap-named", false).await;
-    let sandbox_uuid = session_id(&created);
+    let sess_id = session_id(&created);
 
     let snapshot = send(
         &app,
         "POST",
-        &format!("/v2/sandboxes/sessions/{sandbox_uuid}/snapshot"),
+        &format!("/v2/sandboxes/sessions/{sess_id}/snapshot"),
         None,
     )
     .await;
@@ -510,10 +510,10 @@ async fn snapshots_list_by_deleted_sandbox_name_until_snapshot_is_deleted() {
         .expect("snapshot id should be a string")
         .to_string();
 
-    let (status, body) = list_snapshots(&app, &format!("?sandboxName={sandbox_uuid}")).await;
-    assert_eq!(status, StatusCode::OK, "list by sandbox UUID");
+    let (status, body) = list_snapshots(&app, "?sandboxName=snap-named").await;
+    assert_eq!(status, StatusCode::OK, "list by sandbox name");
     assert_eq!(snapshot_ids(&body), [snapshot_id.as_str()]);
-    assert_eq!(body["snapshots"][0]["sourceSessionId"], json!(sandbox_uuid));
+    assert_eq!(body["snapshots"][0]["sourceSessionId"], json!(sess_id));
     assert_empty_snapshot_list(&app, "?sandboxName=never-existed").await;
 
     let deleted_sandbox = send(&app, "DELETE", "/v2/sandboxes/snap-named", None).await;

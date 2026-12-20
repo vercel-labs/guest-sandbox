@@ -1,6 +1,10 @@
-//! Per-sandbox embedded SCB grant registry and `/v1/local/sandboxes/{id}/grants` handlers.
+//! Per-session embedded SCB grant registry and `/v1/local/sessions/{session_id}/grants`
+//! (plus backward-compatible `/v1/local/sandboxes/{id}/grants`) handlers.
 
-use crate::{sandbox_sdk::resolve_sdk_sandbox_id, DaemonError, DaemonState};
+use crate::{
+    sandbox_sdk::{resolve_active_sdk_session, resolve_sdk_sandbox_id},
+    DaemonError, DaemonState,
+};
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
@@ -11,7 +15,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use guest_sandbox_core::{
     validate_file_path, FileWrite, SandboxError, SandboxId, SandboxInfo, SandboxProvider,
-    SandboxStatus, WriteFilesRequest,
+    SandboxStatus, SessionId, WriteFilesRequest,
 };
 use guest_sandbox_scb::{
     parse_authoring_grants, render_guest_artifacts, AuthoringGrant, EnvSecretSource, ErrorCode,
@@ -23,9 +27,18 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Add additive `/v1/local/sandboxes/{id}/grants` routes to the daemon router.
+/// Add canonical `/v1/local/sessions/{session_id}/grants` routes and backward-compatible
+/// `/v1/local/sandboxes/{id}/grants` aliases to the daemon router.
 pub(crate) fn add_routes(router: Router<DaemonState>) -> Router<DaemonState> {
     router
+        .route(
+            "/v1/local/sessions/{session_id}/grants",
+            put(put_session_grants).get(get_session_grants),
+        )
+        .route(
+            "/v1/local/sessions/{session_id}/grants/{grant_id}",
+            delete(delete_session_grant),
+        )
         .route(
             "/v1/local/sandboxes/{id}/grants",
             put(put_sandbox_grants).get(get_sandbox_grants),
@@ -77,10 +90,10 @@ struct DeleteGrantResponse {
     grants: Vec<GrantSummary>,
 }
 
-/// Per-sandbox SCB grant session registry owned by [`DaemonState`].
+/// Per-session SCB grant registry owned by [`DaemonState`].
 #[derive(Clone)]
 pub(crate) struct ScbRegistry {
-    inner: Arc<AsyncMutex<BTreeMap<SandboxId, ScbSandboxSession>>>,
+    inner: Arc<AsyncMutex<BTreeMap<SessionId, ScbSandboxSession>>>,
     secret_registry: Arc<SecretResolverRegistry>,
     refresh_config: GrantRefreshConfig,
 }
@@ -103,6 +116,7 @@ fn default_secret_resolver_registry() -> Arc<SecretResolverRegistry> {
 }
 
 struct ScbSandboxSession {
+    sandbox_id: SandboxId,
     proxy: ScbProxy,
     refresh_manager: GrantRefreshManager,
     /// Active guest env vars keyed by `grant_id`, strictly holding opaque placeholders.
@@ -140,20 +154,37 @@ impl ScbRegistry {
         self
     }
 
-    pub(crate) async fn merged_env(&self, sandbox_id: SandboxId) -> BTreeMap<String, String> {
+    pub(crate) async fn merged_env(&self, session_id: SessionId) -> BTreeMap<String, String> {
         let guard = self.inner.lock().await;
         guard
-            .get(&sandbox_id)
+            .get(&session_id)
             .map(ScbSandboxSession::merged_env)
             .unwrap_or_default()
     }
 
-    pub(crate) async fn teardown_sandbox(&self, sandbox_id: SandboxId) {
+    pub(crate) async fn teardown_session(&self, session_id: SessionId) {
         let session = {
             let mut guard = self.inner.lock().await;
-            guard.remove(&sandbox_id)
+            guard.remove(&session_id)
         };
         if let Some(session) = session {
+            session.shutdown().await;
+        }
+    }
+
+    pub(crate) async fn teardown_sandbox(&self, sandbox_id: SandboxId) {
+        let sessions: Vec<ScbSandboxSession> = {
+            let mut guard = self.inner.lock().await;
+            let doomed: Vec<SessionId> = guard
+                .iter()
+                .filter_map(|(sid, sess)| (sess.sandbox_id == sandbox_id).then_some(*sid))
+                .collect();
+            doomed
+                .into_iter()
+                .filter_map(|sid| guard.remove(&sid))
+                .collect()
+        };
+        for session in sessions {
             session.shutdown().await;
         }
     }
@@ -168,10 +199,10 @@ impl ScbRegistry {
         }
     }
 
-    async fn get_summaries(&self, sandbox_id: SandboxId) -> Vec<GrantSummary> {
+    async fn get_summaries(&self, session_id: SessionId) -> Vec<GrantSummary> {
         let guard = self.inner.lock().await;
         guard
-            .get(&sandbox_id)
+            .get(&session_id)
             .map(|session| session.proxy.store().summaries())
             .unwrap_or_default()
     }
@@ -180,38 +211,67 @@ impl ScbRegistry {
         &self,
         provider: &Arc<dyn SandboxProvider>,
         sandbox_id: SandboxId,
+        expected_session_id: SessionId,
     ) -> Result<(), SandboxError> {
         {
             let guard = self.inner.lock().await;
-            if guard.contains_key(&sandbox_id) {
+            if guard.contains_key(&expected_session_id) {
                 return Ok(());
             }
         }
 
-        let Some(proxy) = provider.embedded_scb_proxy(sandbox_id).await? else {
+        let Some(embedded) = provider.embedded_scb_session(sandbox_id).await? else {
             return Err(SandboxError::unsupported(
                 "sandbox credential binding requires the in-process smoltcp network stack",
             ));
         };
+        if embedded.session_id != expected_session_id {
+            return Err(SandboxError::sandbox_stopped(sandbox_id));
+        }
 
         let refresh_manager = GrantRefreshManager::with_config(
-            proxy.clone(),
+            embedded.proxy.clone(),
             Arc::clone(&self.secret_registry),
             self.refresh_config.clone(),
         );
         let new_session = ScbSandboxSession {
-            proxy,
+            sandbox_id,
+            proxy: embedded.proxy,
             refresh_manager,
             grant_envs: BTreeMap::new(),
         };
 
-        let mut guard = self.inner.lock().await;
-        if guard.contains_key(&sandbox_id) {
-            drop(guard);
-            new_session.shutdown().await;
+        let inserted = {
+            let mut guard = self.inner.lock().await;
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                guard.entry(expected_session_id)
+            {
+                entry.insert(new_session);
+                true
+            } else {
+                false
+            }
+        };
+        if !inserted {
+            // Another task raced and registered this session first.
             return Ok(());
         }
-        guard.insert(sandbox_id, new_session);
+
+        // Tie background grant refresh and proxy grant revocation directly to the
+        // session's network-handle shutdown signal so spontaneous VM crashes
+        // (`Running` -> `Failed`) immediately halt refreshes without waiting for
+        // a poll or a subsequent HTTP request.
+        let registry = self.clone();
+        let mut shutdown_rx = embedded.shutdown;
+        tokio::spawn(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            registry.teardown_session(expected_session_id).await;
+        });
+
         Ok(())
     }
 }
@@ -233,37 +293,102 @@ fn scb_error_to_sandbox(error: ScbError) -> SandboxError {
     }
 }
 
-async fn put_sandbox_grants(
+/// Resolve a `/v1/local/sandboxes/{id}/grants` target.
+///
+/// Accepts a `SessionId` (with strict active-session fencing), a sandbox UUID,
+/// or a sandbox name (targeting the sandbox's current session).
+async fn resolve_sandbox_alias_target(
+    state: &DaemonState,
+    id: &str,
+) -> Result<(SandboxId, Option<SessionId>), SandboxError> {
+    if id.parse::<SessionId>().is_ok() {
+        let (sandbox_id, session_id) = resolve_active_sdk_session(state, id).await?;
+        Ok((sandbox_id, Some(session_id)))
+    } else {
+        let sandbox_id = resolve_sdk_sandbox_id(state, id).await?;
+        Ok((sandbox_id, None))
+    }
+}
+
+async fn put_session_grants(
     State(state): State<DaemonState>,
-    Path(id): Path<String>,
+    Path(session_id): Path<String>,
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
 ) -> Result<Response, DaemonError> {
-    let payload = match request {
-        Ok(Json(payload)) => payload,
-        // Never echo serde_json's error detail because it may quote raw inline secret tokens.
-        Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
-            return Err(SandboxError::invalid_request("invalid grants request JSON").into());
-        }
-        Err(error) => return Ok(error.into_response()),
+    let authoring_grants = match parse_grants_request(request) {
+        Ok(grants) => grants,
+        Err(response) => return Ok(response),
     };
-    let raw_grants = payload.into_raw_grants();
-    let authoring_grants = parse_authoring_grants(&raw_grants).map_err(scb_error_to_sandbox)?;
-    validate_authoring_guest_templates(&authoring_grants)?;
-
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &id).await?;
+    let (sandbox_id, pinned_session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let lifecycle_state = state.clone();
     let response = state
-        .run_admitted_mutation("set sandbox grants", move || async move {
-            apply_sandbox_grants(&lifecycle_state, sandbox_id, authoring_grants).await
+        .run_admitted_mutation("set session grants", move || async move {
+            apply_sandbox_grants(
+                &lifecycle_state,
+                sandbox_id,
+                Some(pinned_session_id),
+                authoring_grants,
+            )
+            .await
         })
         .await??;
 
     Ok((StatusCode::OK, Json(response)).into_response())
 }
 
+async fn put_sandbox_grants(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    request: Result<Json<SetGrantsPayload>, JsonRejection>,
+) -> Result<Response, DaemonError> {
+    let authoring_grants = match parse_grants_request(request) {
+        Ok(grants) => grants,
+        Err(response) => return Ok(response),
+    };
+    let (sandbox_id, pinned_session_id) = resolve_sandbox_alias_target(&state, &id).await?;
+    let lifecycle_state = state.clone();
+    let response = state
+        .run_admitted_mutation("set sandbox grants", move || async move {
+            apply_sandbox_grants(
+                &lifecycle_state,
+                sandbox_id,
+                pinned_session_id,
+                authoring_grants,
+            )
+            .await
+        })
+        .await??;
+
+    Ok((StatusCode::OK, Json(response)).into_response())
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_grants_request(
+    request: Result<Json<SetGrantsPayload>, JsonRejection>,
+) -> Result<Vec<AuthoringGrant>, Response> {
+    let payload = match request {
+        Ok(Json(payload)) => payload,
+        // Never echo serde_json's error detail because it may quote raw inline secret tokens.
+        Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
+            return Err(DaemonError::from(SandboxError::invalid_request(
+                "invalid grants request JSON",
+            ))
+            .into_response());
+        }
+        Err(error) => return Err(error.into_response()),
+    };
+    let raw_grants = payload.into_raw_grants();
+    let authoring_grants = parse_authoring_grants(&raw_grants)
+        .map_err(|err| DaemonError::from(scb_error_to_sandbox(err)).into_response())?;
+    validate_authoring_guest_templates(&authoring_grants)
+        .map_err(|err| DaemonError::from(err).into_response())?;
+    Ok(authoring_grants)
+}
+
 async fn apply_sandbox_grants(
     lifecycle_state: &DaemonState,
     sandbox_id: SandboxId,
+    pinned_session_id: Option<SessionId>,
     authoring_grants: Vec<AuthoringGrant>,
 ) -> Result<PutGrantsResponse, SandboxError> {
     let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
@@ -271,17 +396,23 @@ async fn apply_sandbox_grants(
     if sandbox.status == SandboxStatus::Failed {
         lifecycle_state.scb.teardown_sandbox(sandbox_id).await;
     }
+    if let Some(expected) = pinned_session_id {
+        if sandbox.current_session_id != expected {
+            return Err(SandboxError::sandbox_stopped(sandbox_id));
+        }
+    }
     ensure_sandbox_running(&sandbox, sandbox_id)?;
+    let session_id = sandbox.current_session_id;
 
     lifecycle_state
         .scb
-        .ensure_session(&lifecycle_state.provider, sandbox_id)
+        .ensure_session(&lifecycle_state.provider, sandbox_id, session_id)
         .await?;
 
     let (refresh_manager, proxy) = {
         let guard = lifecycle_state.scb.inner.lock().await;
-        let session = guard.get(&sandbox_id).ok_or_else(|| {
-            SandboxError::provider(format!("missing SCB session for sandbox {sandbox_id}"))
+        let session = guard.get(&session_id).ok_or_else(|| {
+            SandboxError::provider(format!("missing SCB session for session {session_id}"))
         })?;
         (session.refresh_manager.clone(), session.proxy.clone())
     };
@@ -312,7 +443,7 @@ async fn apply_sandbox_grants(
 
     {
         let mut guard = lifecycle_state.scb.inner.lock().await;
-        if let Some(session) = guard.get_mut(&sandbox_id) {
+        if let Some(session) = guard.get_mut(&session_id) {
             session.grant_envs = per_grant_envs;
         }
     }
@@ -328,7 +459,7 @@ async fn ensure_scb_supported(
     provider: &Arc<dyn SandboxProvider>,
     sandbox_id: SandboxId,
 ) -> Result<(), SandboxError> {
-    if provider.embedded_scb_proxy(sandbox_id).await?.is_none() {
+    if provider.embedded_scb_session(sandbox_id).await?.is_none() {
         return Err(SandboxError::unsupported(
             "sandbox credential binding requires the in-process smoltcp network stack",
         ));
@@ -336,28 +467,72 @@ async fn ensure_scb_supported(
     Ok(())
 }
 
-async fn get_sandbox_grants(
+async fn get_session_grants(
     State(state): State<DaemonState>,
-    Path(id): Path<String>,
+    Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let sandbox = state.provider.get_sandbox(sandbox_id).await?;
+    if sandbox.current_session_id != session_id {
+        return Err(SandboxError::sandbox_stopped(sandbox_id).into());
+    }
     if matches!(
         sandbox.status,
         SandboxStatus::Stopped | SandboxStatus::Failed
     ) {
         state.scb.teardown_sandbox(sandbox_id).await;
+        return Ok(Json(ListGrantsResponse { grants: Vec::new() }));
     }
     ensure_scb_supported(&state.provider, sandbox_id).await?;
-    let grants = state.scb.get_summaries(sandbox_id).await;
+    let grants = state.scb.get_summaries(session_id).await;
     Ok(Json(ListGrantsResponse { grants }))
+}
+
+async fn get_sandbox_grants(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, DaemonError> {
+    let (sandbox_id, pinned_session_id) = resolve_sandbox_alias_target(&state, &id).await?;
+    let sandbox = state.provider.get_sandbox(sandbox_id).await?;
+    if let Some(expected) = pinned_session_id {
+        if sandbox.current_session_id != expected {
+            return Err(SandboxError::sandbox_stopped(sandbox_id).into());
+        }
+    }
+    if matches!(
+        sandbox.status,
+        SandboxStatus::Stopped | SandboxStatus::Failed
+    ) {
+        state.scb.teardown_sandbox(sandbox_id).await;
+        return Ok(Json(ListGrantsResponse { grants: Vec::new() }));
+    }
+    ensure_scb_supported(&state.provider, sandbox_id).await?;
+    let grants = state.scb.get_summaries(sandbox.current_session_id).await;
+    Ok(Json(ListGrantsResponse { grants }))
+}
+
+async fn delete_session_grant(
+    State(state): State<DaemonState>,
+    Path((session_id, grant_id)): Path<(String, String)>,
+) -> Result<Response, DaemonError> {
+    let (sandbox_id, pinned_session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    delete_grant_for_target(state, sandbox_id, Some(pinned_session_id), grant_id).await
 }
 
 async fn delete_sandbox_grant(
     State(state): State<DaemonState>,
     Path((id, grant_id)): Path<(String, String)>,
 ) -> Result<Response, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &id).await?;
+    let (sandbox_id, pinned_session_id) = resolve_sandbox_alias_target(&state, &id).await?;
+    delete_grant_for_target(state, sandbox_id, pinned_session_id, grant_id).await
+}
+
+async fn delete_grant_for_target(
+    state: DaemonState,
+    sandbox_id: SandboxId,
+    pinned_session_id: Option<SessionId>,
+    grant_id: String,
+) -> Result<Response, DaemonError> {
     let lifecycle_state = state.clone();
     let outcome = state
         .run_admitted_mutation("revoke sandbox grant", move || async move {
@@ -366,13 +541,19 @@ async fn delete_sandbox_grant(
             if sandbox.status == SandboxStatus::Failed {
                 lifecycle_state.scb.teardown_sandbox(sandbox_id).await;
             }
+            if let Some(expected) = pinned_session_id {
+                if sandbox.current_session_id != expected {
+                    return Err(SandboxError::sandbox_stopped(sandbox_id));
+                }
+            }
             ensure_scb_supported(&lifecycle_state.provider, sandbox_id).await?;
             ensure_sandbox_running(&sandbox, sandbox_id)?;
+            let session_id = sandbox.current_session_id;
 
             let refresh_manager = {
                 let guard = lifecycle_state.scb.inner.lock().await;
                 guard
-                    .get(&sandbox_id)
+                    .get(&session_id)
                     .map(|session| session.refresh_manager.clone())
             };
             let Some(refresh_manager) = refresh_manager else {
@@ -385,7 +566,7 @@ async fn delete_sandbox_grant(
 
             let proxy = {
                 let mut guard = lifecycle_state.scb.inner.lock().await;
-                let Some(session) = guard.get_mut(&sandbox_id) else {
+                let Some(session) = guard.get_mut(&session_id) else {
                     return Ok(None);
                 };
                 session.grant_envs.remove(&grant_id);

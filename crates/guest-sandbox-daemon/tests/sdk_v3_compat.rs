@@ -653,6 +653,26 @@ impl SandboxProvider for PolicyAcceptingProvider {
     fn resolve_sandbox_id(&self, name_or_id: &str) -> ProviderFuture<'_, SandboxId> {
         self.inner.resolve_sandbox_id(name_or_id)
     }
+
+    fn resolve_session(
+        &self,
+        session_id: guest_sandbox_core::SessionId,
+    ) -> ProviderFuture<'_, guest_sandbox_core::ResolvedSession> {
+        let provider = self.clone();
+        Box::pin(async move {
+            match provider.inner.resolve_session(session_id).await? {
+                guest_sandbox_core::ResolvedSession::Current(info) => Ok(
+                    guest_sandbox_core::ResolvedSession::Current(provider.attach_policy(info)),
+                ),
+                guest_sandbox_core::ResolvedSession::Retired { sandbox, retired } => {
+                    Ok(guest_sandbox_core::ResolvedSession::Retired {
+                        sandbox: provider.attach_policy(sandbox),
+                        retired,
+                    })
+                }
+            }
+        })
+    }
 }
 
 #[tokio::test]
@@ -845,9 +865,13 @@ async fn network_policy_persists_across_get_patch_resume_and_allow_all_subnets()
     .await;
     assert_eq!(&resumed["sandbox"]["networkPolicy"], policy);
     assert_eq!(&resumed["session"]["networkPolicy"], policy);
+    let resumed_session_id = resumed["session"]["id"]
+        .as_str()
+        .expect("resumed session id");
+    assert_ne!(resumed_session_id, session_id);
 
     // Subnet-bearing allow-all preserves unrestricted host access via allowedDomains: ["*"].
-    let policy_uri = format!("/v2/sandboxes/sessions/{session_id}/network-policy");
+    let policy_uri = format!("/v2/sandboxes/sessions/{resumed_session_id}/network-policy");
     let allow_all_subnets = json_body(
         send(
             &app,
@@ -1009,6 +1033,26 @@ impl SandboxProvider for CustomImageTestProvider {
 
     fn resolve_sandbox_id(&self, name_or_id: &str) -> ProviderFuture<'_, SandboxId> {
         self.inner.resolve_sandbox_id(name_or_id)
+    }
+
+    fn resolve_session(
+        &self,
+        session_id: guest_sandbox_core::SessionId,
+    ) -> ProviderFuture<'_, guest_sandbox_core::ResolvedSession> {
+        let provider = self.clone();
+        Box::pin(async move {
+            match provider.inner.resolve_session(session_id).await? {
+                guest_sandbox_core::ResolvedSession::Current(info) => Ok(
+                    guest_sandbox_core::ResolvedSession::Current(provider.attach_image_meta(info)),
+                ),
+                guest_sandbox_core::ResolvedSession::Retired { sandbox, retired } => {
+                    Ok(guest_sandbox_core::ResolvedSession::Retired {
+                        sandbox: provider.attach_image_meta(sandbox),
+                        retired,
+                    })
+                }
+            }
+        })
     }
 }
 
@@ -1221,7 +1265,11 @@ async fn fork_sandbox_clones_files_defaults_to_deny_all_and_supports_stopped_sou
     .await;
     assert_eq!(fork3_resp.status(), StatusCode::CREATED);
     let fork3 = json_body(fork3_resp).await;
-    assert_eq!(fork3["session"]["id"], explicit_uuid);
+    assert!(fork3["session"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with(guest_sandbox_core::SESSION_ID_PREFIX));
+    assert_eq!(fork3["sandbox"]["currentSessionId"], fork3["session"]["id"]);
     assert_eq!(fork3["sandbox"]["name"], explicit_uuid);
 }
 

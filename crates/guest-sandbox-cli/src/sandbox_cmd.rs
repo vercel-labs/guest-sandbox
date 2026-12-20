@@ -561,7 +561,7 @@ pub(crate) async fn run_create(args: CreateArgs, offline: bool) -> anyhow::Resul
         serde_json::from_value(resp.clone()).context("parse create sandbox response")?;
     if !all_grants.is_empty() {
         let grants_path = format!(
-            "/v1/local/sandboxes/{}/grants",
+            "/v1/local/sessions/{}/grants",
             parsed.sandbox.current_session_id
         );
         let payload = serde_json::to_vec(&all_grants).context("serialize SCB grants")?;
@@ -601,7 +601,7 @@ pub(crate) async fn run_fork(args: ForkArgs, offline: bool) -> anyhow::Result<()
         serde_json::from_value(resp.clone()).context("parse fork sandbox response")?;
     if !all_grants.is_empty() {
         let grants_path = format!(
-            "/v1/local/sandboxes/{}/grants",
+            "/v1/local/sessions/{}/grants",
             parsed.sandbox.current_session_id
         );
         let payload = serde_json::to_vec(&all_grants).context("serialize SCB grants")?;

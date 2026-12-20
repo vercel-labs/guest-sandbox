@@ -246,6 +246,13 @@ macro_rules! delegate_sandbox_provider {
                 self.$field.embedded_scb_proxy(sandbox_id)
             }
 
+            fn embedded_scb_session(
+                &self,
+                sandbox_id: $crate::SandboxId,
+            ) -> $crate::ProviderFuture<'_, Option<$crate::EmbeddedScbSession>> {
+                self.$field.embedded_scb_session(sandbox_id)
+            }
+
             fn create_snapshot(
                 &self,
                 sandbox_id: $crate::SandboxId,
@@ -259,6 +266,13 @@ macro_rules! delegate_sandbox_provider {
                 name_or_id: &str,
             ) -> $crate::ProviderFuture<'_, $crate::SandboxId> {
                 self.$field.resolve_sandbox_id(name_or_id)
+            }
+
+            fn resolve_session(
+                &self,
+                session_id: $crate::SessionId,
+            ) -> $crate::ProviderFuture<'_, $crate::ResolvedSession> {
+                self.$field.resolve_session(session_id)
             }
 
             fn list_sandboxes(
@@ -442,6 +456,15 @@ pub trait SandboxProvider: Send + Sync + 'static {
         provider_future(Ok(None))
     }
 
+    /// Return the embedded in-process [`guest_sandbox_scb::ScbProxy`] paired with its
+    /// [`crate::SessionId`] and teardown watcher, when the provider supports embedded SCB.
+    fn embedded_scb_session(
+        &self,
+        _sandbox_id: SandboxId,
+    ) -> ProviderFuture<'_, Option<EmbeddedScbSession>> {
+        provider_future(Ok(None))
+    }
+
     /// Create a sandbox snapshot.
     fn create_snapshot(
         &self,
@@ -452,6 +475,15 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// Resolve a sandbox identifier or live sandbox name to its identifier.
     fn resolve_sandbox_id(&self, _name_or_id: &str) -> ProviderFuture<'_, SandboxId> {
         provider_future(Err(SandboxError::unsupported("resolve_sandbox_id")))
+    }
+
+    /// Resolve a [`crate::SessionId`] to either the sandbox's active/current session
+    /// or a retired historical session.
+    fn resolve_session(
+        &self,
+        session_id: crate::SessionId,
+    ) -> ProviderFuture<'_, crate::ResolvedSession> {
+        provider_future(Err(SandboxError::session_not_found(session_id.to_string())))
     }
 
     /// List sandboxes with filtering, sorting, and cursor pagination.
@@ -519,6 +551,17 @@ pub trait SandboxProvider: Send + Sync + 'static {
     }
 }
 
+/// Embedded in-process SCB proxy bound to a single live [`crate::SessionId`].
+#[derive(Clone, Debug)]
+pub struct EmbeddedScbSession {
+    /// Session identifier that owns this proxy instance.
+    pub session_id: crate::SessionId,
+    /// In-process SCB egress proxy for this session.
+    pub proxy: ScbProxy,
+    /// Watch receiver that flips to `true` (or closes) as soon as the session's network stops.
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
 /// In-memory provider for daemon wiring and contract tests.
 #[derive(Clone, Default)]
 pub struct InMemorySandboxProvider {
@@ -533,18 +576,21 @@ pub struct InMemorySandboxProvider {
 struct InMemoryState {
     sandboxes: BTreeMap<SandboxId, SandboxRecord>,
     name_index: BTreeMap<String, SandboxId>,
+    session_index: BTreeMap<crate::SessionId, SandboxId>,
     snapshots: BTreeMap<SnapshotId, SnapshotInfo>,
     services: BTreeMap<SandboxId, Vec<SandboxServiceBinding>>,
 }
 
 struct SandboxRecord {
     info: SandboxInfo,
+    retired_sessions: Vec<crate::RetiredSessionInfo>,
     commands: BTreeMap<CommandId, CommandInfo>,
     files: BTreeMap<String, FileWrite>,
     #[allow(dead_code)]
     local_mounts: Vec<HostMountSpec>,
     scb_proxy: Option<ScbProxy>,
     scb_dialer: Option<PolicyAwareDialer>,
+    scb_shutdown: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl InMemorySandboxProvider {
@@ -664,8 +710,11 @@ impl SandboxProvider for InMemorySandboxProvider {
             }
 
             let now = now_unix_ms();
+            let session_id = crate::SessionId::new();
             let mut info = SandboxInfo {
                 id: sandbox_id,
+                current_session_id: session_id,
+                current_session_created_at_unix_ms: now,
                 name: name.clone(),
                 persistent: request.persistent,
                 persist_processes: false,
@@ -693,20 +742,24 @@ impl SandboxProvider for InMemorySandboxProvider {
                 None => DialPolicy::deny_all(),
             };
             let (scb_proxy, scb_dialer) = self.build_scb_proxy(dial_policy)?;
+            let (scb_shutdown, _rx) = tokio::sync::watch::channel(false);
             transition_status(&mut info, SandboxStatus::Starting, now)?;
             transition_status(&mut info, SandboxStatus::Running, now)?;
             if let Some(name) = name {
                 state.name_index.insert(name, sandbox_id);
             }
+            state.session_index.insert(session_id, sandbox_id);
             state.sandboxes.insert(
                 sandbox_id,
                 SandboxRecord {
                     info: info.clone(),
+                    retired_sessions: Vec::new(),
                     commands: BTreeMap::new(),
                     files: BTreeMap::new(),
                     local_mounts,
                     scb_proxy: Some(scb_proxy),
                     scb_dialer: Some(scb_dialer),
+                    scb_shutdown: Some(scb_shutdown),
                 },
             );
             Ok(info)
@@ -775,8 +828,11 @@ impl SandboxProvider for InMemorySandboxProvider {
                 .network_policy
                 .unwrap_or_else(NetworkPolicy::deny_all);
             let dial_policy = network_policy_to_dial_policy(&effective_policy)?;
+            let fork_session_id = crate::SessionId::new();
             let mut info = SandboxInfo {
                 id: fork_id,
+                current_session_id: fork_session_id,
+                current_session_created_at_unix_ms: now,
                 name: name.clone(),
                 persistent,
                 persist_processes: false,
@@ -794,20 +850,24 @@ impl SandboxProvider for InMemorySandboxProvider {
                 network_policy: Some(effective_policy.redacted()),
             };
             let (scb_proxy, scb_dialer) = self.build_scb_proxy(dial_policy)?;
+            let (scb_shutdown, _rx) = tokio::sync::watch::channel(false);
             transition_status(&mut info, SandboxStatus::Starting, now)?;
             transition_status(&mut info, SandboxStatus::Running, now)?;
             if let Some(name) = name {
                 state.name_index.insert(name, fork_id);
             }
+            state.session_index.insert(fork_session_id, fork_id);
             state.sandboxes.insert(
                 fork_id,
                 SandboxRecord {
                     info: info.clone(),
+                    retired_sessions: Vec::new(),
                     commands: BTreeMap::new(),
                     files: cloned_files,
                     local_mounts: Vec::new(),
                     scb_proxy: Some(scb_proxy),
                     scb_dialer: Some(scb_dialer),
+                    scb_shutdown: Some(scb_shutdown),
                 },
             );
             Ok(info)
@@ -1141,6 +1201,27 @@ impl SandboxProvider for InMemorySandboxProvider {
         provider_future(result)
     }
 
+    fn embedded_scb_session(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> ProviderFuture<'_, Option<EmbeddedScbSession>> {
+        let result = self.with_state(|state| {
+            let record = state
+                .sandboxes
+                .get(&sandbox_id)
+                .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
+            let (Some(proxy), Some(shutdown)) = (&record.scb_proxy, &record.scb_shutdown) else {
+                return Ok(None);
+            };
+            Ok(Some(EmbeddedScbSession {
+                session_id: record.info.current_session_id,
+                proxy: proxy.clone(),
+                shutdown: shutdown.subscribe(),
+            }))
+        });
+        provider_future(result)
+    }
+
     fn set_sandbox_services(
         &self,
         sandbox_id: SandboxId,
@@ -1238,6 +1319,7 @@ impl SandboxProvider for InMemorySandboxProvider {
             let snapshot = SnapshotInfo {
                 id: snapshot_id,
                 sandbox_id,
+                source_session_id: Some(record.info.current_session_id),
                 source_sandbox_name: record.info.name.clone(),
                 status: SnapshotStatus::Ready,
                 created_at_unix_ms: now_unix_ms(),
@@ -1257,6 +1339,35 @@ impl SandboxProvider for InMemorySandboxProvider {
             resolve_sandbox_reference(name_or_id, &state.name_index, |sandbox_id| {
                 state.sandboxes.contains_key(&sandbox_id)
             })
+        });
+        provider_future(result)
+    }
+
+    fn resolve_session(
+        &self,
+        session_id: crate::SessionId,
+    ) -> ProviderFuture<'_, crate::ResolvedSession> {
+        let result = self.with_state(|state| {
+            let Some(&sandbox_id) = state.session_index.get(&session_id) else {
+                return Err(SandboxError::session_not_found(session_id.to_string()));
+            };
+            let Some(record) = state.sandboxes.get(&sandbox_id) else {
+                return Err(SandboxError::session_not_found(session_id.to_string()));
+            };
+            if record.info.current_session_id == session_id {
+                return Ok(crate::ResolvedSession::Current(record.info.clone()));
+            }
+            if let Some(retired) = record
+                .retired_sessions
+                .iter()
+                .find(|entry| entry.id == session_id)
+            {
+                return Ok(crate::ResolvedSession::Retired {
+                    sandbox: record.info.clone(),
+                    retired: retired.clone(),
+                });
+            }
+            Err(SandboxError::session_not_found(session_id.to_string()))
         });
         provider_future(result)
     }
@@ -1299,12 +1410,47 @@ impl SandboxProvider for InMemorySandboxProvider {
                 None => DialPolicy::deny_all(),
             };
             let (scb_proxy, scb_dialer) = self.build_scb_proxy(dial_policy)?;
+            let (scb_shutdown, _rx) = tokio::sync::watch::channel(false);
             let now = now_unix_ms();
+            let old_id = record.info.current_session_id;
+            let old_created = if record.info.current_session_created_at_unix_ms > 0 {
+                record.info.current_session_created_at_unix_ms
+            } else {
+                record.info.created_at_unix_ms
+            };
+            let old_stopped = if record.info.status_updated_at_unix_ms > 0 {
+                record.info.status_updated_at_unix_ms
+            } else {
+                now
+            };
+            let retired = crate::RetiredSessionInfo {
+                id: old_id,
+                status: record.info.status,
+                created_at_unix_ms: old_created,
+                stopped_at_unix_ms: old_stopped,
+            };
+            let new_session_id = crate::SessionId::new();
+            record.info.current_session_id = new_session_id;
+            record.info.current_session_created_at_unix_ms = now;
+            record.retired_sessions.push(retired);
+            let mut evicted = Vec::new();
+            if record.retired_sessions.len() > crate::MAX_RETIRED_SESSIONS {
+                let excess = record.retired_sessions.len() - crate::MAX_RETIRED_SESSIONS;
+                for old in record.retired_sessions.drain(0..excess) {
+                    evicted.push(old.id);
+                }
+            }
             transition_status(&mut record.info, SandboxStatus::Starting, now)?;
             transition_status(&mut record.info, SandboxStatus::Running, now)?;
             record.scb_proxy = Some(scb_proxy);
             record.scb_dialer = Some(scb_dialer);
-            Ok(record.info.clone())
+            record.scb_shutdown = Some(scb_shutdown);
+            let info = record.info.clone();
+            for id in evicted {
+                state.session_index.remove(&id);
+            }
+            state.session_index.insert(new_session_id, sandbox_id);
+            Ok(info)
         });
         provider_future(result)
     }
@@ -1401,6 +1547,9 @@ fn stop_in_state(state: &mut InMemoryState, sandbox_id: SandboxId) -> SandboxRes
             .get_mut(&sandbox_id)
             .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
         stop_record(&mut record.info, now_unix_ms())?;
+        if let Some(shutdown) = record.scb_shutdown.take() {
+            let _ = shutdown.send(true);
+        }
         record.scb_proxy = None;
         record.scb_dialer = None;
         record.info.clone()
@@ -1440,9 +1589,16 @@ fn stop_record(info: &mut SandboxInfo, now: u64) -> SandboxResult<()> {
 }
 
 fn remove_sandbox(state: &mut InMemoryState, sandbox_id: SandboxId) -> Option<SandboxInfo> {
-    let record = state.sandboxes.remove(&sandbox_id)?;
+    let mut record = state.sandboxes.remove(&sandbox_id)?;
+    if let Some(shutdown) = record.scb_shutdown.take() {
+        let _ = shutdown.send(true);
+    }
     if let Some(name) = record.info.name.as_deref() {
         state.name_index.remove(name);
+    }
+    state.session_index.remove(&record.info.current_session_id);
+    for retired in &record.retired_sessions {
+        state.session_index.remove(&retired.id);
     }
     state.services.remove(&sandbox_id);
     revoke_target_services_in_state(state, sandbox_id, None);
@@ -2330,6 +2486,7 @@ mod tests {
             id: SnapshotId::new(),
             sandbox_id: sandbox.id,
             source_sandbox_name: None,
+            source_session_id: None,
             status: SnapshotStatus::Ready,
             created_at_unix_ms: 1,
             label: None,
@@ -2798,5 +2955,101 @@ mod tests {
         };
         assert!(provider.update_sandbox(created.id, bad_req).await.is_err());
         assert_eq!(provider.get_sandbox(created.id).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_rotates_on_resume_caps_retired_and_signals_scb_shutdown() {
+        let provider = InMemorySandboxProvider::new();
+        let created = create(
+            &provider,
+            CreateSandboxRequest {
+                name: Some("sess-box".to_string()),
+                persistent: true,
+                ..CreateSandboxRequest::default()
+            },
+        )
+        .await;
+        let first_session = created.current_session_id;
+        assert!(first_session
+            .to_string()
+            .starts_with(crate::SESSION_ID_PREFIX));
+
+        // Embedded SCB session matches current session and fires shutdown watch on stop.
+        let embedded = provider
+            .embedded_scb_session(created.id)
+            .await
+            .unwrap()
+            .expect("in-memory provider exposes embedded SCB session");
+        assert_eq!(embedded.session_id, first_session);
+        let mut shutdown_rx = embedded.shutdown;
+        assert!(!*shutdown_rx.borrow());
+
+        // Snapshot records the active source_session_id.
+        let snap = provider
+            .create_snapshot(created.id, CreateSnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(snap.source_session_id, Some(first_session));
+
+        // Stopping keeps current_session_id until resume, and triggers SCB shutdown immediately.
+        let stopped = provider.stop_sandbox(created.id).await.unwrap();
+        assert_eq!(stopped.current_session_id, first_session);
+        assert_eq!(stopped.status, SandboxStatus::Stopped);
+        assert!(shutdown_rx.changed().await.is_ok() || *shutdown_rx.borrow());
+        assert!(*shutdown_rx.borrow());
+        assert!(matches!(
+            provider.resolve_session(first_session).await.unwrap(),
+            crate::ResolvedSession::Current(ref info) if info.current_session_id == first_session
+        ));
+
+        // Resuming rotates current_session_id and retires the previous session.
+        let resumed = provider.resume_sandbox(created.id).await.unwrap();
+        let second_session = resumed.current_session_id;
+        assert_ne!(second_session, first_session);
+        assert!(matches!(
+            provider.resolve_session(second_session).await.unwrap(),
+            crate::ResolvedSession::Current(ref info) if info.current_session_id == second_session
+        ));
+        assert!(matches!(
+            provider.resolve_session(first_session).await.unwrap(),
+            crate::ResolvedSession::Retired { ref retired, .. } if retired.id == first_session
+        ));
+
+        // Fork mints an independent SessionId.
+        let forked = provider
+            .fork_sandbox(created.id, crate::ForkSandboxRequest::default())
+            .await
+            .unwrap();
+        assert_ne!(forked.current_session_id, second_session);
+        assert_ne!(forked.current_session_id, first_session);
+
+        // Repeated stop/resume enforces MAX_RETIRED_SESSIONS cap.
+        let mut rotated = vec![first_session, second_session];
+        for _ in 0..(crate::MAX_RETIRED_SESSIONS + 2) {
+            provider.stop_sandbox(created.id).await.unwrap();
+            let next = provider.resume_sandbox(created.id).await.unwrap();
+            rotated.push(next.current_session_id);
+        }
+        assert!(matches!(
+            provider.resolve_session(rotated[0]).await,
+            Err(SandboxError::SessionNotFound { .. })
+        ));
+        let newest_retired = rotated[rotated.len() - 2];
+        assert!(matches!(
+            provider.resolve_session(newest_retired).await.unwrap(),
+            crate::ResolvedSession::Retired { ref retired, .. } if retired.id == newest_retired
+        ));
+
+        // Deleting the sandbox clears both current and retired session history.
+        let latest_session = *rotated.last().unwrap();
+        provider.delete_sandbox(created.id).await.unwrap();
+        assert!(matches!(
+            provider.resolve_session(latest_session).await,
+            Err(SandboxError::SessionNotFound { .. })
+        ));
+        assert!(matches!(
+            provider.resolve_session(newest_retired).await,
+            Err(SandboxError::SessionNotFound { .. })
+        ));
     }
 }

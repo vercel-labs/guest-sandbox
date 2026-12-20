@@ -6,7 +6,7 @@ use axum::{
     response::Response,
     Router,
 };
-use guest_sandbox_core::{InMemorySandboxProvider, MAX_SANDBOX_SERVICES};
+use guest_sandbox_core::{InMemorySandboxProvider, SandboxProvider, MAX_SANDBOX_SERVICES};
 use guest_sandbox_daemon::{api_router, DaemonState};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -52,7 +52,8 @@ async fn created_sandbox(app: &Router, body: Value) -> Value {
 
 #[tokio::test]
 async fn register_inspect_replace_and_clear_session_services() {
-    let app = app();
+    let provider = InMemorySandboxProvider::new();
+    let app = api_router(DaemonState::new(provider.clone()));
     let board = created_sandbox(
         &app,
         json!({
@@ -72,7 +73,13 @@ async fn register_inspect_replace_and_clear_session_services() {
         }),
     )
     .await;
-    let board_id = board["session"]["id"].as_str().expect("board id");
+    let board_id = provider
+        .resolve_sandbox_id("ws-alpha--board")
+        .await
+        .expect("board sandbox id")
+        .to_string();
+    let board_session_id = board["session"]["id"].as_str().expect("board session id");
+    assert_ne!(board_id, board_session_id);
     let child_id = child["session"]["id"].as_str().expect("child id");
 
     // Empty initially via GET.

@@ -18,11 +18,12 @@ use guest_sandbox_core::{
     CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
     CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite,
     HostMountSpec, ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode,
-    ReadFileRequest, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxResources,
-    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
-    SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SetNetworkPolicyRequest,
-    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest,
-    WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
+    ReadFileRequest, ResolvedSession, RetiredSessionInfo, SandboxArchitecture, SandboxError,
+    SandboxId, SandboxInfo, SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol,
+    SandboxServiceBinding, SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec,
+    SessionId, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo,
+    SnapshotStatus, UpdateSandboxRequest, WriteFilesRequest, MAX_SANDBOX_SERVICES,
+    MAX_SANDBOX_TIMEOUT_MS,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -935,12 +936,16 @@ async fn sdk_get_session(
     State(state): State<DaemonState>,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
-    let sandbox = state.provider.get_sandbox(sandbox_id).await?;
-    Ok(Json(json!({
-        "session": sdk_session_value(&sandbox, None),
-        "routes": sdk_routes_value(&sandbox),
-    })))
+    match resolve_sdk_session(&state, &session_id).await? {
+        ResolvedSession::Current(sandbox) => Ok(Json(json!({
+            "session": sdk_session_value(&sandbox, None),
+            "routes": sdk_routes_value(&sandbox),
+        }))),
+        ResolvedSession::Retired { sandbox, retired } => Ok(Json(json!({
+            "session": sdk_retired_session_value(&sandbox, &retired),
+            "routes": [],
+        }))),
+    }
 }
 
 async fn sdk_create_command(
@@ -954,7 +959,7 @@ async fn sdk_create_command(
     if request.attach_stdin {
         return Err(SandboxError::unsupported("command_stdin").into());
     }
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let should_wait = request.wait.unwrap_or(false);
     let include_logs = request.logs;
     let explicit_timeout_ms = request.timeout;
@@ -966,7 +971,8 @@ async fn sdk_create_command(
         state
             .run_admitted_provider_operation("create command", move |provider| async move {
                 let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                let grant_env = lifecycle_state.scb.merged_env(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
+                let grant_env = lifecycle_state.scb.merged_env(session_id).await;
                 for (key, value) in grant_env {
                     request.env.entry(key).or_insert(value);
                 }
@@ -987,11 +993,11 @@ async fn sdk_create_command(
             )
             .await?
         };
-        sdk_command_stream_response(&command, include_logs, &default_cwd)
+        sdk_command_stream_response(&command, session_id, include_logs, &default_cwd)
     } else {
         Ok((
             StatusCode::CREATED,
-            Json(sdk_command_response(&command, &default_cwd)),
+            Json(sdk_command_response(&command, session_id, &default_cwd)),
         )
             .into_response())
     }
@@ -1002,7 +1008,7 @@ async fn sdk_get_command(
     Path((session_id, command_id)): Path<(String, String)>,
     Query(query): Query<SdkCommandQuery>,
 ) -> Result<Response, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
     let command = if query.wait {
         wait_for_sdk_command(
@@ -1029,9 +1035,14 @@ async fn sdk_get_command(
     };
     let default_cwd = command_response_default_cwd(&state, sandbox_id, &command).await?;
     if query.wait {
-        Ok(Json(sdk_command_finished_response(&command, &default_cwd)?).into_response())
+        Ok(Json(sdk_command_finished_response(
+            &command,
+            session_id,
+            &default_cwd,
+        )?)
+        .into_response())
     } else {
-        Ok(Json(sdk_command_response(&command, &default_cwd)).into_response())
+        Ok(Json(sdk_command_response(&command, session_id, &default_cwd)).into_response())
     }
 }
 
@@ -1040,7 +1051,7 @@ async fn sdk_kill_command(
     Path((session_id, command_id)): Path<(String, String)>,
     Json(request): Json<SdkKillCommandRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
     let command = observe_sdk_provider_result(
         "kill_command",
@@ -1054,14 +1065,18 @@ async fn sdk_kill_command(
             .await,
     )?;
     let default_cwd = command_response_default_cwd(&state, sandbox_id, &command).await?;
-    Ok(Json(sdk_command_response(&command, &default_cwd)))
+    Ok(Json(sdk_command_response(
+        &command,
+        session_id,
+        &default_cwd,
+    )))
 }
 
 async fn sdk_get_command_logs(
     State(state): State<DaemonState>,
     Path((session_id, command_id)): Path<(String, String)>,
 ) -> Result<Response, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, _session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
     let command = wait_for_sdk_command(
         &state,
@@ -1104,7 +1119,7 @@ async fn sdk_read_file(
     Path(session_id): Path<String>,
     Json(request): Json<SdkReadFileRequest>,
 ) -> Result<Response, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, _session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let resolved_cwd = match request.cwd.as_deref() {
         Some(cwd) => Some(cwd.to_string()),
         None if !request.path.starts_with('/') => {
@@ -1140,15 +1155,18 @@ async fn sdk_write_files(
     headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let cwd = sdk_write_cwd(&headers)?;
     let files = decode_sdk_file_write_body(body, &cwd).await?;
     let request = WriteFilesRequest { files };
+    let lifecycle_state = state.clone();
     observe_sdk_provider_result(
         "write_files",
         sandbox_id,
         state
             .run_admitted_provider_operation("write files", move |provider| async move {
+                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                 provider.write_files(sandbox_id, request).await
             })
             .await,
@@ -1161,7 +1179,7 @@ async fn sdk_mkdir(
     Path(session_id): Path<String>,
     Json(request): Json<SdkMkdirRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let resolved_cwd = match request.cwd.as_deref() {
         Some(cwd) => Some(cwd.to_string()),
         None if !request.path.starts_with('/') => {
@@ -1180,11 +1198,14 @@ async fn sdk_mkdir(
         detached: true,
         ..CreateCommandRequest::default()
     };
+    let lifecycle_state = state.clone();
     let command = observe_sdk_provider_result(
         "mkdir",
         sandbox_id,
         state
             .run_admitted_provider_operation("mkdir", move |provider| async move {
+                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                 provider.create_command(sandbox_id, command_request).await
             })
             .await,
@@ -1218,12 +1239,15 @@ async fn sdk_extend_timeout(
     Path(session_id): Path<String>,
     Json(request): Json<SdkExtendTimeoutRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let request = ExtendSandboxTimeoutRequest {
         additional_ms: request.duration,
     };
+    let lifecycle_state = state.clone();
     let sandbox = state
         .run_admitted_provider_operation("extend timeout", move |provider| async move {
+            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
             provider.extend_timeout(sandbox_id, request).await?;
             provider.get_sandbox(sandbox_id).await
         })
@@ -1237,12 +1261,27 @@ async fn sdk_stop_session(
     State(state): State<DaemonState>,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
-    let sandbox = state.stop_sandbox(sandbox_id).await?;
-    Ok(Json(json!({
-        "session": sdk_session_value(&sandbox, None),
-        "sandbox": sdk_sandbox_value(&sandbox, None),
-    })))
+    match resolve_sdk_session(&state, &session_id).await? {
+        ResolvedSession::Current(sandbox) => {
+            match state
+                .stop_session(sandbox.id, sandbox.current_session_id)
+                .await?
+            {
+                ResolvedSession::Current(stopped) => Ok(Json(json!({
+                    "session": sdk_session_value(&stopped, None),
+                    "sandbox": sdk_sandbox_value(&stopped, None),
+                }))),
+                ResolvedSession::Retired { sandbox, retired } => Ok(Json(json!({
+                    "session": sdk_retired_session_value(&sandbox, &retired),
+                    "sandbox": sdk_sandbox_value(&sandbox, None),
+                }))),
+            }
+        }
+        ResolvedSession::Retired { sandbox, retired } => Ok(Json(json!({
+            "session": sdk_retired_session_value(&sandbox, &retired),
+            "sandbox": sdk_sandbox_value(&sandbox, None),
+        }))),
+    }
 }
 
 async fn sdk_create_snapshot(
@@ -1250,18 +1289,21 @@ async fn sdk_create_snapshot(
     Path(session_id): Path<String>,
     body: Body,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let request = read_optional_sdk_json::<SdkCreateSnapshotRequest>(body).await?;
     let request = CreateSnapshotRequest {
         label: request
             .expiration
             .map(|expiration| format!("sdk-expiration-{expiration}")),
     };
+    let lifecycle_state = state.clone();
     let (snapshot, sandbox) = observe_sdk_provider_result(
         "create_snapshot",
         sandbox_id,
         state
             .run_admitted_provider_operation("create snapshot", move |provider| async move {
+                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                 let snapshot = provider.create_snapshot(sandbox_id, request).await?;
                 let sandbox = provider.get_sandbox(sandbox_id).await?;
                 Ok((snapshot, sandbox))
@@ -1283,11 +1325,14 @@ async fn sdk_update_network_policy(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let mut request = sdk_network_policy_request(&request)?;
     request.expires_at_unix_ms = sdk_policy_lease_expiry(&headers)?;
+    let lifecycle_state = state.clone();
     let sandbox = state
         .run_admitted_provider_operation("set network policy", move |provider| async move {
+            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
             provider.set_network_policy(sandbox_id, request).await?;
             provider.get_sandbox(sandbox_id).await
         })
@@ -1301,9 +1346,9 @@ async fn sdk_get_services(
     State(state): State<DaemonState>,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let bindings = state.provider.get_sandbox_services(sandbox_id).await?;
-    Ok(Json(sdk_services_response(sandbox_id, &bindings)))
+    Ok(Json(sdk_services_response(session_id, &bindings)))
 }
 
 async fn sdk_set_services(
@@ -1349,17 +1394,20 @@ async fn sdk_set_services(
             protocol,
         });
     }
-    let sandbox_id = resolve_sdk_sandbox_id(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let request = SetSandboxServicesRequest { services: specs };
+    let lifecycle_state = state.clone();
     let bindings = state
         .run_admitted_provider_operation("set services", move |provider| async move {
+            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
             provider.set_sandbox_services(sandbox_id, request).await
         })
         .await?;
-    Ok(Json(sdk_services_response(sandbox_id, &bindings)).into_response())
+    Ok(Json(sdk_services_response(session_id, &bindings)).into_response())
 }
 
-fn sdk_services_response(session_id: SandboxId, bindings: &[SandboxServiceBinding]) -> Value {
+fn sdk_services_response(session_id: SessionId, bindings: &[SandboxServiceBinding]) -> Value {
     json!({
         "sessionId": session_id.to_string(),
         "services": bindings
@@ -1667,7 +1715,7 @@ fn sdk_sandbox_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
         "timeout": sdk_timeout_ms(sandbox),
         "createdAt": sandbox.created_at_unix_ms,
         "updatedAt": sdk_updated_at(sandbox),
-        "currentSessionId": sandbox.id.to_string(),
+        "currentSessionId": sandbox.current_session_id.to_string(),
         "status": sdk_session_status(sandbox.status),
         "statusUpdatedAt": sandbox.status_updated_at_unix_ms,
         "cwd": sandbox_default_cwd(sandbox),
@@ -1688,17 +1736,22 @@ fn sdk_sandbox_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
 }
 
 fn sdk_session_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> Value {
+    let session_created_at = if sandbox.current_session_created_at_unix_ms > 0 {
+        sandbox.current_session_created_at_unix_ms
+    } else {
+        sandbox.created_at_unix_ms
+    };
     let mut value = json!({
-        "id": sandbox.id.to_string(),
+        "id": sandbox.current_session_id.to_string(),
         "memory": sdk_memory_mib(sandbox),
         "vcpus": sdk_vcpus(sandbox),
         "region": SDK_DEFAULT_REGION,
         "runtime": SDK_DEFAULT_RUNTIME,
         "timeout": sdk_timeout_ms(sandbox),
         "status": sdk_session_status(sandbox.status),
-        "requestedAt": sandbox.created_at_unix_ms,
-        "startedAt": sandbox.created_at_unix_ms,
-        "createdAt": sandbox.created_at_unix_ms,
+        "requestedAt": session_created_at,
+        "startedAt": session_created_at,
+        "createdAt": session_created_at,
         "cwd": sandbox_default_cwd(sandbox),
         "updatedAt": sdk_updated_at(sandbox),
     });
@@ -1713,6 +1766,24 @@ fn sdk_session_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
         value["networkPolicy"] = json!(policy);
     }
     value
+}
+
+fn sdk_retired_session_value(sandbox: &SandboxInfo, retired: &RetiredSessionInfo) -> Value {
+    json!({
+        "id": retired.id.to_string(),
+        "memory": sdk_memory_mib(sandbox),
+        "vcpus": sdk_vcpus(sandbox),
+        "region": SDK_DEFAULT_REGION,
+        "runtime": SDK_DEFAULT_RUNTIME,
+        "timeout": sdk_timeout_ms(sandbox),
+        "status": sdk_session_status(retired.status),
+        "requestedAt": retired.created_at_unix_ms,
+        "startedAt": retired.created_at_unix_ms,
+        "createdAt": retired.created_at_unix_ms,
+        "cwd": sandbox_default_cwd(sandbox),
+        "updatedAt": retired.stopped_at_unix_ms,
+        "stoppedAt": retired.stopped_at_unix_ms,
+    })
 }
 
 fn sdk_routes_value(sandbox: &SandboxInfo) -> Vec<Value> {
@@ -1740,12 +1811,13 @@ fn sdk_route_websocket_url(route: &SandboxRoute) -> Option<String> {
     rewrite_http_url_to_ws(&route.url)
 }
 
-fn sdk_command_response(command: &CommandInfo, default_cwd: &str) -> Value {
-    json!({ "command": sdk_command_value(command, false, default_cwd) })
+fn sdk_command_response(command: &CommandInfo, session_id: SessionId, default_cwd: &str) -> Value {
+    json!({ "command": sdk_command_value(command, session_id, false, default_cwd) })
 }
 
 fn sdk_command_finished_response(
     command: &CommandInfo,
+    session_id: SessionId,
     default_cwd: &str,
 ) -> Result<Value, DaemonError> {
     if command.exit_code.is_none() {
@@ -1753,11 +1825,12 @@ fn sdk_command_finished_response(
             SandboxError::conflict(format!("command is not finished: {}", command.id)).into(),
         );
     }
-    Ok(json!({ "command": sdk_command_value(command, false, default_cwd) }))
+    Ok(json!({ "command": sdk_command_value(command, session_id, false, default_cwd) }))
 }
 
 fn sdk_command_stream_response(
     command: &CommandInfo,
+    session_id: SessionId,
     include_logs: bool,
     default_cwd: &str,
 ) -> Result<Response, DaemonError> {
@@ -1770,10 +1843,10 @@ fn sdk_command_stream_response(
     // the finished command. Clients that negotiate `logs` accept captured
     // output records between those framing records.
     let mut lines = vec![
-        serde_json::to_string(&json!({ "command": sdk_command_value(command, true, default_cwd) }))
-            .map_err(|error| {
-                SandboxError::provider(format!("failed to encode command: {error}"))
-            })?,
+        serde_json::to_string(
+            &json!({ "command": sdk_command_value(command, session_id, true, default_cwd) }),
+        )
+        .map_err(|error| SandboxError::provider(format!("failed to encode command: {error}")))?,
         "\n".to_string(),
     ];
     if include_logs {
@@ -1783,7 +1856,7 @@ fn sdk_command_stream_response(
     }
     lines.push(
         serde_json::to_string(
-            &json!({ "command": sdk_command_value(command, false, default_cwd) }),
+            &json!({ "command": sdk_command_value(command, session_id, false, default_cwd) }),
         )
         .map_err(|error| SandboxError::provider(format!("failed to encode command: {error}")))?,
     );
@@ -1840,7 +1913,12 @@ fn push_sdk_log_lines(
     Ok(())
 }
 
-fn sdk_command_value(command: &CommandInfo, pending_exit_code: bool, default_cwd: &str) -> Value {
+fn sdk_command_value(
+    command: &CommandInfo,
+    session_id: SessionId,
+    pending_exit_code: bool,
+    default_cwd: &str,
+) -> Value {
     let (name, args) = command.argv.split_first().map_or_else(
         || (String::new(), Vec::new()),
         |(name, args)| (name.clone(), args.to_vec()),
@@ -1855,7 +1933,7 @@ fn sdk_command_value(command: &CommandInfo, pending_exit_code: bool, default_cwd
         "name": name,
         "args": args,
         "cwd": command.cwd.as_deref().unwrap_or(default_cwd),
-        "sessionId": command.sandbox_id.to_string(),
+        "sessionId": session_id.to_string(),
         "exitCode": exit_code,
         "startedAt": command.started_at_unix_ms.unwrap_or(0),
     });
@@ -1874,9 +1952,12 @@ fn sdk_snapshot_value(snapshot: &SnapshotInfo) -> Value {
 }
 
 fn sdk_snapshot_value_with_status(snapshot: &SnapshotInfo, status: &str) -> Value {
+    let source_session_id = snapshot
+        .source_session_id
+        .unwrap_or_else(|| SessionId::from_legacy_sandbox_id(snapshot.sandbox_id));
     json!({
         "id": snapshot.id.to_string(),
-        "sourceSessionId": snapshot.sandbox_id.to_string(),
+        "sourceSessionId": source_session_id.to_string(),
         "region": SDK_DEFAULT_REGION,
         "status": status,
         "sizeBytes": 0,
@@ -1936,6 +2017,39 @@ pub(crate) async fn resolve_sdk_sandbox_id(
     match parse_sandbox_uuid(name_or_id) {
         Some(sandbox_id) => Ok(sandbox_id),
         None => state.provider.resolve_sandbox_id(name_or_id).await,
+    }
+}
+
+pub(crate) async fn resolve_sdk_session(
+    state: &DaemonState,
+    raw_session_id: &str,
+) -> Result<ResolvedSession, SandboxError> {
+    let session_id = raw_session_id
+        .parse::<SessionId>()
+        .map_err(|_| SandboxError::session_not_found(raw_session_id))?;
+    state.provider.resolve_session(session_id).await
+}
+
+pub(crate) async fn resolve_active_sdk_session(
+    state: &DaemonState,
+    raw_session_id: &str,
+) -> Result<(SandboxId, SessionId), SandboxError> {
+    match resolve_sdk_session(state, raw_session_id).await? {
+        ResolvedSession::Current(sandbox) => Ok((sandbox.id, sandbox.current_session_id)),
+        ResolvedSession::Retired { sandbox, .. } => Err(SandboxError::sandbox_stopped(sandbox.id)),
+    }
+}
+
+async fn ensure_active_session(
+    provider: &dyn guest_sandbox_core::SandboxProvider,
+    sandbox_id: SandboxId,
+    session_id: SessionId,
+) -> Result<(), SandboxError> {
+    match provider.resolve_session(session_id).await? {
+        ResolvedSession::Current(sandbox) if sandbox.id == sandbox_id => Ok(()),
+        ResolvedSession::Current(_) | ResolvedSession::Retired { .. } => {
+            Err(SandboxError::sandbox_stopped(sandbox_id))
+        }
     }
 }
 

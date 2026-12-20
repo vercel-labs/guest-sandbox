@@ -711,11 +711,8 @@ async fn in_process_smoltcp_daemon_scb_substitution_and_revocation_e2e() {
         StatusCode::CREATED,
         "created body: {created_json}"
     );
-    let sandbox_id: SandboxId = created_json["session"]["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let sandbox_name = created_json["sandbox"]["name"].as_str().unwrap();
+    let sandbox_id = provider.resolve_sandbox_id(sandbox_name).await.unwrap();
 
     // Direct embedded ScbProxy binding must be available in-process without an external proxy or Unix socket.
     assert!(

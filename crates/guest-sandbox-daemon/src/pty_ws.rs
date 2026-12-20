@@ -1,4 +1,5 @@
-//! Interactive PTY WebSocket endpoint (`GET /v1/local/sandboxes/{sandbox_id}/pty`).
+//! Interactive PTY WebSocket endpoints (`GET /v1/local/sessions/{session_id}/pty`
+//! and backward-compatible `GET /v1/local/sandboxes/{sandbox_id}/pty`).
 
 use crate::{DaemonError, DaemonState};
 use axum::{
@@ -12,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use guest_sandbox_core::{SandboxError, SandboxId, SandboxStatus, StartPtyRequest};
+use guest_sandbox_core::{SandboxError, SandboxId, SandboxStatus, SessionId, StartPtyRequest};
 use guest_sandbox_protocol::{read_pty_frame, validate_pty_dimensions, write_pty_frame, PtyFrame};
 use serde::Deserialize;
 use serde_json::json;
@@ -28,7 +29,12 @@ const WS_CLOSE_GOING_AWAY: u16 = 1001;
 
 /// Add local interactive PTY WebSocket routes to the daemon router.
 pub(crate) fn add_routes(router: Router<DaemonState>) -> Router<DaemonState> {
-    router.route("/v1/local/sandboxes/{sandbox_id}/pty", get(local_pty_ws))
+    router
+        .route(
+            "/v1/local/sessions/{session_id}/pty",
+            get(local_session_pty_ws),
+        )
+        .route("/v1/local/sandboxes/{sandbox_id}/pty", get(local_pty_ws))
 }
 
 /// Typed initial JSON text frame sent by the client immediately after WebSocket upgrade.
@@ -51,12 +57,32 @@ struct InteractiveStartFrame {
     sudo: Option<bool>,
 }
 
+/// Handle `GET /v1/local/sessions/{session_id}/pty` WebSocket upgrades (strict session fencing).
+async fn local_session_pty_ws(
+    State(state): State<DaemonState>,
+    Path(session_ref): Path<String>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, DaemonError> {
+    upgrade_pty_ws(state, headers, ws, &session_ref, true).await
+}
+
 /// Handle `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket upgrades.
 async fn local_pty_ws(
     State(state): State<DaemonState>,
     Path(sandbox_ref): Path<String>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
+) -> Result<Response, DaemonError> {
+    upgrade_pty_ws(state, headers, ws, &sandbox_ref, false).await
+}
+
+async fn upgrade_pty_ws(
+    state: DaemonState,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    target_ref: &str,
+    strict_session: bool,
 ) -> Result<Response, DaemonError> {
     if headers.contains_key(header::ORIGIN) {
         return Ok((
@@ -77,8 +103,17 @@ async fn local_pty_ws(
         return Err(SandboxError::conflict("daemon is shutting down").into());
     }
 
-    let sandbox_id = crate::sandbox_sdk::resolve_sdk_sandbox_id(&state, &sandbox_ref).await?;
+    let (sandbox_id, session_id) = if strict_session || target_ref.parse::<SessionId>().is_ok() {
+        crate::sandbox_sdk::resolve_active_sdk_session(&state, target_ref).await?
+    } else {
+        let sandbox_id = crate::sandbox_sdk::resolve_sdk_sandbox_id(&state, target_ref).await?;
+        let sandbox = state.provider.get_sandbox(sandbox_id).await?;
+        (sandbox_id, sandbox.current_session_id)
+    };
     let sandbox = state.provider.get_sandbox(sandbox_id).await?;
+    if sandbox.current_session_id != session_id {
+        return Err(SandboxError::sandbox_stopped(sandbox_id).into());
+    }
     if sandbox.status != SandboxStatus::Running {
         return Err(SandboxError::conflict(format!(
             "sandbox {sandbox_id} is not running (status: {:?})",
@@ -103,9 +138,9 @@ async fn local_pty_ws(
             .into_response());
     };
 
-    Ok(ws
-        .max_message_size(128 * 1024)
-        .on_upgrade(move |socket| handle_pty_ws_session(state, sandbox_id, permit, socket)))
+    Ok(ws.max_message_size(128 * 1024).on_upgrade(move |socket| {
+        handle_pty_ws_session(state, sandbox_id, session_id, permit, socket)
+    }))
 }
 
 /// Truncate a WebSocket close reason to at most 123 UTF-8 bytes (RFC 6455 control frame limit).
@@ -144,6 +179,7 @@ async fn send_close_reason(socket: &mut WebSocket, code: u16, reason: &str) {
 async fn handle_pty_ws_session(
     state: DaemonState,
     sandbox_id: SandboxId,
+    session_id: SessionId,
     _session_permit: OwnedSemaphorePermit,
     mut socket: WebSocket,
 ) {
@@ -228,7 +264,7 @@ async fn handle_pty_ws_session(
     }
 
     // Inherit active SCB grant placeholders underneath explicit request env.
-    let grant_env = state.scb.merged_env(sandbox_id).await;
+    let grant_env = state.scb.merged_env(session_id).await;
     for (key, value) in grant_env {
         start.env.entry(key).or_insert(value);
     }
