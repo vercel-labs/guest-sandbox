@@ -20,9 +20,12 @@ use guest_sandbox_core::{
         NetworkAttachment, NetworkHandle, NetworkManager, NetworkSession, ProcessHandle,
         ProcessSpawner, RuntimeComponents, RuntimeConfig, SystemClock, DISK_IMAGE_FILE,
     },
-    GuestSandboxNetworkRuntimeDiagnostics, InMemorySandboxProvider, PtySessionStream, SandboxError,
-    SandboxId, SandboxProvider, SandboxResult, SessionId, SetNetworkPolicyRequest,
-    SESSION_ID_PREFIX,
+    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
+    CreateSnapshotRequest, ExtendSandboxTimeoutRequest, GuestSandboxNetworkRuntimeDiagnostics,
+    InMemorySandboxProvider, ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse,
+    ResolvedSession, SandboxCapabilities, SandboxError, SandboxId, SandboxInfo, SandboxProvider,
+    SandboxResult, SandboxTimeoutInfo, SessionId, SetNetworkPolicyRequest, SnapshotInfo,
+    WriteFilesRequest, WriteFilesResponse, SESSION_ID_PREFIX,
 };
 use guest_sandbox_daemon::{api_router, network_policy_to_dial_policy, router, DaemonState};
 use guest_sandbox_protocol::PtyFrame;
@@ -1083,4 +1086,389 @@ async fn spontaneous_vm_crash_revokes_scb_grants_and_halts_refresh_without_stop_
         calls_after_teardown,
         "GrantRefreshManager must stop refreshing after spontaneous VM crash"
     );
+}
+
+struct BlockingOpRunner {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl OpCommandRunner for BlockingOpRunner {
+    fn read_secret<'a>(
+        &'a self,
+        _uri: &'a str,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<OpCommandOutput, ScbError>> + Send + 'a>> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(OpCommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: Zeroizing::new(b"secret-resolved-after-crash".to_vec()),
+                stderr_summary: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn crash_during_grant_secret_resolution_does_not_reinstall_grants() {
+    let root = tempfile::tempdir().unwrap();
+    let base_image = root.path().join("base.img");
+    fs::write(&base_image, b"base-ext4-image").unwrap();
+    let sandboxes_root = root.path().join("sandboxes");
+    let healthy = Arc::new(AtomicBool::new(true));
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let op_runner = Arc::new(BlockingOpRunner {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut secret_registry = SecretResolverRegistry::new();
+    secret_registry.register(Arc::new(OnePasswordSecretSource::with_runner(op_runner)));
+
+    let managed = build_managed_provider(&sandboxes_root, &base_image, Arc::clone(&healthy));
+    let state =
+        DaemonState::new(managed.clone()).with_secret_resolver_registry(Arc::new(secret_registry));
+    let app = api_router(state);
+
+    let created = send(
+        &app,
+        "POST",
+        "/v2/sandboxes",
+        Some(json!({
+            "name": "crash-during-put",
+            "persistent": true,
+            "networkPolicy": { "mode": "allow-all" }
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let session_id_str = json_body(created).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sandbox_id = managed
+        .resolve_sandbox_id("crash-during-put")
+        .await
+        .unwrap();
+    let embedded_proxy = managed
+        .embedded_scb_proxy(sandbox_id)
+        .await
+        .unwrap()
+        .expect("embedded proxy present");
+
+    // Start PUT /grants with an op:// binding that pauses inside prepare_grants.
+    let put_app = app.clone();
+    let put_session_id = session_id_str.clone();
+    let put_task = tokio::spawn(async move {
+        send(
+            &put_app,
+            "PUT",
+            &format!("/v1/local/sessions/{put_session_id}/grants"),
+            Some(json!([{
+                "spec_version": "0.1",
+                "grant_id": "gr-race",
+                "expires_at": null,
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "race-profile",
+                    "credentials": [{
+                        "id": "token",
+                        "env": ["RACE_TOKEN"],
+                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                    }],
+                    "endpoints": [{
+                        "host": "api.example.test",
+                        "port": 443,
+                        "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+                    }]
+                },
+                "bindings": {
+                    "token": {
+                        "secret": { "kind": "ref", "uri": "op://Engineering/API/token" }
+                    }
+                }
+            }])),
+        )
+        .await
+    });
+
+    // Wait until PUT has registered the SCB session and entered secret resolution.
+    entered.notified().await;
+
+    // Simulate a spontaneous VM crash while PUT is blocked resolving secrets.
+    healthy.store(false, Ordering::SeqCst);
+    let crash_probe = managed
+        .create_command(
+            sandbox_id,
+            CreateCommandRequest {
+                argv: vec!["echo".to_string()],
+                ..CreateCommandRequest::default()
+            },
+        )
+        .await;
+    assert!(crash_probe.is_err());
+
+    // Give the shutdown watcher task a chance to complete teardown_session while
+    // PUT is still paused inside prepare_grants.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Release secret resolution and verify PUT fails without reinstalling grants.
+    release.notify_one();
+    let put_resp = put_task.await.unwrap();
+    assert!(
+        !put_resp.status().is_success(),
+        "PUT must fail when session crashes during secret resolution, got {}",
+        put_resp.status()
+    );
+    assert!(
+        embedded_proxy.store().summaries().is_empty(),
+        "terminated session proxy must not have grants reinstalled after crash teardown"
+    );
+
+    let post_put_grants = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/v1/local/sessions/{session_id_str}/grants"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(post_put_grants, json!({ "grants": [] }));
+}
+
+#[derive(Clone)]
+struct PauseOnNextGetSandboxProvider {
+    inner: InMemorySandboxProvider,
+    arm_pause: Arc<AtomicBool>,
+    paused: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl SandboxProvider for PauseOnNextGetSandboxProvider {
+    fn capabilities(&self) -> ProviderFuture<'_, SandboxCapabilities> {
+        self.inner.capabilities()
+    }
+    fn create_sandbox(&self, request: CreateSandboxRequest) -> ProviderFuture<'_, SandboxInfo> {
+        self.inner.create_sandbox(request)
+    }
+    fn resolve_sandbox_id(&self, name: &str) -> ProviderFuture<'_, SandboxId> {
+        self.inner.resolve_sandbox_id(name)
+    }
+    fn resolve_session(&self, session_id: SessionId) -> ProviderFuture<'_, ResolvedSession> {
+        self.inner.resolve_session(session_id)
+    }
+    fn get_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
+        if self.arm_pause.swap(false, Ordering::SeqCst) {
+            let inner = self.inner.clone();
+            let paused = Arc::clone(&self.paused);
+            let release = Arc::clone(&self.release);
+            return Box::pin(async move {
+                let info = inner.get_sandbox(sandbox_id).await?;
+                paused.notify_one();
+                release.notified().await;
+                Ok(info)
+            });
+        }
+        self.inner.get_sandbox(sandbox_id)
+    }
+    fn stop_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
+        self.inner.stop_sandbox(sandbox_id)
+    }
+    fn resume_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
+        self.inner.resume_sandbox(sandbox_id)
+    }
+    fn delete_sandbox(&self, sandbox_id: SandboxId) -> ProviderFuture<'_, SandboxInfo> {
+        self.inner.delete_sandbox(sandbox_id)
+    }
+    fn create_command(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateCommandRequest,
+    ) -> ProviderFuture<'_, CommandInfo> {
+        self.inner.create_command(sandbox_id, request)
+    }
+    fn get_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        wait: CommandWait,
+    ) -> ProviderFuture<'_, CommandInfo> {
+        self.inner.get_command(sandbox_id, command_id, wait)
+    }
+    fn signal_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        signal: i32,
+    ) -> ProviderFuture<'_, CommandInfo> {
+        self.inner.signal_command(sandbox_id, command_id, signal)
+    }
+    fn write_files(
+        &self,
+        sandbox_id: SandboxId,
+        request: WriteFilesRequest,
+    ) -> ProviderFuture<'_, WriteFilesResponse> {
+        self.inner.write_files(sandbox_id, request)
+    }
+    fn read_file(
+        &self,
+        sandbox_id: SandboxId,
+        request: ReadFileRequest,
+    ) -> ProviderFuture<'_, ReadFileResponse> {
+        self.inner.read_file(sandbox_id, request)
+    }
+    fn extend_timeout(
+        &self,
+        sandbox_id: SandboxId,
+        request: ExtendSandboxTimeoutRequest,
+    ) -> ProviderFuture<'_, SandboxTimeoutInfo> {
+        self.inner.extend_timeout(sandbox_id, request)
+    }
+    fn set_network_policy(
+        &self,
+        sandbox_id: SandboxId,
+        request: SetNetworkPolicyRequest,
+    ) -> ProviderFuture<'_, ()> {
+        self.inner.set_network_policy(sandbox_id, request)
+    }
+    fn create_snapshot(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateSnapshotRequest,
+    ) -> ProviderFuture<'_, SnapshotInfo> {
+        self.inner.create_snapshot(sandbox_id, request)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stale_session_file_read_is_fenced_after_stop_and_resume() {
+    let arm_pause = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = PauseOnNextGetSandboxProvider {
+        inner: InMemorySandboxProvider::new(),
+        arm_pause: Arc::clone(&arm_pause),
+        paused: Arc::clone(&paused),
+        release: Arc::clone(&release),
+    };
+    let app = api_router(DaemonState::new(provider.clone()));
+
+    let created = send(
+        &app,
+        "POST",
+        "/v2/sandboxes",
+        Some(json!({ "name": "read-race-box", "persistent": true })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let s1 = json_body(created).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sandbox_id = provider.resolve_sandbox_id("read-race-box").await.unwrap();
+
+    // Seed S1 file content.
+    provider
+        .write_files(
+            sandbox_id,
+            WriteFilesRequest {
+                files: vec![guest_sandbox_core::FileWrite {
+                    path: "/vercel/sandbox/secret.txt".to_string(),
+                    contents_base64: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        b"from-session-1",
+                    ),
+                    mode: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pause sdk_read_file right after resolve_active_sdk_session (inside resolve_sandbox_default_cwd).
+    arm_pause.store(true, Ordering::SeqCst);
+    let read_app = app.clone();
+    let read_s1 = s1.clone();
+    let read_task = tokio::spawn(async move {
+        send(
+            &read_app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{read_s1}/fs/read"),
+            Some(json!({ "path": "secret.txt" })),
+        )
+        .await
+    });
+
+    paused.notified().await;
+
+    // While S1's file read is in flight, stop S1, resume into S2, and overwrite the file in S2.
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{s1}/stop"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let resumed = send(&app, "GET", "/v2/sandboxes/read-race-box?resume=true", None).await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let s2 = json_body(resumed).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(s1, s2);
+
+    provider
+        .write_files(
+            sandbox_id,
+            WriteFilesRequest {
+                files: vec![guest_sandbox_core::FileWrite {
+                    path: "/vercel/sandbox/secret.txt".to_string(),
+                    contents_base64: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        b"from-session-2",
+                    ),
+                    mode: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Release S1's in-flight file read; it must fail with 410 sandbox_stopped instead of returning S2's file.
+    release.notify_one();
+    let stale_read = read_task.await.unwrap();
+    assert_eq!(stale_read.status(), StatusCode::GONE);
+    assert_eq!(
+        json_body(stale_read).await["code"],
+        json!("sandbox_stopped")
+    );
+
+    // Confirm S2 can still read its own file cleanly.
+    let s2_read = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{s2}/fs/read"),
+        Some(json!({ "path": "secret.txt" })),
+    )
+    .await;
+    assert_eq!(s2_read.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(s2_read.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), b"from-session-2");
 }

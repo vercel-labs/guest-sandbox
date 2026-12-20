@@ -988,6 +988,7 @@ async fn sdk_create_command(
             wait_for_sdk_command(
                 &state,
                 sandbox_id,
+                session_id,
                 command.id,
                 sdk_command_wait_duration(explicit_timeout_ms),
             )
@@ -1014,6 +1015,7 @@ async fn sdk_get_command(
         wait_for_sdk_command(
             &state,
             sandbox_id,
+            session_id,
             command_id,
             sdk_command_wait_duration(None),
         )
@@ -1021,11 +1023,14 @@ async fn sdk_get_command(
     } else {
         // Command readback refreshes provider command state and health, so it
         // participates in shutdown quiescence even without long polling.
+        let lifecycle_state = state.clone();
         observe_sdk_provider_result(
             "get_command",
             sandbox_id,
             state
                 .run_admitted_provider_operation("get command", move |provider| async move {
+                    let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                    ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                     provider
                         .get_command(sandbox_id, command_id, CommandWait::default())
                         .await
@@ -1053,11 +1058,14 @@ async fn sdk_kill_command(
 ) -> Result<impl IntoResponse, DaemonError> {
     let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
+    let lifecycle_state = state.clone();
     let command = observe_sdk_provider_result(
         "kill_command",
         sandbox_id,
         state
             .run_admitted_provider_operation("cancel command", move |provider| async move {
+                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                 provider
                     .signal_command(sandbox_id, command_id, request.signal.unwrap_or(15))
                     .await
@@ -1076,11 +1084,12 @@ async fn sdk_get_command_logs(
     State(state): State<DaemonState>,
     Path((session_id, command_id)): Path<(String, String)>,
 ) -> Result<Response, DaemonError> {
-    let (sandbox_id, _session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
     let command = wait_for_sdk_command(
         &state,
         sandbox_id,
+        session_id,
         command_id,
         sdk_command_wait_duration(None),
     )
@@ -1099,12 +1108,14 @@ fn sdk_command_wait_duration(explicit_timeout_ms: Option<u64>) -> Duration {
 async fn wait_for_sdk_command(
     state: &DaemonState,
     sandbox_id: SandboxId,
+    session_id: SessionId,
     command_id: CommandId,
     wait: Duration,
 ) -> Result<CommandInfo, DaemonError> {
     let deadline = tokio::time::Instant::now() + wait;
     let result = poll_command_until_terminal(sandbox_id, command_id, deadline, |command_wait| {
         state.run_admitted_provider_operation("get command", move |provider| async move {
+            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
             provider
                 .get_command(sandbox_id, command_id, command_wait)
                 .await
@@ -1119,7 +1130,7 @@ async fn sdk_read_file(
     Path(session_id): Path<String>,
     Json(request): Json<SdkReadFileRequest>,
 ) -> Result<Response, DaemonError> {
-    let (sandbox_id, _session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let resolved_cwd = match request.cwd.as_deref() {
         Some(cwd) => Some(cwd.to_string()),
         None if !request.path.starts_with('/') => {
@@ -1128,11 +1139,14 @@ async fn sdk_read_file(
         None => None,
     };
     let path = resolve_sdk_read_path(&request.path, resolved_cwd.as_deref())?;
+    let lifecycle_state = state.clone();
     let response = observe_sdk_provider_result(
         "read_file",
         sandbox_id,
         state
             .run_admitted_provider_operation("read file", move |provider| async move {
+                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
+                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
                 provider
                     .read_file(sandbox_id, ReadFileRequest { path })
                     .await
@@ -1216,6 +1230,7 @@ async fn sdk_mkdir(
         wait_for_sdk_command(
             &state,
             sandbox_id,
+            session_id,
             command.id,
             sdk_command_wait_duration(None),
         )
@@ -1347,6 +1362,8 @@ async fn sdk_get_services(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
     let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
+    ensure_active_session(state.provider.as_ref(), sandbox_id, session_id).await?;
     let bindings = state.provider.get_sandbox_services(sandbox_id).await?;
     Ok(Json(sdk_services_response(session_id, &bindings)))
 }
@@ -2040,7 +2057,7 @@ pub(crate) async fn resolve_active_sdk_session(
     }
 }
 
-async fn ensure_active_session(
+pub(crate) async fn ensure_active_session(
     provider: &dyn guest_sandbox_core::SandboxProvider,
     sandbox_id: SandboxId,
     session_id: SessionId,

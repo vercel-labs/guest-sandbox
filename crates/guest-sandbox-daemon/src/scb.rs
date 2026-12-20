@@ -25,7 +25,7 @@ use guest_sandbox_scb::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 /// Add canonical `/v1/local/sessions/{session_id}/grants` routes and backward-compatible
 /// `/v1/local/sandboxes/{id}/grants` aliases to the daemon router.
@@ -119,6 +119,13 @@ struct ScbSandboxSession {
     sandbox_id: SandboxId,
     proxy: ScbProxy,
     refresh_manager: GrantRefreshManager,
+    /// Shutdown signal from the session's `NetworkHandle`, flipped to `true` on
+    /// stop or spontaneous VM crash before the background watcher is polled.
+    shutdown_rx: watch::Receiver<bool>,
+    /// Serializes `commit_prepared_grants` against `shutdown()` so a crash-triggered
+    /// teardown that finishes while a `PUT` is resolving secrets can never be
+    /// followed by that `PUT` reinstalling grants into the terminated proxy.
+    lifecycle_gate: Arc<AsyncMutex<bool>>,
     /// Active guest env vars keyed by `grant_id`, strictly holding opaque placeholders.
     grant_envs: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -135,6 +142,8 @@ impl ScbSandboxSession {
     }
 
     async fn shutdown(self) {
+        let mut torn_down = self.lifecycle_gate.lock().await;
+        *torn_down = true;
         self.refresh_manager.shutdown().await;
         let _ = self.proxy.revoke_all_grants().await;
     }
@@ -213,11 +222,21 @@ impl ScbRegistry {
         sandbox_id: SandboxId,
         expected_session_id: SessionId,
     ) -> Result<(), SandboxError> {
-        {
-            let guard = self.inner.lock().await;
-            if guard.contains_key(&expected_session_id) {
-                return Ok(());
+        let dead_existing = {
+            let mut guard = self.inner.lock().await;
+            if let Some(existing) = guard.get(&expected_session_id) {
+                if *existing.shutdown_rx.borrow() {
+                    guard.remove(&expected_session_id)
+                } else {
+                    return Ok(());
+                }
+            } else {
+                None
             }
+        };
+        if let Some(session) = dead_existing {
+            session.shutdown().await;
+            return Err(SandboxError::sandbox_stopped(sandbox_id));
         }
 
         let Some(embedded) = provider.embedded_scb_session(sandbox_id).await? else {
@@ -225,7 +244,7 @@ impl ScbRegistry {
                 "sandbox credential binding requires the in-process smoltcp network stack",
             ));
         };
-        if embedded.session_id != expected_session_id {
+        if embedded.session_id != expected_session_id || *embedded.shutdown.borrow() {
             return Err(SandboxError::sandbox_stopped(sandbox_id));
         }
 
@@ -238,6 +257,8 @@ impl ScbRegistry {
             sandbox_id,
             proxy: embedded.proxy,
             refresh_manager,
+            shutdown_rx: embedded.shutdown.clone(),
+            lifecycle_gate: Arc::new(AsyncMutex::new(false)),
             grant_envs: BTreeMap::new(),
         };
 
@@ -409,13 +430,22 @@ async fn apply_sandbox_grants(
         .ensure_session(&lifecycle_state.provider, sandbox_id, session_id)
         .await?;
 
-    let (refresh_manager, proxy) = {
+    let (refresh_manager, proxy, lifecycle_gate, shutdown_rx) = {
         let guard = lifecycle_state.scb.inner.lock().await;
         let session = guard.get(&session_id).ok_or_else(|| {
             SandboxError::provider(format!("missing SCB session for session {session_id}"))
         })?;
-        (session.refresh_manager.clone(), session.proxy.clone())
+        (
+            session.refresh_manager.clone(),
+            session.proxy.clone(),
+            Arc::clone(&session.lifecycle_gate),
+            session.shutdown_rx.clone(),
+        )
     };
+    if *shutdown_rx.borrow() {
+        lifecycle_state.scb.teardown_session(session_id).await;
+        return Err(session_terminated_error(lifecycle_state, sandbox_id, pinned_session_id).await);
+    }
 
     let prepared = refresh_manager
         .prepare_grants(authoring_grants)
@@ -435,24 +465,70 @@ async fn apply_sandbox_grants(
             .await?;
     }
 
-    let resolved_grants = refresh_manager
-        .commit_prepared_grants(prepared)
-        .await
-        .map_err(scb_error_to_sandbox)?;
-    let per_grant_envs = collect_grant_envs(&resolved_grants, &rendered.per_grant_envs);
+    // Hold `lifecycle_gate` across proxy commit so crash-triggered teardown cannot
+    // complete while we are installing grants into the proxy, and refuse to commit
+    // if teardown or network shutdown already fired while secrets were resolving.
+    let committed = {
+        let torn_down = lifecycle_gate.lock().await;
+        let still_registered = {
+            let guard = lifecycle_state.scb.inner.lock().await;
+            guard.contains_key(&session_id)
+        };
+        if *torn_down || *shutdown_rx.borrow() || !still_registered {
+            None
+        } else {
+            let resolved_grants = refresh_manager
+                .commit_prepared_grants(prepared)
+                .await
+                .map_err(scb_error_to_sandbox)?;
+            let per_grant_envs = collect_grant_envs(&resolved_grants, &rendered.per_grant_envs);
 
-    {
-        let mut guard = lifecycle_state.scb.inner.lock().await;
-        if let Some(session) = guard.get_mut(&session_id) {
-            session.grant_envs = per_grant_envs;
+            let mut guard = lifecycle_state.scb.inner.lock().await;
+            if *shutdown_rx.borrow() {
+                drop(guard);
+                refresh_manager.shutdown().await;
+                let _ = proxy.revoke_all_grants().await;
+                None
+            } else if let Some(session) = guard.get_mut(&session_id) {
+                session.grant_envs = per_grant_envs;
+                Some(PutGrantsResponse {
+                    grants: proxy.store().summaries(),
+                    env: rendered.merged_env,
+                    files: rendered.file_paths,
+                })
+            } else {
+                drop(guard);
+                refresh_manager.shutdown().await;
+                let _ = proxy.revoke_all_grants().await;
+                None
+            }
+        }
+    };
+
+    let Some(response) = committed else {
+        lifecycle_state.scb.teardown_session(session_id).await;
+        return Err(session_terminated_error(lifecycle_state, sandbox_id, pinned_session_id).await);
+    };
+
+    Ok(response)
+}
+
+async fn session_terminated_error(
+    lifecycle_state: &DaemonState,
+    sandbox_id: SandboxId,
+    pinned_session_id: Option<SessionId>,
+) -> SandboxError {
+    if let Ok(sandbox) = lifecycle_state.provider.get_sandbox(sandbox_id).await {
+        if let Some(expected) = pinned_session_id {
+            if sandbox.current_session_id != expected {
+                return SandboxError::sandbox_stopped(sandbox_id);
+            }
+        }
+        if let Err(err) = ensure_sandbox_running(&sandbox, sandbox_id) {
+            return err;
         }
     }
-
-    Ok(PutGrantsResponse {
-        grants: proxy.store().summaries(),
-        env: rendered.merged_env,
-        files: rendered.file_paths,
-    })
+    SandboxError::sandbox_stopped(sandbox_id)
 }
 
 async fn ensure_scb_supported(

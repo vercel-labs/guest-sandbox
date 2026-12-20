@@ -854,6 +854,7 @@ struct TrackedGrant {
 struct RefreshState {
     next_generation: u64,
     grants: BTreeMap<String, TrackedGrant>,
+    shut_down: bool,
 }
 
 struct RefreshInner {
@@ -919,6 +920,7 @@ impl GrantRefreshManager {
             state: AsyncMutex::new(RefreshState {
                 next_generation: 0,
                 grants: BTreeMap::new(),
+                shut_down: false,
             }),
             wakeup: Notify::new(),
         });
@@ -1087,6 +1089,12 @@ impl GrantRefreshManager {
     ) -> Result<Vec<ResolvedGrant>, ScbError> {
         let json_payload = ZeroizingJsonGrants::from_resolved(&prepared.resolved)?;
         let mut state = self.inner.state.lock().await;
+        if state.shut_down {
+            return Err(ScbError::new(
+                ErrorCode::GrantRevoked,
+                "grant refresh manager has shut down",
+            ));
+        }
         let installed_revisions = self
             .inner
             .proxy
@@ -1157,6 +1165,11 @@ impl GrantRefreshManager {
     pub async fn shutdown(&self) {
         let _ = self.guard.shutdown_tx.send(true);
         self.guard.wakeup.notify_one();
+        {
+            let mut state = self.inner.state.lock().await;
+            state.shut_down = true;
+            state.grants.clear();
+        }
         let handle = self
             .guard
             .handle
@@ -1180,6 +1193,9 @@ struct DueRefreshSnapshot {
 impl RefreshInner {
     async fn collect_due_snapshots(&self, now: OffsetDateTime) -> Vec<DueRefreshSnapshot> {
         let mut state = self.state.lock().await;
+        if state.shut_down {
+            return Vec::new();
+        }
         prune_externally_modified(&self.proxy, &mut state);
         state
             .grants
@@ -1244,6 +1260,9 @@ impl RefreshInner {
         failed_ids: Vec<(String, u64)>,
     ) -> Result<RefreshReport, ScbError> {
         let mut state = self.state.lock().await;
+        if state.shut_down {
+            return Ok(RefreshReport::default());
+        }
         prune_externally_modified(&self.proxy, &mut state);
 
         let after_now = self.config.clock.now();

@@ -258,7 +258,7 @@ Phase 1 is implemented and verified on the `wycats/sandbox-sessions` branch:
 
 - **Core contract, errors, persistence, and network shutdown signal:** `crates/guest-sandbox-core/src/{contract.rs, error.rs, provider.rs}` and `crates/guest-sandbox-core/src/runtime/{disk.rs, engine.rs, network.rs, services.rs, state.rs}`.
 - **Daemon session fencing, TOCTOU locks, crash-safe `ScbRegistry`, and canonical `/v1/local/sessions/{sessionId}/{grants,pty}` routes:** `crates/guest-sandbox-daemon/src/{lib.rs, sandbox_sdk.rs, scb.rs, pty_ws.rs}`.
-- **CLI session-route adoption:** `crates/guest-sandbox-cli/src/{run_cmd.rs, sandbox_cmd.rs, pty_client.rs}`.
+- **CLI & TypeScript client adoption:** `crates/guest-sandbox-cli/src/{run_cmd.rs, sandbox_cmd.rs, pty_client.rs}` and `packages/guest-sandbox-client/src/sandbox.ts` (`sandbox.sandboxId` returns durable `sandbox.name` distinct from rotating `sandbox.sessionId`, and grants methods target `/v1/local/sessions/{sessionId}/grants`).
 - **End-to-end integration coverage:** `crates/guest-sandbox-daemon/tests/sandbox_sessions.rs` tests session rotation across `create`/`stop`/`resume`/`fork`, retired-session `GET` and idempotent `POST /stop`, `410 sandbox_stopped` fencing across all runtime and local endpoints, `404 session_not_found` rejection of bare names/UUIDs on session routes, `retired_sessions` persistence across daemon restarts, deterministic legacy `sandbox.json` upgrades, and spontaneous `Running` -> `Failed` SCB grant revocation and refresh halt.
 
 ## Phase 2 Scope (Deferred): Session-Scoped Bearer Tokens

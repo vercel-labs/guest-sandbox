@@ -197,6 +197,7 @@ export interface DaemonCapabilities {
     scb?: {
       specVersion?: string;
       endpoint?: string;
+      sessionEndpoint?: string;
       capabilities?: string[];
     };
   };
@@ -640,7 +641,7 @@ export class Sandbox {
   }
 
   get sandboxId(): string {
-    return this.sessionRecord.id;
+    return this.sandboxRecord.name;
   }
 
   get sessionId(): string {
@@ -927,7 +928,7 @@ export class Sandbox {
   ): Promise<ScbSetGrantsResult> {
     throwIfAborted(params?.signal);
     return this.client.request<ScbSetGrantsResult>(
-      `/v1/local/sandboxes/${encodeURIComponent(this.sessionId)}/grants`,
+      `/v1/local/sessions/${encodeURIComponent(this.sessionId)}/grants`,
       requestOptions({
         method: "PUT",
         body: grants,
@@ -941,7 +942,7 @@ export class Sandbox {
   }): Promise<ScbGrantSummary[]> {
     throwIfAborted(params?.signal);
     const response = await this.client.request<ScbListGrantsEnvelope>(
-      `/v1/local/sandboxes/${encodeURIComponent(this.sessionId)}/grants`,
+      `/v1/local/sessions/${encodeURIComponent(this.sessionId)}/grants`,
       requestOptions({ signal: params?.signal }),
     );
     return response.grants;
@@ -962,7 +963,7 @@ export class Sandbox {
       throw new Error("grantId must be a valid single path segment");
     }
     return this.client.request<ScbRevokeGrantResult>(
-      `/v1/local/sandboxes/${encodeURIComponent(this.sessionId)}/grants/${encodeURIComponent(grantId)}`,
+      `/v1/local/sessions/${encodeURIComponent(this.sessionId)}/grants/${encodeURIComponent(grantId)}`,
       requestOptions({
         method: "DELETE",
         signal: params?.signal,

@@ -160,7 +160,8 @@ fn ws_close_code_for_error(error: &SandboxError) -> u16 {
     match error.code() {
         guest_sandbox_core::SandboxErrorCode::InvalidRequest => WS_CLOSE_PROTOCOL_ERROR,
         guest_sandbox_core::SandboxErrorCode::Unsupported
-        | guest_sandbox_core::SandboxErrorCode::Conflict => WS_CLOSE_POLICY_VIOLATION,
+        | guest_sandbox_core::SandboxErrorCode::Conflict
+        | guest_sandbox_core::SandboxErrorCode::SandboxStopped => WS_CLOSE_POLICY_VIOLATION,
         _ => WS_CLOSE_INTERNAL_ERROR,
     }
 }
@@ -263,37 +264,43 @@ async fn handle_pty_ws_session(
         return;
     }
 
-    // Inherit active SCB grant placeholders underneath explicit request env.
-    let grant_env = state.scb.merged_env(session_id).await;
-    for (key, value) in grant_env {
-        start.env.entry(key).or_insert(value);
-    }
-
-    let request = StartPtyRequest {
-        cmd: start.cmd,
-        args: start.args,
-        cwd: start.cwd,
-        env: start.env,
-        cols: start.cols,
-        rows: start.rows,
-        term: start.term,
-    };
-
-    let pty_stream = tokio::select! {
+    let open_result = tokio::select! {
         () = shutdown.cancelled() => {
             send_close_reason(&mut socket, WS_CLOSE_GOING_AWAY, "daemon shutting down").await;
             return;
         }
-        res = state.provider.open_pty_stream(sandbox_id, request) => {
-            match res {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let message = crate::error_message(&error);
-                    let code = ws_close_code_for_error(&error);
-                    send_close_reason(&mut socket, code, &message).await;
-                    return;
-                }
+        res = async {
+            let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
+            crate::sandbox_sdk::ensure_active_session(
+                state.provider.as_ref(),
+                sandbox_id,
+                session_id,
+            )
+            .await?;
+            // Inherit active SCB grant placeholders underneath explicit request env.
+            let grant_env = state.scb.merged_env(session_id).await;
+            for (key, value) in grant_env {
+                start.env.entry(key).or_insert(value);
             }
+            let request = StartPtyRequest {
+                cmd: start.cmd,
+                args: start.args,
+                cwd: start.cwd,
+                env: start.env,
+                cols: start.cols,
+                rows: start.rows,
+                term: start.term,
+            };
+            state.provider.open_pty_stream(sandbox_id, request).await
+        } => res,
+    };
+    let pty_stream = match open_result {
+        Ok(stream) => stream,
+        Err(error) => {
+            let message = crate::error_message(&error);
+            let code = ws_close_code_for_error(&error);
+            send_close_reason(&mut socket, code, &message).await;
+            return;
         }
     };
 
