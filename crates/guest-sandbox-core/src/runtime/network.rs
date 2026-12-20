@@ -291,7 +291,7 @@ impl NetworkShutdownSignal {
     }
 
     fn signal(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -301,7 +301,7 @@ impl NetworkShutdownSignal {
 
 impl Drop for NetworkShutdownSignal {
     fn drop(&mut self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 }
 
@@ -510,5 +510,16 @@ mod tests {
         assert!(prepare_unix_socket_path(Path::new("/tmp"), "..").is_err());
         assert!(prepare_unix_socket_path(Path::new("/tmp"), "a/b.sock").is_err());
         assert!(prepare_unix_socket_path(Path::new("/tmp/../etc"), "vsock.sock").is_err());
+    }
+
+    #[test]
+    fn network_shutdown_signal_persists_before_first_subscriber() {
+        let signal = NetworkShutdownSignal::new();
+        signal.signal();
+        let rx = signal.subscribe();
+        assert!(
+            *rx.borrow(),
+            "late subscribers must observe shutdown signaled before the first subscription"
+        );
     }
 }
