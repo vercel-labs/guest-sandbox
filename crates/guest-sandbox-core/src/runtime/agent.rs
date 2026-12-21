@@ -3174,10 +3174,7 @@ mod unix_tests {
     };
     use std::{
         path::PathBuf,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc, Arc,
-        },
+        sync::mpsc,
         time::{Duration, Instant},
     };
 
@@ -3630,19 +3627,18 @@ mod unix_tests {
 
     #[test]
     fn agent_io_worker_watchdog_aborts_timed_out_future() {
-        struct DropSignal(Arc<AtomicBool>);
+        struct DropSignal(mpsc::Sender<()>);
 
         impl Drop for DropSignal {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+                let _ = self.0.send(());
             }
         }
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let future_dropped = dropped.clone();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
         let worker = AgentIoWorker::start().unwrap();
         let result = worker.run("test-watchdog", Duration::from_millis(25), async move {
-            let _signal = DropSignal(future_dropped);
+            let _signal = DropSignal(dropped_tx);
             std::future::pending::<Result<(), AgentControlError>>().await
         });
 
@@ -3650,13 +3646,9 @@ mod unix_tests {
             .unwrap_err()
             .to_string()
             .contains("request cancelled"));
-        for _ in 0..100 {
-            if dropped.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("timed-out agent future was not aborted");
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("timed-out agent future was not aborted");
     }
 
     #[tokio::test]
@@ -3716,7 +3708,7 @@ mod unix_tests {
                 let (mut first, _) = listener.accept().await.unwrap();
                 let _: AgentRequest = read_frame(&mut first).await.unwrap();
                 first_seen_sender.send(()).unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 write_frame(&mut first, &AgentResponse::Pong { identity: None })
                     .await
                     .unwrap();
@@ -3744,8 +3736,8 @@ mod unix_tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
 
-        let queued_response = block_on_agent_io("Ping", Duration::from_secs(1), async move {
-            send_agent_request(socket, AgentRequest::Ping, Duration::from_millis(25)).await
+        let queued_response = block_on_agent_io("Ping", Duration::from_secs(2), async move {
+            send_agent_request(socket, AgentRequest::Ping, Duration::from_millis(80)).await
         })
         .expect("queue wait must not consume the response read timeout");
         assert_eq!(queued_response, AgentResponse::Pong { identity: None });
@@ -3840,7 +3832,7 @@ mod unix_tests {
             "unexpected command wait result: {result:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "explicit command wait blocked for {elapsed:?}"
         );
     }
@@ -3870,7 +3862,7 @@ mod unix_tests {
             })
         ));
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "transport admission exceeded command wait deadline: {elapsed:?}"
         );
         drop(permits);

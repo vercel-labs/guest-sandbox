@@ -613,8 +613,16 @@ async fn concurrent_registration_and_target_stop_never_leaves_stale_binding_afte
     let stop_provider = provider.clone();
     let stop_handle = std::thread::spawn(move || stop_provider.stop_sandbox_sync(board.id));
 
-    // Give target stop time to mark board Stopping and block on client's service_sync.
-    std::thread::sleep(Duration::from_millis(30));
+    // Wait deterministically until target stop has marked board Stopping (and is
+    // blocked awaiting client's service_sync) rather than relying on a fixed sleep.
+    let stop_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while provider.info_of(board.id).unwrap().status != SandboxStatus::Stopping {
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "timed out waiting for target stop to enter Stopping state"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(
         !events
             .lock()
@@ -784,8 +792,16 @@ async fn replacing_service_retains_old_target_authority_until_helper_acknowledge
     let stop_provider = provider.clone();
     let stop_handle = std::thread::spawn(move || stop_provider.stop_sandbox_sync(board_a.id));
 
-    // While helper apply(B) is unacknowledged, stopping A must not release A's listener.
-    std::thread::sleep(Duration::from_millis(30));
+    // Wait deterministically until stop_sandbox_sync has marked board_a Stopping,
+    // then verify A's listener has not been released while replacement B is unacknowledged.
+    let stop_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while provider.info_of(board_a.id).unwrap().status != SandboxStatus::Stopping {
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "timed out waiting for old target stop to enter Stopping state"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(
         !events
             .lock()

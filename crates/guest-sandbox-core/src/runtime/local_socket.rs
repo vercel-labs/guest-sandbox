@@ -450,10 +450,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("cancel.sock");
         let listener = LocalListener::bind(&sock).expect("bind");
+        let allow_write = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_allow_write = std::sync::Arc::clone(&allow_write);
 
         let server = tokio::spawn(async move {
             let mut stream = listener.accept().await.expect("accept");
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            server_allow_write.notified().await;
             stream
                 .write_all(b"after-cancellations!")
                 .await
@@ -468,8 +470,11 @@ mod tests {
 
         while received.len() < 20 {
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(15)) => {
+                () = tokio::time::sleep(Duration::from_millis(5)) => {
                     canceled_count += 1;
+                    if canceled_count == 2 {
+                        allow_write.notify_one();
+                    }
                 }
                 res = client.read(&mut chunk) => {
                     let n = res.expect("client read");
@@ -482,8 +487,8 @@ mod tests {
         }
 
         assert!(
-            canceled_count >= 1,
-            "expected at least one select! cancellation before peer wrote"
+            canceled_count >= 2,
+            "expected at least two select! cancellations before peer wrote"
         );
         assert_eq!(received, b"after-cancellations!");
         server.await.expect("server task");

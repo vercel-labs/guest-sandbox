@@ -7,10 +7,7 @@ use guest_sandbox_core::{
 };
 use guest_sandbox_daemon::{router, DaemonState};
 use guest_sandbox_protocol::{read_pty_frame, write_pty_frame, PtyFrame};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{
     connect_async,
@@ -267,16 +264,16 @@ async fn interactive_ws_relays_bidirectional_io_resize_and_exit_code() {
 
 #[tokio::test]
 async fn interactive_ws_rejects_invalid_binary_frame_and_tears_down_on_shutdown() {
-    let guest_saw_eof = Arc::new(AtomicBool::new(false));
+    let guest_saw_eof = Arc::new(tokio::sync::Notify::new());
     let guest_saw_eof_clone = Arc::clone(&guest_saw_eof);
 
     let provider = InMemorySandboxProvider::new().with_pty_handler(Arc::new(move |_, _| {
         let (daemon_side, guest_side) = tokio::io::duplex(1024);
-        let flag = Arc::clone(&guest_saw_eof_clone);
+        let notify = Arc::clone(&guest_saw_eof_clone);
         tokio::spawn(async move {
             let (mut reader, _writer) = tokio::io::split(guest_side);
             while let Ok(Some(_)) = read_pty_frame(&mut reader).await {}
-            flag.store(true, Ordering::SeqCst);
+            notify.notify_one();
         });
         Ok(PtySessionStream::new(daemon_side))
     }));
@@ -299,8 +296,9 @@ async fn interactive_ws_rejects_invalid_binary_frame_and_tears_down_on_shutdown(
     ws.send(Message::Binary(vec![0x99].into())).await.unwrap();
     let closed = ws.next().await.unwrap().unwrap();
     assert!(matches!(closed, Message::Close(Some(frame)) if u16::from(frame.code) == 1002));
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(guest_saw_eof.load(Ordering::SeqCst));
+    tokio::time::timeout(std::time::Duration::from_secs(2), guest_saw_eof.notified())
+        .await
+        .expect("guest PTY stream must observe EOF after invalid binary frame");
 
     // 2. Daemon shutdown cancellation tears down active WS session with 1001 Going Away.
     let (mut ws2, _) = connect_async(ws_request(&url, Some(TEST_TOKEN), None))

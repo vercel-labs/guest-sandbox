@@ -1291,6 +1291,7 @@ mod tests {
 
     struct DelayedDialer {
         delay: Duration,
+        dial_started: Arc<std::sync::atomic::AtomicBool>,
         dial_completed: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1302,8 +1303,10 @@ mod tests {
             _is_tls: bool,
         ) -> Pin<Box<dyn Future<Output = Result<BoxedAsyncStream, ScbError>> + Send + 'a>> {
             let delay = self.delay;
+            let started = self.dial_started.clone();
             let completed = self.dial_completed.clone();
             Box::pin(async move {
+                started.store(true, Ordering::SeqCst);
                 tokio::time::sleep(delay).await;
                 completed.store(true, Ordering::SeqCst);
                 let (client, _server) = tokio::io::duplex(4096);
@@ -1320,43 +1323,17 @@ mod tests {
         use time::format_description::well_known::Rfc3339;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        let dial_started = Arc::new(AtomicBool::new(false));
         let dial_completed = Arc::new(AtomicBool::new(false));
         let dialer = Arc::new(DelayedDialer {
             delay: Duration::from_millis(500),
+            dial_started: dial_started.clone(),
             dial_completed: dial_completed.clone(),
         });
         let ca = Arc::new(CertAuthority::generate().unwrap());
         let store = GrantStore::new();
         let proxy = ScbProxy::new(store.clone(), ca.clone(), dialer);
-
-        let ph = "scb_ph_v1_delayeddialexpiry1234567";
-        let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(80))
-            .format(&Rfc3339)
-            .unwrap();
-        proxy
-            .set_grants_json(&[json!({
-                "spec_version": "0.1",
-                "grant_id": "gr-exp-dial",
-                "expires_at": expires_at,
-                "mode": "placeholder",
-                "profile": {
-                    "spec_version": "0.1",
-                    "id": "exp-dial",
-                    "credentials": [{
-                        "id": "tok",
-                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
-                    }],
-                    "endpoints": [{ "host": "api.example.test", "port": 443 }]
-                },
-                "bindings": {
-                    "tok": {
-                        "placeholder": ph,
-                        "secret": { "kind": "inline", "value": "must-not-be-sent" }
-                    }
-                }
-            })])
-            .await
-            .unwrap();
+        let proxy_for_grants = proxy.clone();
 
         let (client_raw, proxy_raw) = tokio::io::duplex(16 * 1024);
         let proxy_task = tokio::spawn(async move {
@@ -1383,6 +1360,37 @@ mod tests {
             .await
             .unwrap();
 
+        // Install the short-lived grant *after* CA generation and TLS handshake so slow CI
+        // runners cannot expire the grant before `dial_upstream` is entered.
+        let ph = "scb_ph_v1_delayeddialexpiry1234567";
+        let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(200))
+            .format(&Rfc3339)
+            .unwrap();
+        proxy_for_grants
+            .set_grants_json(&[json!({
+                "spec_version": "0.1",
+                "grant_id": "gr-exp-dial",
+                "expires_at": expires_at,
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "exp-dial",
+                    "credentials": [{
+                        "id": "tok",
+                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                    }],
+                    "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                },
+                "bindings": {
+                    "tok": {
+                        "placeholder": ph,
+                        "secret": { "kind": "inline", "value": "must-not-be-sent" }
+                    }
+                }
+            })])
+            .await
+            .unwrap();
+
         let req = format!(
             "GET /v1/data HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer {ph}\r\n\r\n"
         );
@@ -1398,6 +1406,10 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
         assert!(resp.contains("scb_grant_expired"), "got: {resp}");
         assert!(!resp.contains("must-not-be-sent"));
+        assert!(
+            dial_started.load(Ordering::SeqCst),
+            "delayed dial should have been entered before grant expiry"
+        );
         assert!(
             !dial_completed.load(Ordering::SeqCst),
             "delayed dial should have been cancelled on expiry"

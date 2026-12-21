@@ -1,0 +1,13 @@
+[profile.default]
+slow-timeout = "30s"
+
+[profile.ci]
+fail-fast = false
+# Terminate hung tests after 90s (3 x 30s) instead of burning the full job timeout.
+slow-timeout = { period = "30s", terminate-after = 3 }
+status-level = "pass"
+final-status-level = "slow"
+
+[[profile.ci.overrides]]
+filter = "binary(kvm_e2e) | binary(whp_e2e)"
+slow-timeout = { period = "60s", terminate-after = 5 }

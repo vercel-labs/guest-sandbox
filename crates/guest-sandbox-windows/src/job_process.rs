@@ -648,11 +648,18 @@ mod tests {
             .wait_timeout(Duration::from_secs(10))
             .expect("wait flooder")
             .is_some());
-        // Wait briefly for the drain thread to observe pipe EOF.
-        std::thread::sleep(Duration::from_millis(100));
-        let len = std::fs::metadata(&flood_log)
-            .expect("flood log metadata")
-            .len();
+        // Poll briefly for the detached stderr drain thread to flush up to `cap` bytes on EOF.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        let mut len = 0_u64;
+        while Instant::now() < drain_deadline {
+            len = std::fs::metadata(&flood_log)
+                .expect("flood log metadata")
+                .len();
+            if len >= cap {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(len, cap, "bounded stderr drain must cap log at {cap} bytes");
     }
 }
