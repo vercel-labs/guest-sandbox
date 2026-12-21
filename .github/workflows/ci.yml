@@ -5,13 +5,24 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   vz-runner:
     name: VZ runner (macOS)
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,6 +38,7 @@ jobs:
   rust-lint:
     name: Rust lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,28 +55,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   rust-tests:
-    name: Rust tests (${{ matrix.package }})
-    needs: rust-lint
+    name: Rust tests
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        package:
-          - guest-sandbox-win32
-          - guest-sandbox-core
-          - guest-sandbox-net
-          - guest-sandbox-oci
-          - guest-sandbox-scb
-          - guest-sandbox-protocol
-          - guest-sandbox-guest-agent
-          - guest-sandbox-vz
-          - guest-sandbox-linux
-          - guest-sandbox-windows
-          - guest-sandbox-daemon
-          - guest-sandbox-cli
-          - guest-sandbox-xtask
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -74,21 +67,20 @@ jobs:
           toolchain: 1.95.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          cache-targets: false
+          tool: nextest
       - name: Test
-        run: cargo test -p "${{ matrix.package }}" --all-targets --jobs 1
+        run: cargo nextest run --workspace --all-targets --profile ci
 
   linux-kvm-probe:
     name: Linux KVM integration
-    needs: rust-lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       packages: read
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -160,14 +152,11 @@ jobs:
 
   linux-arm64-kvm-probe:
     name: Linux ARM64 KVM integration
-    needs: rust-lint
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
       contents: read
       packages: read
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -240,9 +229,7 @@ jobs:
   windows:
     name: Windows (x86_64)
     runs-on: windows-2025
-    timeout-minutes: 25
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -253,6 +240,10 @@ jobs:
           components: clippy
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: nextest
       - name: Clippy
         shell: bash
         run: |
@@ -270,7 +261,7 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          cargo test --all-targets --no-fail-fast \
+          cargo nextest run --profile ci --all-targets \
             -p guest-sandbox-win32 \
             -p guest-sandbox-protocol \
             -p guest-sandbox-scb \
@@ -286,6 +277,7 @@ jobs:
     needs: [rust-lint, rust-tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require Rust gates
         env:
@@ -298,17 +290,25 @@ jobs:
   deny:
     name: Dependency policy
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          command: check
+          toolchain: 1.95.0
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny
+      - name: cargo-deny
+        run: cargo deny check
 
   typescript:
     name: TypeScript
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
