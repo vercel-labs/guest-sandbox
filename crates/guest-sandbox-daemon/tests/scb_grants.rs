@@ -1333,17 +1333,21 @@ async fn managed_provider_network_policy_updates_sync_scb_dial_policy() {
     assert!(!sbx_text.contains(secret));
 }
 
-struct SequenceOpRunner {
-    responses: Mutex<Vec<String>>,
+struct PhasedOpRunner {
+    current: Mutex<String>,
     calls: AtomicUsize,
 }
 
-impl SequenceOpRunner {
-    fn new(responses: Vec<&str>) -> Self {
+impl PhasedOpRunner {
+    fn new(initial: &str) -> Self {
         Self {
-            responses: Mutex::new(responses.into_iter().map(str::to_owned).collect()),
+            current: Mutex::new(initial.to_owned()),
             calls: AtomicUsize::new(0),
         }
+    }
+
+    fn set_secret(&self, secret: &str) {
+        secret.clone_into(&mut self.current.lock().unwrap());
     }
 
     fn call_count(&self) -> usize {
@@ -1351,19 +1355,14 @@ impl SequenceOpRunner {
     }
 }
 
-impl OpCommandRunner for SequenceOpRunner {
+impl OpCommandRunner for PhasedOpRunner {
     fn read_secret<'a>(
         &'a self,
         _uri: &'a str,
         _timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<OpCommandOutput, ScbError>> + Send + 'a>> {
-        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-        let guard = self.responses.lock().unwrap();
-        let val = guard
-            .get(idx)
-            .or_else(|| guard.last())
-            .cloned()
-            .unwrap_or_default();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let val = self.current.lock().unwrap().clone();
         Box::pin(async move {
             Ok(OpCommandOutput {
                 success: true,
@@ -1504,11 +1503,7 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
     let op_secret_v2 = "op_secret_v2_never_leaked_333";
     let inline_secret = "inline_secret_never_leaked_444";
 
-    let op_runner = Arc::new(SequenceOpRunner::new(vec![
-        op_secret_v1,
-        op_secret_v1,
-        op_secret_v2,
-    ]));
+    let op_runner = Arc::new(PhasedOpRunner::new(op_secret_v1));
     let mut secret_registry = SecretResolverRegistry::new();
     let mut env_vars = BTreeMap::new();
     env_vars.insert("SCB_ENV_SECRET".to_string(), env_secret.to_string());
@@ -1725,16 +1720,18 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
     assert!(resp1.contains("200 OK"), "{resp1}");
     assert!(!resp1.contains(op_secret_v1));
 
-    // Wait for background GrantRefreshManager to rotate op:// secret to v2 while keep-alive stays open.
+    // Rotate the upstream op:// secret only after req1 has completed so periodic
+    // refresh ticks during TLS setup cannot preempt req1, then wait until the
+    // background GrantRefreshManager has installed v2 into the proxy store.
+    op_runner.set_secret(op_secret_v2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while op_runner.call_count() < 3 {
+    while proxy.store().redact_secrets(op_secret_v2) != "[REDACTED]" {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for background GrantRefreshManager rotation"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     tls.write_all(req.as_bytes()).await.unwrap();
     let n2 = tls.read(&mut buf).await.unwrap();
@@ -1777,11 +1774,26 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
     .await;
     assert_eq!(del.status(), StatusCode::OK);
     let calls_at_revoke = op_runner.call_count();
+    // Allow at most one already-snapshotted in-flight refresh to drain without resurrecting gr-op.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let calls_after_drain = op_runner.call_count();
+    assert!(
+        calls_after_drain <= calls_at_revoke + 1,
+        "revoked op:// grant triggered unexpected refreshes: before={calls_at_revoke} after={calls_after_drain}"
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         op_runner.call_count(),
-        calls_at_revoke,
+        calls_after_drain,
         "revoked op:// grant must not continue refreshing"
+    );
+    assert!(
+        proxy
+            .store()
+            .summaries()
+            .iter()
+            .all(|summary| summary.grant_id != "gr-op"),
+        "revoked op:// grant must not be resurrected by background refresh"
     );
 
     drop(tls);

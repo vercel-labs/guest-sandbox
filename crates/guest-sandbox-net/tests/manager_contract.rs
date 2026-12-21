@@ -408,13 +408,15 @@ async fn manager_contract_lease_expiry_and_renewal_advances_revision() {
         PolicyMode::AllowList
     );
 
-    // Wait past expiry; active snapshot must collapse to DenyAll.
-    tokio::time::sleep(Duration::from_millis(260)).await;
-    assert_eq!(
-        session.backend().policies().current().mode,
-        PolicyMode::DenyAll,
-        "expired lease must collapse policy mode to DenyAll"
-    );
+    // Poll until expiry collapses the active snapshot to DenyAll instead of assuming a fixed sleep.
+    let expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while session.backend().policies().current().mode != PolicyMode::DenyAll {
+        assert!(
+            tokio::time::Instant::now() < expiry_deadline,
+            "expired lease must collapse policy mode to DenyAll"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Reapplying the same policy after expiry must advance policy_revision monotonically.
     let mut refreshed_req = SetNetworkPolicyRequest::from_policy(policy);

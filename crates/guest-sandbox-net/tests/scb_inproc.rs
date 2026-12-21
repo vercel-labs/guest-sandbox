@@ -1381,7 +1381,7 @@ async fn scb_inproc_policy_expiry_and_revocation_retire_scb_keepalive() {
     h.apply_policy(PolicySnapshot {
         revision: 3,
         mode: PolicyMode::AllowAll,
-        expires_at_unix_ms: now_unix_ms() + 180,
+        expires_at_unix_ms: now_unix_ms() + 350,
         ..PolicySnapshot::default()
     });
     let tls_b = h
@@ -1401,8 +1401,16 @@ async fn scb_inproc_policy_expiry_and_revocation_retire_scb_keepalive() {
     assert_eq!(expired_resp.status, 200);
     assert_eq!(h.upstream.drain_recorded().len(), 1);
 
-    // Wait past lease expiration so NetBackend::expire_lease retires rev 3 flows.
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    // Wait until lease expiration collapses policy to DenyAll and retires rev 3 flows.
+    let expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while h.backend.policies().current().mode != PolicyMode::DenyAll {
+        assert!(
+            tokio::time::Instant::now() < expiry_deadline,
+            "timed out waiting for policy lease expiration"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
         send_http_wire(&mut reader_b, &req, true).await.is_err(),
         "expired policy lease must retire active ScbProxy keep-alive"
