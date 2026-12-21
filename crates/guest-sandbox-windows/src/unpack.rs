@@ -27,11 +27,9 @@ pub use guest_sandbox_oci::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use socket2::{Domain, SockAddr, Socket, Type};
-#[cfg(windows)]
-use std::time::Instant;
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{
@@ -39,7 +37,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -52,6 +50,9 @@ const MIN_UNPACK_DISK_SIZE_MIB: u64 = 16;
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const LAYER_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const UNPACK_RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const NONBLOCKING_IO_MIN_BACKOFF: Duration = Duration::from_micros(200);
+const NONBLOCKING_IO_MAX_BACKOFF: Duration = Duration::from_millis(5);
 #[cfg(windows)]
 const GUEST_POWEROFF_GRACE: Duration = Duration::from_secs(3);
 
@@ -285,13 +286,24 @@ struct UnpackVsockServerSummary {
 }
 
 impl UnpackVsockServer {
-    #[allow(clippy::too_many_lines)]
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn start(
         socket_dir: &Path,
         port: u32,
         plan: &UnpackPlanManifest,
         layer_paths: Vec<PathBuf>,
+    ) -> SandboxResult<Self> {
+        Self::start_with_io_timeout(socket_dir, port, plan, layer_paths, UNPACK_RPC_IO_TIMEOUT)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn start_with_io_timeout(
+        socket_dir: &Path,
+        port: u32,
+        plan: &UnpackPlanManifest,
+        layer_paths: Vec<PathBuf>,
+        rpc_io_timeout: Duration,
     ) -> SandboxResult<Self> {
         let target_path = socket_dir.join(format!("v_{port}"));
         #[cfg(windows)]
@@ -387,7 +399,14 @@ impl UnpackVsockServer {
         let join = thread::Builder::new()
             .name("openvmm-unpack-vsock".to_string())
             .spawn(move || {
-                run_unpack_vsock_loop(&listener, &plan_json, &layer_paths, &stop_bg, &state_bg);
+                run_unpack_vsock_loop(
+                    &listener,
+                    &plan_json,
+                    &layer_paths,
+                    rpc_io_timeout,
+                    &stop_bg,
+                    &state_bg,
+                );
             })
             .map_err(|err| {
                 let _ = remove_socket_file(&target_path);
@@ -475,29 +494,48 @@ fn bind_unix_listener(path: &Path) -> io::Result<Socket> {
     Ok(socket)
 }
 
+fn is_would_block(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    const WSAEWOULDBLOCK: i32 = 10035;
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(WSAEWOULDBLOCK) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::WouldBlock
+}
+
 fn run_unpack_vsock_loop(
     listener: &Socket,
     plan_json: &[u8],
     layer_paths: &[PathBuf],
+    rpc_io_timeout: Duration,
     stop: &AtomicBool,
     state: &UnpackVsockServerState,
 ) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                if let Err(err) = handle_unpack_vsock_client(stream, plan_json, layer_paths, state)
-                {
-                    if let Ok(mut errors) = state.protocol_errors.lock() {
-                        errors.push(err);
+                if let Err(err) = handle_unpack_vsock_client(
+                    stream,
+                    plan_json,
+                    layer_paths,
+                    rpc_io_timeout,
+                    stop,
+                    state,
+                ) {
+                    if !stop.load(Ordering::Acquire) {
+                        if let Ok(mut errors) = state.protocol_errors.lock() {
+                            errors.push(err);
+                        }
                     }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+            Err(err) if is_would_block(&err) => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
-                if !stop.load(Ordering::Relaxed) {
+                if !stop.load(Ordering::Acquire) {
                     if let Ok(mut errors) = state.protocol_errors.lock() {
                         errors.push(format!("accept unpacker vsock connection failed: {err}"));
                     }
@@ -509,20 +547,26 @@ fn run_unpack_vsock_loop(
 }
 
 fn handle_unpack_vsock_client(
-    stream: Socket,
+    mut stream: Socket,
     plan_json: &[u8],
     layer_paths: &[PathBuf],
+    rpc_io_timeout: Duration,
+    stop: &AtomicBool,
     state: &UnpackVsockServerState,
 ) -> Result<(), String> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(UNPACK_RPC_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(UNPACK_RPC_IO_TIMEOUT));
+    // Keep accepted AF_UNIX streams strictly non-blocking on a single handle:
+    // 1. Avoids Windows `afunix.sys` blocking `recv()`/`WSARecv()` hang races on peer close
+    //    (JDK-8279916) and unreliable `SO_RCVTIMEO` behavior.
+    // 2. Avoids `Socket::try_clone()` (`WSADuplicateSocketW`), which creates two handles to the
+    //    same kernel socket and widens close/shutdown races.
+    // 3. Lets `stop_and_collect()` / `Drop` interrupt stalled RPCs within milliseconds.
+    #[cfg(windows)]
+    let _ = stream.set_no_inherit(true);
+    stream
+        .set_nonblocking(true)
+        .map_err(|err| format!("set unpacker vsock stream nonblocking: {err}"))?;
 
-    let mut writer = stream
-        .try_clone()
-        .map_err(|err| format!("clone unpacker vsock stream: {err}"))?;
-    let mut reader = BufReader::new(stream);
-    let line = read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES)?;
+    let line = read_nonblocking_line(&mut stream, MAX_RPC_LINE_BYTES, rpc_io_timeout, stop)?;
     if line.is_empty() {
         return Err("empty unpacker vsock RPC request".to_string());
     }
@@ -534,11 +578,9 @@ fn handle_unpack_vsock_client(
             let mut payload = Vec::with_capacity(plan_json.len() + 1);
             payload.extend_from_slice(plan_json);
             payload.push(b'\n');
-            writer
-                .write_all(&payload)
-                .and_then(|()| writer.flush())
+            write_all_nonblocking(&mut stream, &payload, rpc_io_timeout, stop)
                 .map_err(|err| format!("write unpack plan response: {err}"))?;
-            let _ = writer.shutdown(Shutdown::Write);
+            let _ = stream.shutdown(Shutdown::Write);
             Ok(())
         }
         VsockUnpackRpcRequest::ReadLayer { index } => {
@@ -557,20 +599,25 @@ fn handle_unpack_vsock_client(
                 .map_err(|err| format!("open OCI layer {index} ({}): {err}", path.display()))?;
             let mut buf = vec![0_u8; LAYER_STREAM_CHUNK_BYTES];
             loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err("unpacker vsock server stopped while streaming layer".to_string());
+                }
                 let n = file
                     .read(&mut buf)
                     .map_err(|err| format!("read OCI layer {index}: {err}"))?;
                 if n == 0 {
                     break;
                 }
-                match writer.write_all(&buf[..n]) {
+                match write_all_nonblocking(&mut stream, &buf[..n], rpc_io_timeout, stop) {
                     Ok(()) => {}
                     // Guest aborting a corrupt layer mid-stream closes its socket before
                     // sending `report_result` on a fresh connection. Treat peer close cleanly.
                     Err(err)
                         if matches!(
                             err.kind(),
-                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
                         ) =>
                     {
                         return Ok(());
@@ -580,49 +627,128 @@ fn handle_unpack_vsock_client(
                     }
                 }
             }
-            let _ = writer.flush();
-            let _ = writer.shutdown(Shutdown::Write);
+            let _ = stream.shutdown(Shutdown::Write);
             Ok(())
         }
         VsockUnpackRpcRequest::ReportResult { result } => {
             if let Ok(mut slot) = state.reported_result.lock() {
                 *slot = Some(result);
             }
-            write_json_line(&mut writer, &json!({ "ok": true }))?;
-            let _ = writer.shutdown(Shutdown::Write);
+            write_json_line(&mut stream, &json!({ "ok": true }), rpc_io_timeout, stop)?;
+            let _ = stream.shutdown(Shutdown::Write);
             Ok(())
         }
     }
 }
 
-fn write_json_line(writer: &mut impl Write, value: &serde_json::Value) -> Result<(), String> {
-    let encoded =
+fn write_json_line(
+    stream: &mut Socket,
+    value: &serde_json::Value,
+    idle_timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut encoded =
         serde_json::to_vec(value).map_err(|err| format!("encode unpacker RPC response: {err}"))?;
-    writer
-        .write_all(&encoded)
-        .and_then(|()| writer.write_all(b"\n"))
-        .and_then(|()| writer.flush())
+    encoded.push(b'\n');
+    write_all_nonblocking(stream, &encoded, idle_timeout, stop)
         .map_err(|err| format!("write unpacker RPC response: {err}"))
 }
 
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<String, String> {
+fn write_all_nonblocking(
+    stream: &mut Socket,
+    mut data: &[u8],
+    idle_timeout: Duration,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut deadline = Instant::now() + idle_timeout;
+    let mut backoff = NONBLOCKING_IO_MIN_BACKOFF;
+    while !data.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "unpacker vsock server stopped during write",
+            ));
+        }
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zero bytes to unpacker vsock stream",
+                ));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                deadline = Instant::now() + idle_timeout;
+                backoff = NONBLOCKING_IO_MIN_BACKOFF;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if is_would_block(&err) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out after {idle_timeout:?} writing to unpacker vsock stream ({} bytes remaining)",
+                            data.len()
+                        ),
+                    ));
+                }
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(NONBLOCKING_IO_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn read_nonblocking_line(
+    stream: &mut Socket,
+    max_bytes: usize,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
-    let mut chunk = [0_u8; 1];
+    let mut chunk = [0_u8; 4096];
+    let mut backoff = NONBLOCKING_IO_MIN_BACKOFF;
     loop {
-        match reader.read(&mut chunk) {
+        match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(_) => {
-                if chunk[0] == b'\n' {
+            Ok(n) => {
+                backoff = NONBLOCKING_IO_MIN_BACKOFF;
+                let slice = &chunk[..n];
+                if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                    if buf.len().saturating_add(nl_pos) > max_bytes {
+                        return Err(format!(
+                            "unpacker vsock RPC line exceeded {max_bytes} bytes"
+                        ));
+                    }
+                    buf.extend_from_slice(&slice[..nl_pos]);
                     break;
                 }
-                if buf.len() >= max_bytes {
+                if buf.len().saturating_add(n) > max_bytes {
                     return Err(format!(
                         "unpacker vsock RPC line exceeded {max_bytes} bytes"
                     ));
                 }
-                buf.push(chunk[0]);
+                buf.extend_from_slice(slice);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if is_would_block(&err) => {
+                if stop.load(Ordering::Acquire) {
+                    return Err(
+                        "unpacker vsock server stopped while reading RPC request".to_string()
+                    );
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {timeout:?} reading unpacker vsock RPC request ({} bytes received)",
+                        buf.len()
+                    ));
+                }
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(NONBLOCKING_IO_MAX_BACKOFF);
+            }
             Err(err) => return Err(format!("read unpacker vsock RPC line: {err}")),
         }
     }
@@ -982,11 +1108,72 @@ mod tests {
         }
     }
 
+    const TEST_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
     fn connect_unix_client(path: &Path) -> Socket {
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
         let addr = SockAddr::unix(path).unwrap();
-        socket.connect(&addr).unwrap();
         socket
+            .connect_timeout(&addr, TEST_RPC_TIMEOUT)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "connect_unix_client({}) timed out or failed after {:?}: {err}",
+                    path.display(),
+                    TEST_RPC_TIMEOUT
+                )
+            });
+        socket
+            .set_nonblocking(true)
+            .expect("set test client AF_UNIX socket nonblocking");
+        socket
+    }
+
+    fn client_write_all(stream: &mut Socket, data: &[u8], context: &str) {
+        let never_stop = AtomicBool::new(false);
+        write_all_nonblocking(stream, data, TEST_RPC_TIMEOUT, &never_stop)
+            .unwrap_or_else(|err| panic!("{context}: write failed: {err}"));
+    }
+
+    fn client_read_to_end(stream: &mut Socket, context: &str) -> Vec<u8> {
+        let started = Instant::now();
+        let deadline = started + TEST_RPC_TIMEOUT;
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let mut backoff = NONBLOCKING_IO_MIN_BACKOFF;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return out,
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n]);
+                    backoff = NONBLOCKING_IO_MIN_BACKOFF;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if is_would_block(&err) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{context}: timed out after {:?} waiting for EOF (received {} bytes: {:?})",
+                        started.elapsed(),
+                        out.len(),
+                        String::from_utf8_lossy(&out)
+                    );
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(NONBLOCKING_IO_MAX_BACKOFF);
+                }
+                Err(err) => {
+                    panic!(
+                        "{context}: read failed after {} bytes ({:?}): {err}",
+                        out.len(),
+                        String::from_utf8_lossy(&out)
+                    );
+                }
+            }
+        }
+    }
+
+    fn client_read_to_string(stream: &mut Socket, context: &str) -> String {
+        let bytes = client_read_to_end(stream, context);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|err| panic!("{context}: response was not valid UTF-8: {err}"))
     }
 
     #[test]
@@ -1025,45 +1212,52 @@ mod tests {
         // 1. get_plan
         {
             let mut stream = connect_unix_client(&sock_path);
-            stream.write_all(b"{\"op\":\"get_plan\"}\n").unwrap();
-            let mut raw = String::new();
-            stream.read_to_string(&mut raw).unwrap();
+            client_write_all(&mut stream, b"{\"op\":\"get_plan\"}\n", "get_plan");
+            let raw = client_read_to_string(&mut stream, "get_plan");
             let parsed: UnpackPlanManifest = serde_json::from_str(raw.trim()).unwrap();
             assert_eq!(parsed, plan);
         }
 
         // 2. Two-pass read_layer on layer 0 and layer 1 (raw byte stream to EOF, no JSON header)
-        for (idx, expected) in [
+        for (pass, (idx, expected)) in [
             (0_usize, b"layer-zero-bytes".as_slice()),
             (0_usize, b"layer-zero-bytes".as_slice()),
             (1_usize, b"layer-one-longer-payload".as_slice()),
             (1_usize, b"layer-one-longer-payload".as_slice()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut stream = connect_unix_client(&sock_path);
-            stream
-                .write_all(format!("{{\"op\":\"read_layer\",\"index\":{idx}}}\n").as_bytes())
-                .unwrap();
-            let mut payload = Vec::new();
-            stream.read_to_end(&mut payload).unwrap();
+            let ctx = format!("read_layer(idx={idx}, call={pass})");
+            client_write_all(
+                &mut stream,
+                format!("{{\"op\":\"read_layer\",\"index\":{idx}}}\n").as_bytes(),
+                &ctx,
+            );
+            let payload = client_read_to_end(&mut stream, &ctx);
             assert_eq!(payload, expected);
         }
 
         // 3. report_result
         {
             let mut stream = connect_unix_client(&sock_path);
-            stream
-                .write_all(
-                    b"{\"op\":\"report_result\",\"result\":{\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":2,\"entries_extracted\":42,\"xattrs_seen\":3}}\n",
-                )
-                .unwrap();
-            let mut resp = String::new();
-            stream.read_to_string(&mut resp).unwrap();
+            client_write_all(
+                &mut stream,
+                b"{\"op\":\"report_result\",\"result\":{\"schema_version\":1,\"status\":\"ok\",\"layers_applied\":2,\"entries_extracted\":42,\"xattrs_seen\":3}}\n",
+                "report_result",
+            );
+            let resp = client_read_to_string(&mut stream, "report_result");
             let ack: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
             assert_eq!(ack["ok"], json!(true));
         }
 
         let summary = server.stop_and_collect();
-        assert!(summary.protocol_errors.is_empty());
+        assert!(
+            summary.protocol_errors.is_empty(),
+            "unexpected protocol errors: {:?}",
+            summary.protocol_errors
+        );
         assert_eq!(summary.layer_read_counts, vec![2, 2]);
         let reported = summary.reported_result.expect("reported result");
         assert_eq!(reported.status, "ok");
@@ -1071,6 +1265,160 @@ mod tests {
         assert_eq!(reported.entries_extracted, 42);
         assert_eq!(reported.xattrs_seen, 3);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn vsock_unpack_server_handles_rapid_sequential_rpcs_without_hanging() {
+        const ROUNDS: usize = 32;
+
+        let (tmp, sock_dir) = owner_only_test_dir();
+        let layer0 = tmp.path().join("layer0.tar");
+        fs::write(&layer0, b"rapid-layer-payload").unwrap();
+
+        let plan = UnpackPlanManifest {
+            schema_version: 1,
+            label: Some("stress".to_string()),
+            layers: vec![PlanLayerEntry {
+                path: "vsock-layer-0".to_string(),
+                compression: LayerCompression::None,
+            }],
+            oci_config: None,
+        };
+
+        let server =
+            UnpackVsockServer::start(&sock_dir, DEFAULT_UNPACK_VSOCK_PORT, &plan, vec![layer0])
+                .unwrap();
+        let sock_path = sock_dir.join(format!("v_{DEFAULT_UNPACK_VSOCK_PORT}"));
+
+        // Repeatedly exercise connect -> write -> read-to-EOF -> close cycles to catch
+        // Windows `afunix.sys` close/EOF races deterministically.
+        for round in 0..ROUNDS {
+            let mut plan_stream = connect_unix_client(&sock_path);
+            let plan_ctx = format!("round {round} get_plan");
+            client_write_all(&mut plan_stream, b"{\"op\":\"get_plan\"}\n", &plan_ctx);
+            let raw = client_read_to_string(&mut plan_stream, &plan_ctx);
+            let parsed: UnpackPlanManifest = serde_json::from_str(raw.trim()).unwrap();
+            assert_eq!(parsed, plan);
+
+            let mut layer_stream = connect_unix_client(&sock_path);
+            let layer_ctx = format!("round {round} read_layer");
+            client_write_all(
+                &mut layer_stream,
+                b"{\"op\":\"read_layer\",\"index\":0}\n",
+                &layer_ctx,
+            );
+            let payload = client_read_to_end(&mut layer_stream, &layer_ctx);
+            assert_eq!(payload, b"rapid-layer-payload");
+        }
+
+        let summary = server.stop_and_collect();
+        assert!(
+            summary.protocol_errors.is_empty(),
+            "unexpected protocol errors: {:?}",
+            summary.protocol_errors
+        );
+        assert_eq!(summary.layer_read_counts, vec![ROUNDS]);
+        assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn vsock_unpack_server_stops_promptly_while_client_stalls() {
+        let (tmp, sock_dir) = owner_only_test_dir();
+        let layer0 = tmp.path().join("layer0.tar");
+        fs::write(&layer0, b"payload").unwrap();
+
+        let plan = UnpackPlanManifest {
+            schema_version: 1,
+            label: Some("stall".to_string()),
+            layers: vec![PlanLayerEntry {
+                path: "vsock-layer-0".to_string(),
+                compression: LayerCompression::None,
+            }],
+            oci_config: None,
+        };
+
+        let server =
+            UnpackVsockServer::start(&sock_dir, DEFAULT_UNPACK_VSOCK_PORT, &plan, vec![layer0])
+                .unwrap();
+        let sock_path = sock_dir.join(format!("v_{DEFAULT_UNPACK_VSOCK_PORT}"));
+
+        // Hold an open connection with an incomplete RPC line (no trailing '\n') while
+        // requesting server shutdown; `stop_and_collect` must interrupt the non-blocking
+        // read loop immediately rather than waiting 30s or deadlocking in `handle.join()`.
+        let mut stalled_client = connect_unix_client(&sock_path);
+        client_write_all(
+            &mut stalled_client,
+            b"{\"op\":\"get_plan\"",
+            "stalled write",
+        );
+        thread::sleep(Duration::from_millis(20));
+
+        let stop_started = Instant::now();
+        let summary = server.stop_and_collect();
+        let stop_elapsed = stop_started.elapsed();
+        drop(stalled_client);
+
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "stop_and_collect took {stop_elapsed:?} with stalled client"
+        );
+        assert!(
+            summary.protocol_errors.is_empty(),
+            "intentional shutdown must not record spurious protocol errors: {:?}",
+            summary.protocol_errors
+        );
+        assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn vsock_unpack_server_times_out_silent_client_and_keeps_serving() {
+        let (tmp, sock_dir) = owner_only_test_dir();
+        let layer0 = tmp.path().join("layer0.tar");
+        fs::write(&layer0, b"after-timeout").unwrap();
+
+        let plan = UnpackPlanManifest {
+            schema_version: 1,
+            label: Some("timeout".to_string()),
+            layers: vec![PlanLayerEntry {
+                path: "vsock-layer-0".to_string(),
+                compression: LayerCompression::None,
+            }],
+            oci_config: None,
+        };
+
+        let server = UnpackVsockServer::start_with_io_timeout(
+            &sock_dir,
+            DEFAULT_UNPACK_VSOCK_PORT,
+            &plan,
+            vec![layer0],
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        let sock_path = sock_dir.join(format!("v_{DEFAULT_UNPACK_VSOCK_PORT}"));
+
+        // Silent client never sends a request; server must time out cleanly and move on.
+        let silent = connect_unix_client(&sock_path);
+
+        let mut follow_up = connect_unix_client(&sock_path);
+        client_write_all(
+            &mut follow_up,
+            b"{\"op\":\"read_layer\",\"index\":0}\n",
+            "follow_up read_layer",
+        );
+        let payload = client_read_to_end(&mut follow_up, "follow_up read_layer");
+        assert_eq!(payload, b"after-timeout");
+        drop(silent);
+
+        let summary = server.stop_and_collect();
+        assert_eq!(summary.layer_read_counts, vec![1]);
+        assert!(
+            summary
+                .protocol_errors
+                .iter()
+                .any(|e| e.contains("timed out")),
+            "expected timeout protocol error, got {:?}",
+            summary.protocol_errors
+        );
     }
 
     #[test]
