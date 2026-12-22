@@ -404,3 +404,125 @@ async fn interactive_ws_enforces_concurrent_session_cap() {
     }
     drop(open_sockets);
 }
+
+#[tokio::test]
+async fn interactive_ws_merges_create_env_under_scb_and_explicit_pty_env() {
+    let seen_env: Arc<Mutex<Option<std::collections::BTreeMap<String, String>>>> =
+        Arc::new(Mutex::new(None));
+    let seen_env_clone = Arc::clone(&seen_env);
+    let provider = InMemorySandboxProvider::new().with_pty_handler(Arc::new(
+        move |_sandbox_id, req: StartPtyRequest| {
+            *seen_env_clone.lock().unwrap() = Some(req.env);
+            let (daemon_side, guest_side) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                let (mut reader, _writer) = tokio::io::split(guest_side);
+                while let Ok(Some(_)) = read_pty_frame(&mut reader).await {}
+            });
+            Ok(PtySessionStream::new(daemon_side))
+        },
+    ));
+    let sandbox = provider
+        .create_sandbox(CreateSandboxRequest {
+            env: std::collections::BTreeMap::from([
+                ("CREATE_ONLY".to_string(), "from-create".to_string()),
+                ("SCB_WINS".to_string(), "from-create".to_string()),
+                ("PTY_WINS".to_string(), "from-create".to_string()),
+            ]),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let (ws_base, state, _server) = spawn_test_daemon(provider).await;
+
+    // Seed an SCB grant for the sandbox's active session via the daemon router.
+    let put_req = axum::http::Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/v1/local/sessions/{}/grants",
+            sandbox.current_session_id
+        ))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "grants": [{
+                    "spec_version": "0.1",
+                    "grant_id": "g-pty-precedence",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "mode": "placeholder",
+                    "profile": {
+                        "spec_version": "0.1",
+                        "id": "profile-pty-precedence",
+                        "credentials": [{
+                            "id": "tok",
+                            "env": ["SCB_WINS", "PTY_WINS"],
+                            "files": [],
+                            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                        }],
+                        "endpoints": [{
+                            "host": "api.example.com",
+                            "port": 443,
+                            "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+                        }]
+                    },
+                    "bindings": {
+                        "tok": {
+                            "placeholder": "scb_ph_v1_ptyplaceholder0123456789",
+                            "secret": { "kind": "inline", "value": "real-pty-secret" }
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let put_resp = tower::ServiceExt::oneshot(router(state, TEST_TOKEN.to_string()), put_req)
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), axum::http::StatusCode::OK);
+
+    let url = format!(
+        "{ws_base}/v1/local/sessions/{}/pty",
+        sandbox.current_session_id
+    );
+    let (mut ws, _) = connect_async(ws_request(&url, Some(TEST_TOKEN), None))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "cols": 80,
+            "rows": 24,
+            "env": {
+                "PTY_WINS": "from-pty",
+                "PTY_ONLY": "pty-only"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ready = ws.next().await.unwrap().unwrap();
+    let Message::Binary(ready_bytes) = ready else {
+        panic!("expected Ready frame, got {ready:?}");
+    };
+    assert_eq!(PtyFrame::decode(&ready_bytes).unwrap(), PtyFrame::Ready);
+
+    let captured = seen_env.lock().unwrap().clone().expect("PTY env recorded");
+    assert_eq!(
+        captured.get("CREATE_ONLY").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        captured.get("SCB_WINS").map(String::as_str),
+        Some("scb_ph_v1_ptyplaceholder0123456789")
+    );
+    assert_eq!(
+        captured.get("PTY_WINS").map(String::as_str),
+        Some("from-pty")
+    );
+    assert_eq!(
+        captured.get("PTY_ONLY").map(String::as_str),
+        Some("pty-only")
+    );
+}

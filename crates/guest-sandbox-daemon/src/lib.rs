@@ -2015,25 +2015,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_rejects_create_time_environment_and_sudo() {
+    async fn daemon_validates_create_time_environment_and_rejects_sudo() {
         let app = test_router();
-        let create_env = app
+        let valid_env = app
             .clone()
             .oneshot(request(
                 "POST",
                 "/v2/sandboxes",
                 Some(json!({
-                    "name": "fixture",
+                    "name": "fixture-env",
                     "persistent": true,
-                    "env": { "SECRET": "value" },
+                    "env": { "APP_MODE": "test" },
                 })),
             ))
             .await
             .unwrap();
-        assert_eq!(create_env.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(valid_env.status(), StatusCode::CREATED);
+        let created_body = json_body::<Value>(valid_env).await;
+        assert!(created_body["sandbox"].get("env").is_none());
+
+        let bad_env = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v2/sandboxes",
+                Some(json!({
+                    "name": "fixture-bad-env",
+                    "env": { "BAD=KEY": "value" },
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_env.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            json_body::<Value>(create_env).await["code"],
-            json!("unsupported")
+            json_body::<Value>(bad_env).await["code"],
+            json!("invalid_request")
         );
 
         let sandbox_name = create_sdk_sandbox(&app).await;

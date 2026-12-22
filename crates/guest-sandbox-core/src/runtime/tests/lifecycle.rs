@@ -2798,3 +2798,276 @@ async fn host_mounts_enforce_feature_flag_assign_tags_and_reattach_on_resume() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+struct PtyEnvRecordingAgent {
+    inner: InMemoryAgent,
+    pty_envs: Mutex<Vec<BTreeMap<String, String>>>,
+}
+
+impl PtyEnvRecordingAgent {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryAgent::default(),
+            pty_envs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SandboxAgent for PtyEnvRecordingAgent {
+    fn register(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.register(sandbox_id)
+    }
+    fn unregister(&self, sandbox_id: SandboxId) -> SandboxResult<()> {
+        self.inner.unregister(sandbox_id)
+    }
+    fn create_command(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateCommandRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner.create_command(sandbox_id, request, now_unix_ms)
+    }
+    fn get_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        wait: CommandWait,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .get_command(sandbox_id, command_id, wait, now_unix_ms)
+    }
+    fn cancel_command(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+        now_unix_ms: u64,
+    ) -> AgentResult<CommandInfo> {
+        self.inner
+            .cancel_command(sandbox_id, command_id, now_unix_ms)
+    }
+    fn write_files(
+        &self,
+        sandbox_id: SandboxId,
+        request: WriteFilesRequest,
+    ) -> AgentResult<WriteFilesResponse> {
+        self.inner.write_files(sandbox_id, request)
+    }
+    fn read_file(
+        &self,
+        sandbox_id: SandboxId,
+        request: ReadFileRequest,
+    ) -> AgentResult<ReadFileResponse> {
+        self.inner.read_file(sandbox_id, request)
+    }
+    fn create_snapshot(
+        &self,
+        sandbox_id: SandboxId,
+        request: CreateSnapshotRequest,
+        now_unix_ms: u64,
+    ) -> AgentResult<SnapshotInfo> {
+        self.inner.create_snapshot(sandbox_id, request, now_unix_ms)
+    }
+    fn probe_health(&self, sandbox_id: SandboxId) -> AgentHealth {
+        self.inner.probe_health(sandbox_id)
+    }
+    fn prepare_pty_session(
+        &self,
+        _sandbox_id: SandboxId,
+        request: crate::StartPtyRequest,
+    ) -> SandboxResult<(crate::runtime::AgentSocketHandle, crate::StartPtyRequest)> {
+        self.pty_envs.lock().unwrap().push(request.env);
+        Err(SandboxError::unsupported("recorded_pty_env"))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn default_env_persists_across_restart_merges_into_commands_and_pty_and_forks() {
+    let config = disk_root_config();
+    let root = config.root_dir.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let base_image = root.join("base.ext4");
+    std::fs::write(&base_image, b"base-disk-bytes").unwrap();
+    let config = RuntimeConfig {
+        base_image_path: base_image,
+        ..config
+    };
+
+    let make_provider = |agent: Arc<PtyEnvRecordingAgent>| {
+        disk_backed_parts(
+            config.clone(),
+            Arc::new(FakeProcess::default()),
+            Arc::new(FakeNetwork::default()),
+            agent,
+        )
+    };
+
+    let agent1 = Arc::new(PtyEnvRecordingAgent::new());
+    let provider1 = make_provider(Arc::clone(&agent1));
+
+    // Invalid env is rejected before reservation.
+    let bad = provider1
+        .create_sandbox(CreateSandboxRequest {
+            env: BTreeMap::from([("BAD=KEY".to_string(), "1".to_string())]),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), crate::SandboxErrorCode::InvalidRequest);
+
+    let created = provider1
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("env-box".to_string()),
+            persistent: true,
+            env: BTreeMap::from([
+                ("BASE_ONLY".to_string(), "from-create".to_string()),
+                ("SHARED".to_string(), "create-value".to_string()),
+            ]),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+
+    // Command inherits create.env and per-command env overrides it.
+    let cmd = provider1
+        .create_command(
+            created.id,
+            CreateCommandRequest {
+                argv: vec!["env".to_string()],
+                env: BTreeMap::from([
+                    ("SHARED".to_string(), "cmd-override".to_string()),
+                    ("CMD_ONLY".to_string(), "from-cmd".to_string()),
+                ]),
+                ..CreateCommandRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let recorded = agent1
+        .inner
+        .recorded_command_env(created.id, cmd.id)
+        .unwrap();
+    assert_eq!(
+        recorded.get("BASE_ONLY").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        recorded.get("SHARED").map(String::as_str),
+        Some("cmd-override")
+    );
+    assert_eq!(
+        recorded.get("CMD_ONLY").map(String::as_str),
+        Some("from-cmd")
+    );
+
+    // PTY also inherits create.env underneath explicit PTY env.
+    let Err(pty_err) = provider1
+        .open_pty_stream(
+            created.id,
+            crate::StartPtyRequest {
+                cmd: None,
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::from([("SHARED".to_string(), "pty-override".to_string())]),
+                cols: 80,
+                rows: 24,
+                term: None,
+            },
+        )
+        .await
+    else {
+        panic!("expected recorded_pty_env error");
+    };
+    assert!(pty_err.to_string().contains("recorded_pty_env"));
+    let pty_env = agent1.pty_envs.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        pty_env.get("BASE_ONLY").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        pty_env.get("SHARED").map(String::as_str),
+        Some("pty-override")
+    );
+
+    // Fork inherits source default_env and overlays fork.env.
+    let source_disk = root.join(created.id.to_string()).join("disk.img");
+    std::fs::write(&source_disk, b"source-disk-bytes").unwrap();
+    let forked = provider1
+        .fork_sandbox(
+            created.id,
+            crate::ForkSandboxRequest {
+                name: Some("env-fork".to_string()),
+                env: BTreeMap::from([
+                    ("SHARED".to_string(), "fork-override".to_string()),
+                    ("FORK_ONLY".to_string(), "from-fork".to_string()),
+                ]),
+                ..crate::ForkSandboxRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fork_cmd = provider1
+        .create_command(
+            forked.id,
+            CreateCommandRequest {
+                argv: vec!["env".to_string()],
+                ..CreateCommandRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fork_env = agent1
+        .inner
+        .recorded_command_env(forked.id, fork_cmd.id)
+        .unwrap();
+    assert_eq!(
+        fork_env.get("BASE_ONLY").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        fork_env.get("SHARED").map(String::as_str),
+        Some("fork-override")
+    );
+    assert_eq!(
+        fork_env.get("FORK_ONLY").map(String::as_str),
+        Some("from-fork")
+    );
+
+    // Stop, simulate daemon restart via recover_persisted, and resume: default_env survives on disk.
+    provider1.stop_sandbox(created.id).await.unwrap();
+    provider1.delete_sandbox(forked.id).await.unwrap();
+    drop(provider1);
+
+    let agent2 = Arc::new(PtyEnvRecordingAgent::new());
+    let provider2 = make_provider(Arc::clone(&agent2));
+    provider2.recover_persisted().unwrap();
+    provider2.resume_sandbox(created.id).await.unwrap();
+
+    let after_resume = provider2
+        .create_command(
+            created.id,
+            CreateCommandRequest {
+                argv: vec!["env".to_string()],
+                ..CreateCommandRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resumed_env = agent2
+        .inner
+        .recorded_command_env(created.id, after_resume.id)
+        .unwrap();
+    assert_eq!(
+        resumed_env.get("BASE_ONLY").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        resumed_env.get("SHARED").map(String::as_str),
+        Some("create-value")
+    );
+
+    let _ = provider2.delete_sandbox(created.id).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

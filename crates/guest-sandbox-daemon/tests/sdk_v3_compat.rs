@@ -412,11 +412,6 @@ async fn unsupported_5x_endpoints_and_patch_fields_fail_closed_with_501() {
         ),
         (
             "POST",
-            "/v2/sandboxes/unsupported-box/fork".to_string(),
-            Some(json!({ "env": { "FOO": "bar" } })),
-        ),
-        (
-            "POST",
             format!("/v2/sandboxes/sessions/{session_id}/interactive"),
             Some(json!({})),
         ),
@@ -1340,4 +1335,245 @@ async fn v3_create_validates_local_mounts_and_rejects_invalid_paths_or_persisten
     )
     .await;
     assert_eq!(persistent_proc.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn v4_sandboxes_accepts_create_env_and_fails_closed_on_unsupported_fields() {
+    let app = app();
+
+    // POST /v4/sandboxes mirrors /v3/sandboxes (including ignored cloud projectId and create.env).
+    let created_resp = send(
+        &app,
+        "POST",
+        "/v4/sandboxes",
+        Some(json!({
+            "name": "v4-box",
+            "projectId": "prj_local_ignored",
+            "persistent": true,
+            "ports": [3000],
+            "env": {
+                "APP_ENV": "staging",
+                "FEATURE_FLAG": "on"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created = json_body(created_resp).await;
+    assert_eq!(created["sandbox"]["name"], json!("v4-box"));
+    assert_eq!(created["sandbox"]["persistent"], json!(true));
+    assert!(created["session"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with(guest_sandbox_core::SESSION_ID_PREFIX));
+    assert_eq!(created["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(created["routes"][0]["port"], json!(3000));
+    // Privacy: default env is never returned in sandbox metadata or list responses.
+    assert!(created["sandbox"].get("env").is_none());
+
+    let listed = json_body(send(&app, "GET", "/v2/sandboxes", None).await).await;
+    for sandbox in listed["sandboxes"].as_array().unwrap() {
+        assert!(sandbox.get("env").is_none());
+    }
+    let fetched = json_body(send(&app, "GET", "/v2/sandboxes/v4-box", None).await).await;
+    assert!(fetched["sandbox"].get("env").is_none());
+
+    // Unsupported v4 fields continue to fail closed with 501 Not Implemented.
+    for (label, payload) in [
+        (
+            "mounts",
+            json!({ "mounts": { "vol": { "mountPath": "/mnt/vol" } } }),
+        ),
+        (
+            "snapshotExpiration",
+            json!({ "snapshotExpiration": 60_000 }),
+        ),
+        (
+            "expiryNotificationLeadTime",
+            json!({ "expiryNotificationLeadTime": 60_000 }),
+        ),
+        ("keepLastSnapshots", json!({ "keepLastSnapshots": 3 })),
+        ("nonlocal region", json!({ "region": "iad1" })),
+        ("failoverRegions", json!({ "failoverRegions": ["sfo1"] })),
+        ("credentials", json!({ "credentials": { "token": "x" } })),
+        ("networkId", json!({ "networkId": "net_123" })),
+        (
+            "unbacked universal image",
+            json!({ "image": "vercel/sandbox/universal" }),
+        ),
+    ] {
+        let resp = send(&app, "POST", "/v4/sandboxes", Some(payload)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_IMPLEMENTED,
+            "expected 501 for v4 {label}"
+        );
+        assert_eq!(
+            json_body(resp).await["code"],
+            json!("unsupported"),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn create_and_fork_env_respect_command_and_scb_precedence() {
+    let provider = InMemorySandboxProvider::new();
+    let app = api_router(DaemonState::new(provider.clone()));
+
+    let created = json_body(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({
+                "name": "precedence-box",
+                "env": {
+                    "FROM_CREATE": "create-only",
+                    "SCB_WINS": "from-create",
+                    "CMD_WINS": "from-create"
+                }
+            })),
+        )
+        .await,
+    )
+    .await;
+    let session_id = created["session"]["id"].as_str().unwrap();
+    let sandbox_id = provider.resolve_sandbox_id("precedence-box").await.unwrap();
+
+    // Attach an SCB grant that injects SCB_WINS and CMD_WINS placeholders.
+    let grant_resp = send(
+        &app,
+        "PUT",
+        &format!("/v1/local/sessions/{session_id}/grants"),
+        Some(json!({
+            "grants": [{
+                "spec_version": "0.1",
+                "grant_id": "g-env-precedence",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "profile-env-precedence",
+                    "credentials": [{
+                        "id": "tok",
+                        "env": ["SCB_WINS", "CMD_WINS"],
+                        "files": [],
+                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                    }],
+                    "endpoints": [{
+                        "host": "api.example.com",
+                        "port": 443,
+                        "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+                    }]
+                },
+                "bindings": {
+                    "tok": {
+                        "placeholder": "scb_ph_v1_cmdplaceholder0123456789",
+                        "secret": { "kind": "inline", "value": "real-secret-value" }
+                    }
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(grant_resp.status(), StatusCode::OK);
+
+    // Run a command supplying explicit CMD_WINS and CMD_ONLY.
+    let cmd_resp = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{session_id}/cmd"),
+        Some(json!({
+            "command": "env",
+            "env": {
+                "CMD_WINS": "from-command",
+                "CMD_ONLY": "command-only"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(cmd_resp.status(), StatusCode::CREATED);
+    let cmd_id: guest_sandbox_core::CommandId = json_body(cmd_resp).await["command"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let observed = provider.recorded_command_env(sandbox_id, cmd_id).unwrap();
+    assert_eq!(
+        observed.get("FROM_CREATE").map(String::as_str),
+        Some("create-only")
+    );
+    assert_eq!(
+        observed.get("SCB_WINS").map(String::as_str),
+        Some("scb_ph_v1_cmdplaceholder0123456789"),
+        "active SCB grant placeholder must override sandbox create.env"
+    );
+    assert_eq!(
+        observed.get("CMD_WINS").map(String::as_str),
+        Some("from-command"),
+        "explicit per-command env must override both SCB grant and create.env"
+    );
+    assert_eq!(
+        observed.get("CMD_ONLY").map(String::as_str),
+        Some("command-only")
+    );
+
+    // Fork inherits create.env and overlays fork.env without leaking source SCB grants.
+    let fork_resp = send(
+        &app,
+        "POST",
+        "/v2/sandboxes/precedence-box/fork",
+        Some(json!({
+            "name": "precedence-fork",
+            "env": {
+                "SCB_WINS": "from-fork",
+                "FORK_ONLY": "fork-only"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(fork_resp.status(), StatusCode::CREATED);
+    let fork_body = json_body(fork_resp).await;
+    let fork_session_id = fork_body["session"]["id"].as_str().unwrap();
+    let fork_sandbox_id = provider
+        .resolve_sandbox_id("precedence-fork")
+        .await
+        .unwrap();
+
+    let fork_cmd_resp = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{fork_session_id}/cmd"),
+        Some(json!({ "command": "env" })),
+    )
+    .await;
+    assert_eq!(fork_cmd_resp.status(), StatusCode::CREATED);
+    let fork_cmd_id: guest_sandbox_core::CommandId = json_body(fork_cmd_resp).await["command"]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let fork_observed = provider
+        .recorded_command_env(fork_sandbox_id, fork_cmd_id)
+        .unwrap();
+    assert_eq!(
+        fork_observed.get("FROM_CREATE").map(String::as_str),
+        Some("create-only")
+    );
+    assert_eq!(
+        fork_observed.get("SCB_WINS").map(String::as_str),
+        Some("from-fork")
+    );
+    assert_eq!(
+        fork_observed.get("CMD_WINS").map(String::as_str),
+        Some("from-create")
+    );
+    assert_eq!(
+        fork_observed.get("FORK_ONLY").map(String::as_str),
+        Some("fork-only")
+    );
 }

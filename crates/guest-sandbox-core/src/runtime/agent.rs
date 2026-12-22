@@ -2013,8 +2013,28 @@ struct AgentState {
 #[derive(Default)]
 struct AgentSandbox {
     commands: BTreeMap<CommandId, CommandInfo>,
+    command_envs: BTreeMap<CommandId, BTreeMap<String, String>>,
     files: BTreeMap<String, FileWrite>,
     snapshots: BTreeMap<SnapshotId, SnapshotInfo>,
+}
+
+impl InMemoryAgent {
+    /// Return the environment recorded for a dispatched command in tests.
+    #[must_use]
+    pub fn recorded_command_env(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+    ) -> Option<BTreeMap<String, String>> {
+        self.state
+            .lock()
+            .ok()?
+            .sandboxes
+            .get(&sandbox_id)?
+            .command_envs
+            .get(&command_id)
+            .cloned()
+    }
 }
 
 impl SandboxAgent for InMemoryAgent {
@@ -2107,6 +2127,7 @@ impl SandboxAgent for InMemoryAgent {
             output: CommandOutput::default(),
         };
         sandbox.commands.insert(command_id, command.clone());
+        sandbox.command_envs.insert(command_id, request.env);
         Ok(command)
     }
 

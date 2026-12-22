@@ -596,6 +596,55 @@ pub struct ForkSandboxRequest {
     /// Optional timeout override in milliseconds (`None` inherits the source's timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Environment overrides merged onto the source sandbox's default environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Maximum number of sandbox-level default environment entries accepted on `create` or `fork`.
+pub const MAX_SANDBOX_DEFAULT_ENV_ENTRIES: usize = 256;
+
+/// Maximum combined UTF-8 byte length of keys and values in sandbox-level default environment.
+pub const MAX_SANDBOX_DEFAULT_ENV_BYTES: usize = 64 * 1024;
+
+/// Validate sandbox-level default environment entries supplied at `create` or `fork` time.
+///
+/// Rejects empty keys, keys containing `=` or NUL (`\0`), values containing NUL (`\0`),
+/// maps exceeding [`MAX_SANDBOX_DEFAULT_ENV_ENTRIES`], and maps whose combined key + value
+/// UTF-8 byte length exceeds [`MAX_SANDBOX_DEFAULT_ENV_BYTES`].
+pub fn validate_default_env(env: &BTreeMap<String, String>) -> SandboxResult<()> {
+    if env.len() > MAX_SANDBOX_DEFAULT_ENV_ENTRIES {
+        return Err(SandboxError::invalid_request(format!(
+            "sandbox env exceeds maximum of {MAX_SANDBOX_DEFAULT_ENV_ENTRIES} entries"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for (key, value) in env {
+        if key.is_empty() {
+            return Err(SandboxError::invalid_request(
+                "sandbox env key must not be empty",
+            ));
+        }
+        if key.contains('=') || key.contains('\0') {
+            return Err(SandboxError::invalid_request(format!(
+                "sandbox env key {key:?} must not contain '=' or NUL"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(SandboxError::invalid_request(format!(
+                "sandbox env value for {key:?} must not contain NUL"
+            )));
+        }
+        total_bytes = total_bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if total_bytes > MAX_SANDBOX_DEFAULT_ENV_BYTES {
+            return Err(SandboxError::invalid_request(format!(
+                "sandbox env exceeds maximum combined size of {MAX_SANDBOX_DEFAULT_ENV_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Request to create a sandbox.
@@ -2233,5 +2282,56 @@ mod tests {
                 "expected invalid SessionId to fail: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn validate_default_env_checks_keys_values_and_bounds() {
+        let valid = BTreeMap::from([
+            ("APP_ENV".to_string(), "local".to_string()),
+            ("EMPTY_VAL".to_string(), String::new()),
+            ("CONTAINS_EQUALS".to_string(), "a=b=c".to_string()),
+        ]);
+        assert!(validate_default_env(&valid).is_ok());
+
+        for (label, map) in [
+            (
+                "empty key",
+                BTreeMap::from([(String::new(), "v".to_string())]),
+            ),
+            (
+                "equals in key",
+                BTreeMap::from([("A=B".to_string(), "v".to_string())]),
+            ),
+            (
+                "nul in key",
+                BTreeMap::from([("A\0B".to_string(), "v".to_string())]),
+            ),
+            (
+                "nul in value",
+                BTreeMap::from([("A".to_string(), "val\0ue".to_string())]),
+            ),
+        ] {
+            let err = validate_default_env(&map).unwrap_err();
+            assert_eq!(
+                err.code(),
+                crate::SandboxErrorCode::InvalidRequest,
+                "{label}"
+            );
+        }
+
+        let too_many: BTreeMap<String, String> = (0..=MAX_SANDBOX_DEFAULT_ENV_ENTRIES)
+            .map(|i| (format!("K{i}"), "v".to_string()))
+            .collect();
+        assert_eq!(
+            validate_default_env(&too_many).unwrap_err().code(),
+            crate::SandboxErrorCode::InvalidRequest
+        );
+
+        let too_large =
+            BTreeMap::from([("BIG".to_string(), "x".repeat(MAX_SANDBOX_DEFAULT_ENV_BYTES))]);
+        assert_eq!(
+            validate_default_env(&too_large).unwrap_err().code(),
+            crate::SandboxErrorCode::InvalidRequest
+        );
     }
 }
