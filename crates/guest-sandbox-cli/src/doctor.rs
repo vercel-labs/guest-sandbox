@@ -304,6 +304,7 @@ fn collect_provider_features(process_persistence: bool) -> Vec<SandboxFeature> {
             SandboxFeature::UserlandSpawning,
             SandboxFeature::InteractivePty,
             SandboxFeature::ServiceRegistration,
+            SandboxFeature::CredentialBinding,
         ];
         if process_persistence {
             features.push(SandboxFeature::ProcessPersistence);

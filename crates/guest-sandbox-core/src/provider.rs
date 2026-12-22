@@ -1890,6 +1890,7 @@ fn in_memory_capabilities() -> SandboxCapabilities {
             SandboxFeature::Snapshots,
             SandboxFeature::UserlandSpawning,
             SandboxFeature::ServiceRegistration,
+            SandboxFeature::CredentialBinding,
         ],
     }
 }
