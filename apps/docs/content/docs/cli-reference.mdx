@@ -48,12 +48,13 @@ guest-sandbox rm dev
 
 ### `guest-sandbox daemon` and `guest-sandbox env`
 
-Control the per-user default daemon or export its loopback endpoint and bearer token into your shell (`--shell sh`, `fish`, or `powershell`).
+Control the per-user default daemon or export its loopback endpoint and bearer token into your shell (`--shell sh`, `fish`, or `powershell`). Pass `--vercel` to emit `VERCEL_SANDBOX_API_URL` and `VERCEL_SANDBOX_API_TOKEN` for `@vercel/sandbox`.
 
 ```bash
 guest-sandbox daemon start
 guest-sandbox daemon status
 eval "$(guest-sandbox env)"
+eval "$(guest-sandbox env --vercel)"
 guest-sandbox env --shell fish | source
 guest-sandbox daemon stop
 ```

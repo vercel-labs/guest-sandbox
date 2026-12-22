@@ -157,6 +157,22 @@ impl EnvShellArg {
     }
 }
 
+/// Target variable set for `guest-sandbox env`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EnvExportTarget {
+    GuestSandbox,
+    VercelSandbox,
+}
+
+impl EnvExportTarget {
+    const fn var_names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::GuestSandbox => ("GUEST_SANDBOX_ENDPOINT", "GUEST_SANDBOX_TOKEN"),
+            Self::VercelSandbox => ("VERCEL_SANDBOX_API_URL", "VERCEL_SANDBOX_API_TOKEN"),
+        }
+    }
+}
+
 /// `guest-sandbox env` arguments.
 #[derive(Args, Debug)]
 pub(crate) struct EnvArgs {
@@ -165,6 +181,9 @@ pub(crate) struct EnvArgs {
     /// Start the default daemon if it is not already running.
     #[arg(long)]
     pub(crate) start: bool,
+    /// Emit `VERCEL_SANDBOX_API_URL` and `VERCEL_SANDBOX_API_TOKEN` for `@vercel/sandbox`.
+    #[arg(long)]
+    pub(crate) vercel: bool,
     /// Output shell syntax (`sh`, `fish`, or `powershell`; defaults to `powershell` on Windows and `sh` on Unix).
     #[arg(long, value_enum)]
     pub(crate) shell: Option<EnvShellArg>,
@@ -474,10 +493,16 @@ pub(crate) async fn run_env(args: EnvArgs, offline: bool) -> anyhow::Result<()> 
         )?
     };
     let shell = args.shell.unwrap_or_else(EnvShellArg::platform_default);
+    let export_target = if args.vercel {
+        EnvExportTarget::VercelSandbox
+    } else {
+        EnvExportTarget::GuestSandbox
+    };
     print!(
         "{}",
         render_env_exports(
             shell,
+            export_target,
             &conn.endpoint_url(),
             conn.token.as_deref().map(String::as_str),
         )
@@ -485,39 +510,33 @@ pub(crate) async fn run_env(args: EnvArgs, offline: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn render_env_exports(shell: EnvShellArg, endpoint: &str, token: Option<&str>) -> String {
+fn render_env_exports(
+    shell: EnvShellArg,
+    target: EnvExportTarget,
+    endpoint: &str,
+    token: Option<&str>,
+) -> String {
     use std::fmt::Write as _;
 
+    let (endpoint_var, token_var) = target.var_names();
     let mut out = String::new();
     match shell {
         EnvShellArg::Sh => {
-            let _ = writeln!(
-                out,
-                "export GUEST_SANDBOX_ENDPOINT={}",
-                shell_quote(endpoint)
-            );
+            let _ = writeln!(out, "export {endpoint_var}={}", shell_quote(endpoint));
             if let Some(tok) = token {
-                let _ = writeln!(out, "export GUEST_SANDBOX_TOKEN={}", shell_quote(tok));
+                let _ = writeln!(out, "export {token_var}={}", shell_quote(tok));
             }
         }
         EnvShellArg::Fish => {
-            let _ = writeln!(
-                out,
-                "set -gx GUEST_SANDBOX_ENDPOINT {}",
-                shell_quote(endpoint)
-            );
+            let _ = writeln!(out, "set -gx {endpoint_var} {}", shell_quote(endpoint));
             if let Some(tok) = token {
-                let _ = writeln!(out, "set -gx GUEST_SANDBOX_TOKEN {}", shell_quote(tok));
+                let _ = writeln!(out, "set -gx {token_var} {}", shell_quote(tok));
             }
         }
         EnvShellArg::Powershell => {
-            let _ = writeln!(
-                out,
-                "$env:GUEST_SANDBOX_ENDPOINT = {}",
-                powershell_quote(endpoint)
-            );
+            let _ = writeln!(out, "$env:{endpoint_var} = {}", powershell_quote(endpoint));
             if let Some(tok) = token {
-                let _ = writeln!(out, "$env:GUEST_SANDBOX_TOKEN = {}", powershell_quote(tok));
+                let _ = writeln!(out, "$env:{token_var} = {}", powershell_quote(tok));
             }
         }
     }
@@ -2616,13 +2635,23 @@ mod tests {
         );
         assert_eq!(shell_quote("tok'en with space"), "'tok'\\''en with space'");
 
-        let sh = render_env_exports(EnvShellArg::Sh, "http://127.0.0.1:4321", Some("tok'1"));
+        let sh = render_env_exports(
+            EnvShellArg::Sh,
+            EnvExportTarget::GuestSandbox,
+            "http://127.0.0.1:4321",
+            Some("tok'1"),
+        );
         assert_eq!(
             sh,
             "export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:4321\nexport GUEST_SANDBOX_TOKEN='tok'\\''1'\n"
         );
 
-        let fish = render_env_exports(EnvShellArg::Fish, "http://127.0.0.1:4321", Some("tok1"));
+        let fish = render_env_exports(
+            EnvShellArg::Fish,
+            EnvExportTarget::GuestSandbox,
+            "http://127.0.0.1:4321",
+            Some("tok1"),
+        );
         assert_eq!(
             fish,
             "set -gx GUEST_SANDBOX_ENDPOINT http://127.0.0.1:4321\nset -gx GUEST_SANDBOX_TOKEN tok1\n"
@@ -2630,12 +2659,60 @@ mod tests {
 
         let ps = render_env_exports(
             EnvShellArg::Powershell,
+            EnvExportTarget::GuestSandbox,
             "http://127.0.0.1:4321",
             Some("tok'1"),
         );
         assert_eq!(
             ps,
             "$env:GUEST_SANDBOX_ENDPOINT = 'http://127.0.0.1:4321'\n$env:GUEST_SANDBOX_TOKEN = 'tok''1'\n"
+        );
+    }
+
+    #[test]
+    fn render_env_exports_vercel_emits_vercel_sandbox_api_variables() {
+        let sh = render_env_exports(
+            EnvShellArg::Sh,
+            EnvExportTarget::VercelSandbox,
+            "http://127.0.0.1:4321",
+            Some("tok$1 'quote'"),
+        );
+        assert_eq!(
+            sh,
+            "export VERCEL_SANDBOX_API_URL=http://127.0.0.1:4321\nexport VERCEL_SANDBOX_API_TOKEN='tok$1 '\\''quote'\\'''\n"
+        );
+
+        let fish = render_env_exports(
+            EnvShellArg::Fish,
+            EnvExportTarget::VercelSandbox,
+            "http://127.0.0.1:4321",
+            Some("tok1"),
+        );
+        assert_eq!(
+            fish,
+            "set -gx VERCEL_SANDBOX_API_URL http://127.0.0.1:4321\nset -gx VERCEL_SANDBOX_API_TOKEN tok1\n"
+        );
+
+        let ps = render_env_exports(
+            EnvShellArg::Powershell,
+            EnvExportTarget::VercelSandbox,
+            "http://127.0.0.1:4321",
+            Some("tok'1"),
+        );
+        assert_eq!(
+            ps,
+            "$env:VERCEL_SANDBOX_API_URL = 'http://127.0.0.1:4321'\n$env:VERCEL_SANDBOX_API_TOKEN = 'tok''1'\n"
+        );
+
+        let no_token = render_env_exports(
+            EnvShellArg::Sh,
+            EnvExportTarget::VercelSandbox,
+            "http://127.0.0.1:4321",
+            None,
+        );
+        assert_eq!(
+            no_token,
+            "export VERCEL_SANDBOX_API_URL=http://127.0.0.1:4321\n"
         );
     }
 

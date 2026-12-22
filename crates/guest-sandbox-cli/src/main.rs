@@ -86,7 +86,7 @@ enum Command {
     Grants(grants::GrantsArgs),
     /// Manage the per-user default `guest-sandbox-daemon` (`start`, `status`, `stop`).
     Daemon(sandbox_cmd::DaemonArgs),
-    /// Print shell environment exports for `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`.
+    /// Print shell environment exports (`GUEST_SANDBOX_*`, or `VERCEL_SANDBOX_API_*` with `--vercel`).
     Env(sandbox_cmd::EnvArgs),
     /// Check host virtualization, storage, capabilities, and runtime cache readiness.
     Doctor(doctor::DoctorArgs),
@@ -1491,6 +1491,17 @@ mod tests {
             Command::Runtime {
                 command: RuntimeCommand::Pull { only, .. }
             } if only == vec![RuntimeComponentArg::Openvmm]
+        ));
+
+        let env_vercel =
+            Args::try_parse_from(["guest-sandbox", "env", "--vercel", "--shell", "sh"]).unwrap();
+        assert!(matches!(
+            env_vercel.command,
+            Command::Env(sandbox_cmd::EnvArgs {
+                vercel: true,
+                shell: Some(sandbox_cmd::EnvShellArg::Sh),
+                ..
+            })
         ));
     }
 

@@ -16,8 +16,8 @@
     "format:toml:check": "taplo format --check Cargo.toml deny.toml rust-toolchain.toml rustfmt.toml \"crates/*/Cargo.toml\"",
     "format:text": "prettier --write . --ignore-unknown",
     "format:text:check": "prettier --check . --ignore-unknown",
-    "test": "node --test packages/guest-sandbox-client/test/*.test.mjs packages/npm/guest-sandbox/test/*.test.mjs",
-    "test:compat": "node --test packages/guest-sandbox-client/test/sandbox-sdk-facade-compat.test.mjs",
+    "test": "node --test packages/guest-sandbox-client/test/*.test.ts packages/npm/guest-sandbox/test/*.test.mjs",
+    "test:compat": "node --test packages/guest-sandbox-client/test/sandbox-sdk-facade-compat.test.ts",
     "typecheck": "tsc -p packages/guest-sandbox-client/tsconfig.json"
   },
   "devDependencies": {
