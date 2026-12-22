@@ -9,28 +9,58 @@ import {
   startDaemonWithFreePorts,
 } from "./helpers/daemon.mjs";
 
-const SDK_CREDENTIALS = {
-  token: "sandbox-api-override-token",
+// @vercel/sandbox@5.4.1 still requires placeholder teamId/projectId alongside
+// token on custom baseUrl endpoints (until upstream makes them optional).
+const SDK_PLACEHOLDER_SCOPE = {
   teamId: "team_sandbox_api_override",
   projectId: "prj_sandbox_api_override",
 };
 
+const VERCEL_ENV_KEYS = [
+  "VERCEL_SANDBOX_API_URL",
+  "VERCEL_OIDC_TOKEN",
+  "VERCEL_TOKEN",
+  "VERCEL_TEAM_ID",
+  "VERCEL_ORG_ID",
+  "VERCEL_PROJECT_ID",
+];
+
+function snapshotVercelEnv() {
+  const saved = new Map();
+  for (const key of VERCEL_ENV_KEYS) {
+    saved.set(key, process.env[key]);
+  }
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  };
+}
+
 test(
-  "real @vercel/sandbox 5.x client drives the daemon /v3 and /v2 sandboxes API",
+  "real @vercel/sandbox 5.4.x client drives the daemon /v3 and /v2 sandboxes API via native baseUrl",
   {
     timeout: 90_000,
     skip: await daemonCompatSkipReason("GUEST_SANDBOX_RUN_SDK_FACADE_COMPAT"),
   },
   async () => {
+    const restoreEnv = snapshotVercelEnv();
+    for (const key of VERCEL_ENV_KEYS) {
+      delete process.env[key];
+    }
+
     const tempRoot = await mkdtemp(
       path.join(os.tmpdir(), "guest-sandbox-sdk-facade-"),
     );
     const { daemon } = await startDaemonWithFreePorts({ tempRoot });
-    const seenPaths = [];
     const sdkOptions = {
-      ...SDK_CREDENTIALS,
-      ...(daemon.token ? { token: daemon.token } : {}),
-      fetch: createSandboxApiFetch(daemon.url, seenPaths),
+      baseUrl: daemon.url,
+      token: daemon.token ?? "sandbox-api-override-token",
+      ...SDK_PLACEHOLDER_SCOPE,
     };
 
     const cleanupSandboxes = [];
@@ -40,6 +70,7 @@ test(
       }
       await daemon.stop();
       await rm(tempRoot, { recursive: true, force: true });
+      restoreEnv();
     };
 
     try {
@@ -56,10 +87,6 @@ test(
       });
       cleanupSandboxes.push(sandbox);
 
-      assert.ok(
-        seenPaths.includes("POST /v3/sandboxes"),
-        `expected POST /v3/sandboxes in ${JSON.stringify(seenPaths)}`,
-      );
       assert.equal(sandbox.name, "sdk5-primary");
       assert.equal(sandbox.status, "running");
       assert.equal(sandbox.persistent, true);
@@ -243,23 +270,27 @@ test(
         (error) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
+
       // Sandbox.fork() clones the sandbox into an independent running sandbox.
       const forked = await Sandbox.fork({
         ...sdkOptions,
         sourceSandbox: loaded.name,
         name: "sdk-forked-box",
       });
+      cleanupSandboxes.push(forked);
       assert.equal(forked.name, "sdk-forked-box");
       assert.equal(forked.status, "running");
-      const forkedFile = await forked.readFileToBuffer({ path: "hello.txt" });
-      assert.equal(forkedFile?.toString("utf8"), "hello from sdk 5.x\n");
+      const forkedFile = await forked.readFileToBuffer({
+        path: "app/hello.txt",
+      });
+      assert.equal(forkedFile?.toString("utf8"), "hello-5x");
       await forked.writeFiles([
-        { path: "hello.txt", content: Buffer.from("mutated in fork\n") },
+        { path: "app/hello.txt", content: Buffer.from("mutated in fork\n") },
       ]);
       const sourceFile = await stoppedHandle.readFileToBuffer({
-        path: "hello.txt",
+        path: "app/hello.txt",
       });
-      assert.equal(sourceFile?.toString("utf8"), "hello from sdk 5.x\n");
+      assert.equal(sourceFile?.toString("utf8"), "hello-5x");
       await assert.rejects(
         () =>
           Sandbox.fork({
@@ -271,6 +302,7 @@ test(
           error instanceof Error && error.message.includes("Status code 501"),
       );
       await forked.delete();
+      cleanupSandboxes.pop();
 
       await assert.rejects(
         () => stoppedHandle.openInteractive(),
@@ -306,56 +338,58 @@ test(
   },
 );
 
-function createSandboxApiFetch(sandboxApiUrl, seenPaths) {
-  const normalizedSandboxApiUrl = sandboxApiUrl.replace(/\/+$/, "");
-
-  return async (input, init) => {
-    const originalUrl = requestUrl(input);
-    const rewrittenUrl = rewriteSandboxApiUrl(
-      originalUrl,
-      normalizedSandboxApiUrl,
-    );
-
-    if (!rewrittenUrl) {
-      throw new Error(`unexpected SDK fetch ${originalUrl}`);
+test(
+  "real @vercel/sandbox 5.4.x client honors VERCEL_SANDBOX_API_URL without custom fetch",
+  {
+    timeout: 90_000,
+    skip: await daemonCompatSkipReason("GUEST_SANDBOX_RUN_SDK_FACADE_COMPAT"),
+  },
+  async () => {
+    const restoreEnv = snapshotVercelEnv();
+    for (const key of VERCEL_ENV_KEYS) {
+      delete process.env[key];
     }
 
-    const method =
-      init?.method ?? (input instanceof Request ? input.method : "GET");
-    seenPaths.push(`${method.toUpperCase()} ${new URL(rewrittenUrl).pathname}`);
+    const tempRoot = await mkdtemp(
+      path.join(os.tmpdir(), "guest-sandbox-sdk-env-url-"),
+    );
+    const { daemon } = await startDaemonWithFreePorts({ tempRoot });
 
-    return fetch(rewrittenInput(input, rewrittenUrl), init);
-  };
-}
+    // @vercel/sandbox@5.4.1's getCustomEndpointCredentials() checks VERCEL_OIDC_TOKEN
+    // before VERCEL_TOKEN on custom baseUrl endpoints and requires VERCEL_TEAM_ID +
+    // VERCEL_PROJECT_ID alongside VERCEL_TOKEN. Unset VERCEL_OIDC_TOKEN so ambient
+    // developer environments do not interfere until upstream fixes custom-endpoint auth.
+    delete process.env.VERCEL_OIDC_TOKEN;
+    process.env.VERCEL_SANDBOX_API_URL = daemon.url;
+    process.env.VERCEL_TOKEN = daemon.token ?? "sandbox-api-override-token";
+    process.env.VERCEL_TEAM_ID = SDK_PLACEHOLDER_SCOPE.teamId;
+    process.env.VERCEL_PROJECT_ID = SDK_PLACEHOLDER_SCOPE.projectId;
 
-function rewriteSandboxApiUrl(url, sandboxApiUrl) {
-  const parsed = new URL(url);
-  if (
-    parsed.origin === "https://api.vercel.com" &&
-    (parsed.pathname.startsWith("/v2/sandboxes") ||
-      parsed.pathname.startsWith("/v3/sandboxes"))
-  ) {
-    return `${sandboxApiUrl}${parsed.pathname}${parsed.search}`;
-  }
-  if (
-    parsed.origin === "https://vercel.com" &&
-    (parsed.pathname.startsWith("/api/v2/sandboxes") ||
-      parsed.pathname.startsWith("/api/v3/sandboxes"))
-  ) {
-    return `${sandboxApiUrl}${parsed.pathname.slice("/api".length)}${parsed.search}`;
-  }
+    let sandbox;
+    try {
+      sandbox = await Sandbox.create({
+        name: "sdk5-env-url",
+        image: "vercel/sandbox/node:24",
+      });
+      assert.equal(sandbox.name, "sdk5-env-url");
+      assert.equal(sandbox.status, "running");
 
-  return null;
-}
+      const listed = await Sandbox.list({ namePrefix: "sdk5-env-" });
+      assert.deepEqual(
+        listed.sandboxes.map((item) => item.name),
+        ["sdk5-env-url"],
+      );
 
-function requestUrl(input) {
-  if (typeof input === "string") return input;
-  if (input instanceof URL) return input.toString();
-  return input.url;
-}
+      const cmd = await sandbox.runCommand({ cmd: "echo", args: ["ok"] });
+      assert.equal(cmd.exitCode, 0);
 
-function rewrittenInput(input, rewrittenUrl) {
-  if (typeof input === "string") return rewrittenUrl;
-  if (input instanceof URL) return new URL(rewrittenUrl);
-  return new Request(rewrittenUrl, input);
-}
+      await sandbox.delete();
+      sandbox = undefined;
+    } finally {
+      await sandbox?.delete().catch(() => {});
+      await daemon.stop();
+      await rm(tempRoot, { recursive: true, force: true });
+      restoreEnv();
+    }
+  },
+);

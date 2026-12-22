@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const ANSI_PATTERN = /\u001b\[[0-9;]*m/g;
 const DAEMON_READY_PATTERN =
   /guest-sandbox daemon listening http_addr=([^\s]+)/;
+const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
+const DAEMON_BINARY_NAME =
+  process.platform === "win32"
+    ? "guest-sandbox-daemon.exe"
+    : "guest-sandbox-daemon";
 
-let cachedDaemonBinary;
-let daemonBuilt = false;
+let cachedBuiltDaemonBinary;
 let daemonBuildPromise;
 
 export async function startDaemonWithFreePorts({
@@ -32,13 +37,27 @@ export async function startDaemonWithFreePorts({
   );
 }
 
+export function isCompatExplicitlyRequested(envName) {
+  return (
+    Boolean(process.env.GUEST_SANDBOX_DAEMON_BINARY) ||
+    process.env[envName] === "1" ||
+    process.env.npm_lifecycle_event === "test:compat"
+  );
+}
+
 export async function daemonCompatSkipReason(envName) {
-  if (process.env[envName] !== "1") {
-    return `set ${envName}=1 to run`;
+  // Never silently skip when compat tests are explicitly requested (e.g. CI or `pnpm test:compat`)
+  // or when an explicit daemon binary path is configured.
+  if (isCompatExplicitlyRequested(envName)) {
+    return false;
   }
-  if (process.env.GUEST_SANDBOX_DAEMON_BINARY) return false;
-  if (await commandExists("cargo")) return false;
-  return "requires cargo or GUEST_SANDBOX_DAEMON_BINARY";
+  // In plain `pnpm test`, run automatically whenever a prebuilt daemon binary already exists
+  // on disk without invoking `cargo` (which could trigger a cold compile or rustup download in
+  // pure-TypeScript CI jobs).
+  if (findPrebuiltDaemonBinary()) {
+    return false;
+  }
+  return "guest-sandbox-daemon not built; run 'cargo build -p guest-sandbox-daemon' or 'pnpm test:compat'";
 }
 
 export async function startDaemon({ tempRoot, env = {} }) {
@@ -48,7 +67,7 @@ export async function startDaemon({ tempRoot, env = {} }) {
     daemonBinary,
     ["--instance-dir", instanceDir, "--in-memory"],
     {
-      cwd: path.resolve(import.meta.dirname, "../../../.."),
+      cwd: REPO_ROOT,
       env: {
         ...process.env,
         ...env,
@@ -219,51 +238,171 @@ async function onceWithTimeout(emitter, event, timeoutMs) {
 
 async function daemonBinaryPath() {
   if (process.env.GUEST_SANDBOX_DAEMON_BINARY) {
-    return process.env.GUEST_SANDBOX_DAEMON_BINARY;
+    const explicit = process.env.GUEST_SANDBOX_DAEMON_BINARY;
+    if (!existsSync(explicit)) {
+      throw new Error(
+        `GUEST_SANDBOX_DAEMON_BINARY does not exist: ${explicit}`,
+      );
+    }
+    return explicit;
   }
-  if (cachedDaemonBinary) return cachedDaemonBinary;
-  await buildDaemonBinary();
-  const targetDir =
-    process.env.CARGO_TARGET_DIR ||
-    path.resolve(import.meta.dirname, "../../../../target");
-  cachedDaemonBinary = path.join(targetDir, "debug", "guest-sandbox-daemon");
-  return cachedDaemonBinary;
+
+  // When compat mode was explicitly requested without a pre-supplied binary,
+  // build via cargo so tests always run against freshly compiled Rust code.
+  if (
+    process.env.GUEST_SANDBOX_RUN_SDK_FACADE_COMPAT === "1" ||
+    process.env.npm_lifecycle_event === "test:compat"
+  ) {
+    return buildDaemonBinary();
+  }
+
+  const prebuilt = findPrebuiltDaemonBinary();
+  if (prebuilt) {
+    return prebuilt;
+  }
+  return buildDaemonBinary();
+}
+
+function findPrebuiltDaemonBinary() {
+  for (const targetDir of candidateCargoTargetDirs()) {
+    const candidate = path.join(targetDir, "debug", DAEMON_BINARY_NAME);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function candidateCargoTargetDirs() {
+  const dirs = [];
+  if (process.env.CARGO_TARGET_DIR) {
+    dirs.push(path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR));
+  }
+  for (const configPath of candidateCargoConfigPaths()) {
+    const configured = readCargoTargetDir(configPath);
+    if (configured) {
+      dirs.push(configured);
+    }
+  }
+  dirs.push(path.join(REPO_ROOT, "target"));
+  return [...new Set(dirs)];
+}
+
+function candidateCargoConfigPaths() {
+  const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo");
+  return [
+    path.join(REPO_ROOT, ".cargo", "config.toml"),
+    path.join(REPO_ROOT, ".cargo", "config"),
+    path.join(cargoHome, "config.toml"),
+    path.join(cargoHome, "config"),
+  ];
+}
+
+function readCargoTargetDir(configPath) {
+  if (!existsSync(configPath)) return undefined;
+  try {
+    const contents = readFileSync(configPath, "utf8");
+    let section = "";
+    let raw;
+    for (const line of contents.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const headerMatch = trimmed.match(/^\[([^\]]+)\]$/);
+      if (headerMatch) {
+        section = headerMatch[1].trim();
+        continue;
+      }
+      if (section === "build" || section === "") {
+        const keyPattern =
+          section === "build"
+            ? /^target-dir\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$/
+            : /^build\.target-dir\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$/;
+        const kvMatch = trimmed.match(keyPattern);
+        if (kvMatch) {
+          raw = kvMatch[1] ?? kvMatch[2];
+          break;
+        }
+      }
+    }
+    if (!raw) return undefined;
+    if (raw.startsWith("~/")) {
+      return path.join(os.homedir(), raw.slice(2));
+    }
+    return path.isAbsolute(raw)
+      ? raw
+      : path.resolve(path.dirname(configPath), "..", raw);
+  } catch {
+    return undefined;
+  }
 }
 
 async function buildDaemonBinary() {
-  if (daemonBuilt) return;
+  if (cachedBuiltDaemonBinary) return cachedBuiltDaemonBinary;
   if (!daemonBuildPromise) {
     daemonBuildPromise = new Promise((resolve, reject) => {
-      const child = spawn("cargo", ["build", "-p", "guest-sandbox-daemon"], {
-        cwd: path.resolve(import.meta.dirname, "../../../.."),
-        stdio: "inherit",
+      const child = spawn(
+        "cargo",
+        [
+          "build",
+          "-p",
+          "guest-sandbox-daemon",
+          "--message-format=json-render-diagnostics",
+        ],
+        {
+          cwd: REPO_ROOT,
+          stdio: ["ignore", "pipe", "inherit"],
+        },
+      );
+      let stdout = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
       });
       child.on("error", reject);
       child.on("exit", (code) => {
-        if (code === 0) {
-          daemonBuilt = true;
-          resolve();
-        } else {
+        if (code !== 0) {
           reject(
             new Error(
               `cargo build -p guest-sandbox-daemon exited with ${code}`,
             ),
           );
+          return;
         }
+        for (const line of stdout.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const message = JSON.parse(line);
+            if (
+              message?.reason === "compiler-artifact" &&
+              message?.target?.name === "guest-sandbox-daemon" &&
+              Array.isArray(message?.target?.kind) &&
+              message.target.kind.includes("bin") &&
+              typeof message?.executable === "string"
+            ) {
+              cachedBuiltDaemonBinary = message.executable;
+              resolve(message.executable);
+              return;
+            }
+          } catch {
+            // Ignore non-JSON lines if any.
+          }
+        }
+        const fallback = findPrebuiltDaemonBinary();
+        if (fallback) {
+          cachedBuiltDaemonBinary = fallback;
+          resolve(fallback);
+          return;
+        }
+        reject(
+          new Error(
+            "cargo build -p guest-sandbox-daemon succeeded but no executable path was reported",
+          ),
+        );
       });
     }).finally(() => {
       daemonBuildPromise = undefined;
     });
   }
-  await daemonBuildPromise;
-}
-
-async function commandExists(command) {
-  return new Promise((resolve) => {
-    const child = spawn(command, ["--version"], { stdio: "ignore" });
-    child.on("error", () => resolve(false));
-    child.on("exit", (code) => resolve(code === 0));
-  });
+  return daemonBuildPromise;
 }
 
 function isAddressInUseError(error) {
