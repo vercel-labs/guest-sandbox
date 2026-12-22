@@ -10,23 +10,24 @@ use std::sync::Arc;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
-use serde_json::{json, Map, Value};
-use time::format_description::well_known::Rfc3339;
+use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use zeroize::Zeroize as _;
 
 use crate::error::{ErrorCode, ScbError};
 use crate::parse::{
-    collect_capabilities, is_valid_identifier, is_valid_placeholder_prefix, is_valid_profile_id,
-    parse_resolved_grant, validate_placeholder,
+    check_placeholder_secret_distinctness, check_supported_capabilities, contains_ctl,
+    expect_object, is_valid_identifier, is_valid_placeholder_prefix, parse_grant_envelope,
+    reject_unknown_keys, require_non_empty_string, validate_authoring_batch_conflicts,
+    validate_intra_grant_conflicts, validate_placeholder, validate_profile_struct,
+    validate_secret_against_placements, AdmissionOptions, GrantSet,
 };
 use crate::proxy::ScbProxy;
 use crate::store::{Clock, SystemClock};
 use crate::types::{
-    GrantMode, Placeholder, PlacementKind, Profile, ResolvedBinding, ResolvedGrant, ResolvedSecret,
-    RuleAction, SecretValue, DEFAULT_PLACEHOLDER_PREFIX, HEADER_VALUE_MAX_LEN, SPEC_VERSION,
+    GrantMode, Placeholder, Profile, ResolvedBinding, ResolvedGrant, ResolvedSecret, SecretValue,
+    DEFAULT_PLACEHOLDER_PREFIX, HEADER_VALUE_MAX_LEN, SPEC_VERSION,
 };
 
 /// Secret input declared inside an [`AuthoringBinding`].
@@ -134,12 +135,12 @@ impl SecretResolverRegistry {
         grant: &AuthoringGrant,
         existing_placeholders: Option<&BTreeMap<String, Placeholder>>,
     ) -> Result<ResolvedGrant, ScbError> {
-        let effective_capabilities = validate_authoring_grant(grant)?;
-        let profile_prefix = grant
-            .profile
-            .placeholder_prefix
-            .as_deref()
-            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
+        let effective_capabilities = validate_authoring_grant(
+            grant,
+            AdmissionOptions {
+                allow_non_expiring: true,
+            },
+        )?;
 
         let mut effective_expiry = grant.expires_at;
         let mut resolved_bindings = BTreeMap::new();
@@ -154,7 +155,10 @@ impl SecretResolverRegistry {
                     format!("missing binding for credential '{}'", cred.id),
                 ));
             };
-            let expected_prefix = cred.placeholder_prefix.as_deref().unwrap_or(profile_prefix);
+            let expected_prefix = cred
+                .placeholder_prefix
+                .as_deref()
+                .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
 
             let (secret_val, source_exp) = self.resolve_secret_ref(&binding.secret).await?;
             effective_expiry = min_expiry(effective_expiry, source_exp);
@@ -167,14 +171,30 @@ impl SecretResolverRegistry {
                 expected_prefix,
             )?;
 
+            let resolved_secret = ResolvedSecret::Inline(secret_val);
+            validate_secret_against_placements(cred, &resolved_secret)?;
+
             resolved_bindings.insert(
                 cred.id.clone(),
                 ResolvedBinding {
                     placeholder,
-                    secret: ResolvedSecret::Inline(secret_val),
+                    secret: resolved_secret,
                 },
             );
         }
+
+        let placeholders: Vec<&str> = resolved_bindings
+            .values()
+            .filter_map(|b| b.placeholder.as_ref().map(Placeholder::as_str))
+            .collect();
+        let secrets: Vec<&str> = resolved_bindings
+            .values()
+            .map(|b| {
+                let ResolvedSecret::Inline(s) = &b.secret;
+                s.expose()
+            })
+            .collect();
+        check_placeholder_secret_distinctness(&placeholders, &secrets)?;
 
         Ok(ResolvedGrant {
             spec_version: grant.spec_version.clone(),
@@ -220,62 +240,28 @@ impl SecretResolverRegistry {
 
 fn validate_authoring_grant(
     grant: &AuthoringGrant,
+    options: AdmissionOptions,
 ) -> Result<Vec<crate::types::Capability>, ScbError> {
-    if grant.spec_version != SPEC_VERSION || grant.profile.spec_version != SPEC_VERSION {
+    if grant.spec_version != SPEC_VERSION {
         return Err(ScbError::new(
             ErrorCode::InvalidGrant,
             "unsupported spec_version in AuthoringGrant",
         ));
     }
-    if !is_valid_identifier(&grant.grant_id) || !is_valid_profile_id(&grant.profile.id) {
+    if !is_valid_identifier(&grant.grant_id) {
         return Err(ScbError::new(
             ErrorCode::InvalidGrant,
-            "invalid grant_id or profile.id",
+            format!("invalid grant_id '{}'", grant.grant_id),
         ));
     }
-    if let Some(pfx) = grant.profile.placeholder_prefix.as_deref() {
-        if !is_valid_placeholder_prefix(pfx) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("invalid profile placeholder_prefix '{pfx}'"),
-            ));
-        }
-    }
-    for cred in &grant.profile.credentials {
-        if !is_valid_identifier(&cred.id) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("invalid credential id '{}'", cred.id),
-            ));
-        }
-        if let Some(pfx) = cred.placeholder_prefix.as_deref() {
-            if !is_valid_placeholder_prefix(pfx) {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    format!("invalid credential placeholder_prefix '{pfx}'"),
-                ));
-            }
-        }
-    }
-    if grant.profile.credentials.is_empty() || grant.profile.endpoints.is_empty() {
+    if grant.expires_at.is_none() && !options.allow_non_expiring {
         return Err(ScbError::new(
             ErrorCode::InvalidGrant,
-            "AuthoringGrant profile must declare credentials and endpoints",
+            "grant.expires_at null requires allow_non_expiring admission policy",
         ));
     }
 
-    let effective_capabilities = collect_capabilities(&[], &grant.profile, grant.mode);
-    let missing: Vec<String> = effective_capabilities
-        .iter()
-        .filter(|cap| !cap.is_supported())
-        .map(|cap| cap.as_str().to_owned())
-        .collect();
-    if !missing.is_empty() {
-        return Err(ScbError::unsupported(
-            missing.clone(),
-            format!("missing required capabilities: {}", missing.join(", ")),
-        ));
-    }
+    validate_profile_struct(&grant.profile, grant.mode)?;
 
     let cred_ids: BTreeSet<&str> = grant
         .profile
@@ -291,6 +277,51 @@ fn validate_authoring_grant(
             ));
         }
     }
+
+    let mut seen_phs = BTreeSet::new();
+    let mut explicit_phs = Vec::new();
+    let mut inline_secrets = Vec::new();
+    for cred in &grant.profile.credentials {
+        let Some(binding) = grant.bindings.get(&cred.id) else {
+            if !cred.required {
+                continue;
+            }
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("missing binding for credential '{}'", cred.id),
+            ));
+        };
+        let expected_prefix = cred
+            .placeholder_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
+        if let Some(ph) = binding.placeholder.as_deref() {
+            if grant.mode == GrantMode::Inject {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "inject mode grant bindings cannot declare a placeholder",
+                ));
+            }
+            validate_placeholder(ph, expected_prefix)?;
+            if !seen_phs.insert(ph) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "duplicate placeholder within grant",
+                ));
+            }
+            explicit_phs.push(ph);
+        }
+        if let SecretRef::Inline(sec) = &binding.secret {
+            validate_secret_against_placements(cred, &ResolvedSecret::Inline(sec.clone()))?;
+            inline_secrets.push(sec.expose());
+        }
+    }
+    check_placeholder_secret_distinctness(&explicit_phs, &inline_secrets)?;
+
+    let effective_capabilities = check_supported_capabilities(&grant.profile, grant.mode)?;
+    validate_intra_grant_conflicts(&grant.grant_id, grant.mode, &grant.profile, |cid| {
+        grant.bindings.contains_key(cid)
+    })?;
 
     Ok(effective_capabilities)
 }
@@ -324,8 +355,8 @@ pub struct RenderedGuestFile {
     pub path: String,
     /// Rendered file content (never containing resolved secret material).
     pub content: String,
-    /// Optional POSIX octal mode string (e.g. `"0600"`).
-    pub mode: Option<String>,
+    /// Optional POSIX integer mode (`0..=511`, e.g. `384` for `0o600`).
+    pub mode: Option<u16>,
 }
 
 /// Secret-free guest environment variables and templated files derived from a [`ResolvedGrant`].
@@ -368,11 +399,18 @@ pub fn mint_placeholder(prefix: Option<&str>) -> Result<Placeholder, ScbError> {
 /// Renders `credentials[].env[]` and `credentials[].files[]` using ONLY each
 /// credential's [`Placeholder`], never inspecting or touching resolved secrets.
 ///
+/// For [`GrantMode::Inject`] grants, profile `env` and `files` templates are
+/// ignored per SCB v0.1 (`ADM-02`), returning an empty [`RenderedGuestEnv`].
+///
 /// # Errors
-/// Returns [`ErrorCode::InvalidGrant`] if a template requires placeholders on an
-/// [`GrantMode::Inject`] grant, if a binding is missing a placeholder, or if two
-/// credentials assign conflicting values to the same environment variable.
+/// Returns [`ErrorCode::InvalidGrant`] if a bound placeholder-mode credential is
+/// missing its placeholder, or [`ErrorCode::GrantConflict`] if two credentials
+/// assign conflicting values to the same environment variable.
 pub fn render_guest_artifacts(grant: &ResolvedGrant) -> Result<RenderedGuestEnv, ScbError> {
+    if grant.mode == GrantMode::Inject {
+        return Ok(RenderedGuestEnv::default());
+    }
+
     let mut rendered = RenderedGuestEnv::default();
 
     for cred in &grant.profile.credentials {
@@ -405,16 +443,15 @@ pub fn render_guest_artifacts(grant: &ResolvedGrant) -> Result<RenderedGuestEnv,
                 )
             })?;
 
-        for env_tmpl in &cred.env {
-            let val = match env_tmpl.template.as_deref() {
-                None => placeholder.to_owned(),
-                Some(tmpl) => tmpl.replace("{{placeholder}}", placeholder),
-            };
-            if let Some(prev) = rendered.env.insert(env_tmpl.name.clone(), val.clone()) {
-                if prev != val {
+        for env_name in &cred.env {
+            if let Some(prev) = rendered
+                .env
+                .insert(env_name.clone(), placeholder.to_owned())
+            {
+                if prev != placeholder {
                     return Err(ScbError::new(
-                        ErrorCode::InvalidGrant,
-                        format!("conflicting rendered env var '{}'", env_tmpl.name),
+                        ErrorCode::GrantConflict,
+                        format!("conflicting rendered env var '{env_name}'"),
                     ));
                 }
             }
@@ -424,7 +461,7 @@ pub fn render_guest_artifacts(grant: &ResolvedGrant) -> Result<RenderedGuestEnv,
             rendered.files.push(RenderedGuestFile {
                 path: file_tmpl.path.clone(),
                 content: file_tmpl.content.replace("{{placeholder}}", placeholder),
-                mode: file_tmpl.mode.clone(),
+                mode: file_tmpl.mode,
             });
         }
     }
@@ -432,153 +469,66 @@ pub fn render_guest_artifacts(grant: &ResolvedGrant) -> Result<RenderedGuestEnv,
     Ok(rendered)
 }
 
-/// Parses and validates a batch of SCB v0.1 Authoring Grants atomically.
-///
-/// Enforces the same schema, `spec_version == "0.1"`, `x-*`/`x_*` extension,
-/// capability support, `grant_id` uniqueness, and `inject` `(host, port)`
-/// conflict rules as [`crate::parse_resolved_grants`], while permitting
-/// `secret: { "kind": "ref", "uri": ... }` and optional `placeholder` in
-/// `placeholder` mode.
+/// Parses and validates a batch of SCB v0.1 Authoring Grants atomically using
+/// default [`AdmissionOptions`] (`allow_non_expiring: false`).
 ///
 /// # Errors
 /// Returns [`ScbError`] with [`ErrorCode::Unsupported`],
 /// [`ErrorCode::GrantConflict`], or [`ErrorCode::InvalidGrant`].
 pub fn parse_authoring_grants(raw_grants: &[Value]) -> Result<Vec<AuthoringGrant>, ScbError> {
+    parse_authoring_grants_with_options(raw_grants, AdmissionOptions::default())
+}
+
+/// Parses and validates a batch of SCB v0.1 Authoring Grants atomically with
+/// explicit [`AdmissionOptions`].
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`],
+/// [`ErrorCode::GrantConflict`], or [`ErrorCode::InvalidGrant`].
+pub fn parse_authoring_grants_with_options(
+    raw_grants: &[Value],
+    options: AdmissionOptions,
+) -> Result<Vec<AuthoringGrant>, ScbError> {
     let mut parsed = Vec::with_capacity(raw_grants.len());
-    let mut seen_grant_ids = BTreeSet::new();
-    let mut seen_placeholders = BTreeSet::new();
-    let mut inject_endpoints: Vec<Vec<crate::types::Endpoint>> = Vec::new();
-
     for raw in raw_grants {
-        let grant = parse_authoring_grant(raw)?;
-        if !seen_grant_ids.insert(grant.grant_id.clone()) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("duplicate grant_id '{}'", grant.grant_id),
-            ));
-        }
-
-        for binding in grant.bindings.values() {
-            if let Some(ph) = &binding.placeholder {
-                if !seen_placeholders.insert(ph.clone()) {
-                    return Err(ScbError::new(
-                        ErrorCode::InvalidGrant,
-                        "duplicate placeholder across bindings",
-                    ));
-                }
-            }
-        }
-
-        if grant.mode == GrantMode::Inject {
-            for existing in &inject_endpoints {
-                for ep_a in existing {
-                    for ep_b in &grant.profile.endpoints {
-                        if ep_a.overlaps(ep_b) {
-                            return Err(ScbError::new(
-                                ErrorCode::GrantConflict,
-                                format!(
-                                    "overlapping inject grants for '{}:{}' and '{}:{}'",
-                                    ep_a.host, ep_a.port, ep_b.host, ep_b.port
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            inject_endpoints.push(grant.profile.endpoints.clone());
-        }
-
-        parsed.push(grant);
+        parsed.push(parse_authoring_grant_with_options(raw, options)?);
     }
-
+    validate_authoring_batch_conflicts(&parsed)?;
     Ok(parsed)
 }
 
-/// Parses and validates a single SCB v0.1 Authoring Grant JSON value.
-///
-/// Supports both `secret: { "kind": "inline", "value": ... }` and
-/// `secret: { "kind": "ref", "uri": ... }`, optional `placeholder` in
-/// `placeholder` mode, and SCB `0.1` + `x-*`/`x_*` strictness matching
-/// [`crate::parse_resolved_grant`].
+/// Parses and validates a single SCB v0.1 Authoring Grant JSON value using
+/// default [`AdmissionOptions`] (`allow_non_expiring: false`).
 ///
 /// # Errors
-/// Returns [`ScbError`] with [`ErrorCode::Unsupported`] or
-/// [`ErrorCode::InvalidGrant`].
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
 pub fn parse_authoring_grant(raw: &Value) -> Result<AuthoringGrant, ScbError> {
-    let obj = expect_object_val(raw, "grant")?;
-    let synthetic = build_synthetic_resolved_grant(obj);
-    let resolved = parse_resolved_grant(&synthetic)?;
-
-    let bindings_val = obj
-        .get("bindings")
-        .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, "grant missing bindings"))?;
-    let bindings = parse_authoring_bindings(bindings_val, &resolved.profile, resolved.mode)?;
-
-    Ok(AuthoringGrant {
-        spec_version: resolved.spec_version,
-        grant_id: resolved.grant_id,
-        mode: resolved.mode,
-        expires_at: resolved.expires_at,
-        profile: resolved.profile,
-        bindings,
-    })
+    parse_authoring_grant_with_options(raw, AdmissionOptions::default())
 }
 
-fn build_synthetic_resolved_grant(obj: &Map<String, Value>) -> Value {
-    let mut synthetic = Map::new();
-    for (k, v) in obj {
-        if k != "bindings" {
-            synthetic.insert(k.clone(), v.clone());
-        }
-    }
-
-    let is_inject = obj.get("mode").and_then(Value::as_str) == Some("inject");
-    let mut dummy_bindings = Map::new();
-    if let Some(profile_obj) = obj.get("profile").and_then(Value::as_object) {
-        let profile_prefix = profile_obj
-            .get("placeholder_prefix")
-            .and_then(Value::as_str)
-            .filter(|pfx| is_valid_placeholder_prefix(pfx))
-            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
-
-        if let Some(creds) = profile_obj.get("credentials").and_then(Value::as_array) {
-            for cred in creds {
-                let Some(cred_obj) = cred.as_object() else {
-                    continue;
-                };
-                let Some(cred_id) = cred_obj.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if cred_id.is_empty() {
-                    continue;
-                }
-                if is_inject {
-                    dummy_bindings.insert(
-                        cred_id.to_owned(),
-                        json!({
-                            "secret": { "kind": "inline", "value": "dummy" }
-                        }),
-                    );
-                } else {
-                    let cred_prefix = cred_obj
-                        .get("placeholder_prefix")
-                        .and_then(Value::as_str)
-                        .filter(|pfx| is_valid_placeholder_prefix(pfx))
-                        .unwrap_or(profile_prefix);
-                    let dummy_ph = format!("{cred_prefix}aaaaaaaaaaaaaaaaaaaaaa");
-                    dummy_bindings.insert(
-                        cred_id.to_owned(),
-                        json!({
-                            "placeholder": dummy_ph,
-                            "secret": { "kind": "inline", "value": "dummy" }
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    synthetic.insert("bindings".to_owned(), Value::Object(dummy_bindings));
-    Value::Object(synthetic)
+/// Parses and validates a single SCB v0.1 Authoring Grant JSON value with
+/// explicit [`AdmissionOptions`].
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
+pub fn parse_authoring_grant_with_options(
+    raw: &Value,
+    options: AdmissionOptions,
+) -> Result<AuthoringGrant, ScbError> {
+    let env = parse_grant_envelope(raw, options)?;
+    let bindings = parse_authoring_bindings(env.bindings_val, &env.profile, env.mode)?;
+    let grant = AuthoringGrant {
+        spec_version: env.spec_version,
+        grant_id: env.grant_id,
+        mode: env.mode,
+        expires_at: env.expires_at,
+        profile: env.profile,
+        bindings,
+    };
+    validate_authoring_grant(&grant, options)?;
+    Ok(grant)
 }
 
 fn parse_authoring_bindings(
@@ -586,7 +536,7 @@ fn parse_authoring_bindings(
     profile: &Profile,
     mode: GrantMode,
 ) -> Result<BTreeMap<String, AuthoringBinding>, ScbError> {
-    let obj = expect_object_val(raw, "bindings")?;
+    let obj = expect_object(raw, "bindings")?;
     let cred_ids: BTreeSet<&str> = profile.credentials.iter().map(|c| c.id.as_str()).collect();
 
     for key in obj.keys() {
@@ -598,14 +548,12 @@ fn parse_authoring_bindings(
         }
     }
 
-    let profile_prefix = profile
-        .placeholder_prefix
-        .as_deref()
-        .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
-
     let mut out = BTreeMap::new();
     for cred in &profile.credentials {
-        let expected_prefix = cred.placeholder_prefix.as_deref().unwrap_or(profile_prefix);
+        let expected_prefix = cred
+            .placeholder_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
         let Some(entry) = obj.get(&cred.id) else {
             if !cred.required {
                 continue;
@@ -615,11 +563,11 @@ fn parse_authoring_bindings(
                 format!("missing binding for credential '{}'", cred.id),
             ));
         };
-        let b_obj = expect_object_val(entry, "binding")?;
-        reject_unknown_keys_val(b_obj, "binding", &["placeholder", "secret"])?;
+        let b_obj = expect_object(entry, "binding")?;
+        reject_unknown_keys(b_obj, "binding", &["placeholder", "secret"])?;
 
         let placeholder = match b_obj.get("placeholder") {
-            None | Some(Value::Null) => None,
+            None => None,
             Some(Value::String(s)) => {
                 if mode == GrantMode::Inject {
                     return Err(ScbError::new(
@@ -642,6 +590,9 @@ fn parse_authoring_bindings(
             .get("secret")
             .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, "binding missing secret"))?;
         let secret = parse_authoring_secret(secret_val)?;
+        if let SecretRef::Inline(sec) = &secret {
+            validate_secret_against_placements(cred, &ResolvedSecret::Inline(sec.clone()))?;
+        }
 
         out.insert(
             cred.id.clone(),
@@ -656,13 +607,13 @@ fn parse_authoring_bindings(
 }
 
 fn parse_authoring_secret(raw: &Value) -> Result<SecretRef, ScbError> {
-    let obj = expect_object_val(raw, "secret")?;
-    let kind = require_non_empty_string_val(obj, "kind", "secret")?;
+    let obj = expect_object(raw, "secret")?;
+    let kind = require_non_empty_string(obj, "kind", "secret")?;
     match kind.as_str() {
         "inline" => {
-            reject_unknown_keys_val(obj, "secret", &["kind", "value"])?;
-            let value = require_non_empty_string_val(obj, "value", "secret")?;
-            if value.len() > HEADER_VALUE_MAX_LEN || contains_ctl(&value) {
+            reject_unknown_keys(obj, "secret", &["kind", "value"])?;
+            let value = require_non_empty_string(obj, "value", "secret")?;
+            if value.len() > HEADER_VALUE_MAX_LEN || contains_ctl(&value) || value.contains('\0') {
                 return Err(ScbError::new(
                     ErrorCode::InvalidGrant,
                     "secret value contains control bytes or exceeds max header value size",
@@ -671,8 +622,8 @@ fn parse_authoring_secret(raw: &Value) -> Result<SecretRef, ScbError> {
             Ok(SecretRef::Inline(SecretValue::new(value)))
         }
         "ref" => {
-            reject_unknown_keys_val(obj, "secret", &["kind", "uri"])?;
-            let uri = require_non_empty_string_val(obj, "uri", "secret")?;
+            reject_unknown_keys(obj, "secret", &["kind", "uri"])?;
+            let uri = require_non_empty_string(obj, "uri", "secret")?;
             validate_secret_ref_uri(&uri)?;
             Ok(SecretRef::Ref { uri })
         }
@@ -706,66 +657,6 @@ fn validate_secret_ref_uri(uri: &str) -> Result<(), ScbError> {
         ));
     }
     Ok(())
-}
-
-fn expect_object_val<'a>(
-    val: &'a Value,
-    context: &str,
-) -> Result<&'a Map<String, Value>, ScbError> {
-    val.as_object()
-        .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, format!("{context} must be object")))
-}
-
-fn reject_unknown_keys_val(
-    obj: &Map<String, Value>,
-    context: &str,
-    allowed: &[&str],
-) -> Result<(), ScbError> {
-    for key in obj.keys() {
-        if key.starts_with("x-") || key.starts_with("x_") {
-            continue;
-        }
-        if !allowed.contains(&key.as_str()) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("unexpected field '{key}' in {context}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn require_non_empty_string_val(
-    obj: &Map<String, Value>,
-    field: &str,
-    context: &str,
-) -> Result<String, ScbError> {
-    let val = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
-        ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("{context}.{field} must be string"),
-        )
-    })?;
-    if val.is_empty() {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("{context}.{field} must not be empty"),
-        ));
-    }
-    Ok(val.to_owned())
-}
-
-const fn contains_ctl(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 || b == 0x7f {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Configuration for [`GrantRefreshManager`].
@@ -816,27 +707,27 @@ pub struct RefreshReport {
     pub failed_grant_ids: Vec<String>,
 }
 
-/// Output of [`GrantRefreshManager::prepare_grants`], holding resolved grants
+/// Output of [`GrantRefreshManager::prepare_grants`], holding an admitted [`GrantSet`]
 /// ready to inspect/render before committing into [`ScbProxy`].
 #[derive(Clone)]
 pub struct PreparedGrants {
-    resolved: Vec<ResolvedGrant>,
+    admitted: GrantSet,
     entries: Vec<(String, TrackedGrant)>,
 }
 
 impl fmt::Debug for PreparedGrants {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedGrants")
-            .field("count", &self.resolved.len())
+            .field("count", &self.admitted.len())
             .finish_non_exhaustive()
     }
 }
 
 impl PreparedGrants {
-    /// Returns the resolved grants in this prepared batch.
+    /// Returns the admitted resolved grants in this prepared batch.
     #[must_use]
     pub fn resolved(&self) -> &[ResolvedGrant] {
-        &self.resolved
+        self.admitted.grants()
     }
 }
 
@@ -880,7 +771,7 @@ impl Drop for TaskGuard {
 
 /// Background Tokio task manager refreshing `ref`-backed [`AuthoringGrant`]s
 /// ahead of `expires_at` while preserving existing placeholders via
-/// [`SecretResolverRegistry::resolve_grant`] and [`ScbProxy::set_grants_json`].
+/// [`SecretResolverRegistry::resolve_grant`] and [`ScbProxy::merge_refreshed_grants`].
 #[derive(Clone)]
 pub struct GrantRefreshManager {
     inner: Arc<RefreshInner>,
@@ -968,7 +859,8 @@ impl GrantRefreshManager {
         &self,
         raw_grants: &[Value],
     ) -> Result<Vec<ResolvedGrant>, ScbError> {
-        let grants = parse_authoring_grants(raw_grants)?;
+        let options = self.inner.proxy.store().admission_options();
+        let grants = parse_authoring_grants_with_options(raw_grants, options)?;
         self.set_grants(grants).await
     }
 
@@ -986,9 +878,9 @@ impl GrantRefreshManager {
             .await
     }
 
-    /// Resolves `grants` and prepares a batch (preserving existing placeholders
-    /// for matching `grant_id`s) outside the manager state lock so callers can
-    /// render and materialize guest artifacts before committing to [`ScbProxy`].
+    /// Resolves `grants` and prepares an admitted [`GrantSet`] (preserving existing
+    /// placeholders for matching `grant_id`s) outside the manager state lock so
+    /// callers can render and materialize guest artifacts before committing to [`ScbProxy`].
     ///
     /// # Errors
     /// Returns [`ScbError`] on validation, conflict, or secret resolution failure.
@@ -996,7 +888,11 @@ impl GrantRefreshManager {
         &self,
         grants: Vec<AuthoringGrant>,
     ) -> Result<PreparedGrants, ScbError> {
-        validate_authoring_batch(&grants)?;
+        let options = self.inner.proxy.store().admission_options();
+        for grant in &grants {
+            validate_authoring_grant(grant, options)?;
+        }
+        validate_authoring_batch_conflicts(&grants)?;
 
         let prev_placeholders_by_grant: BTreeMap<String, BTreeMap<String, Placeholder>> = {
             let state = self.inner.state.lock().await;
@@ -1009,7 +905,6 @@ impl GrantRefreshManager {
 
         let mut entries = Vec::with_capacity(grants.len());
         let mut resolved_list = Vec::with_capacity(grants.len());
-        let mut seen_placeholders = BTreeSet::new();
         let now = self.inner.config.clock.now();
 
         for authoring in grants {
@@ -1032,17 +927,6 @@ impl GrantRefreshManager {
                 .registry
                 .resolve_grant(&authoring, prev_phs.as_ref())
                 .await?;
-
-            for binding in resolved.bindings.values() {
-                if let Some(ph) = &binding.placeholder {
-                    if !seen_placeholders.insert(ph.as_str().to_owned()) {
-                        return Err(ScbError::new(
-                            ErrorCode::InvalidGrant,
-                            "duplicate placeholder across resolved bindings",
-                        ));
-                    }
-                }
-            }
 
             let placeholders = extract_placeholders(&resolved);
             let has_ref_binding = authoring
@@ -1071,14 +955,14 @@ impl GrantRefreshManager {
             ));
         }
 
-        Ok(PreparedGrants {
-            resolved: resolved_list,
-            entries,
-        })
+        let admitted = GrantSet::admit(resolved_list, options)?;
+
+        Ok(PreparedGrants { admitted, entries })
     }
 
-    /// Commits a previously prepared batch atomically into [`ScbProxy`] and updates
-    /// background refresh tracking only after proxy commit succeeds.
+    /// Commits a previously prepared admitted [`GrantSet`] atomically into [`ScbProxy`]
+    /// using Owner Replace semantics (§7.2) and updates background refresh tracking
+    /// only after proxy commit succeeds.
     ///
     /// # Errors
     /// Returns [`ScbError`] if committing into [`ScbProxy`] fails (leaving prior
@@ -1087,7 +971,6 @@ impl GrantRefreshManager {
         &self,
         prepared: PreparedGrants,
     ) -> Result<Vec<ResolvedGrant>, ScbError> {
-        let json_payload = ZeroizingJsonGrants::from_resolved(&prepared.resolved)?;
         let mut state = self.inner.state.lock().await;
         if state.shut_down {
             return Err(ScbError::new(
@@ -1095,10 +978,11 @@ impl GrantRefreshManager {
                 "grant refresh manager has shut down",
             ));
         }
+        let resolved_out = prepared.admitted.grants().to_vec();
         let installed_revisions = self
             .inner
             .proxy
-            .set_grants_json_with_revisions(json_payload.as_slice())
+            .replace_grants_with_revisions(prepared.admitted)
             .await?;
 
         let mut next_entries = BTreeMap::new();
@@ -1111,7 +995,7 @@ impl GrantRefreshManager {
         state.grants = next_entries;
         drop(state);
         self.inner.wakeup.notify_one();
-        Ok(prepared.resolved)
+        Ok(resolved_out)
     }
 
     /// Resolves `grants`, runs `before_commit` on the resolved batch before
@@ -1360,60 +1244,6 @@ fn prune_externally_modified(proxy: &ScbProxy, state: &mut RefreshState) {
         .retain(|id, entry| live_revisions.get(id) == Some(&entry.store_revision));
 }
 
-fn validate_authoring_batch(grants: &[AuthoringGrant]) -> Result<(), ScbError> {
-    let mut seen_ids = BTreeSet::new();
-    let mut seen_env_vars: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-    let mut inject_endpoints: Vec<&[crate::types::Endpoint]> = Vec::new();
-    for grant in grants {
-        validate_authoring_grant(grant)?;
-        if !seen_ids.insert(grant.grant_id.as_str()) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("duplicate grant_id '{}'", grant.grant_id),
-            ));
-        }
-        for cred in &grant.profile.credentials {
-            for env_tmpl in &cred.env {
-                if let Some(&(prev_grant, prev_cred)) = seen_env_vars.get(env_tmpl.name.as_str()) {
-                    if prev_grant != grant.grant_id.as_str() || prev_cred != cred.id.as_str() {
-                        return Err(ScbError::new(
-                            ErrorCode::GrantConflict,
-                            format!(
-                                "conflicting credential env var '{}' across grants/credentials",
-                                env_tmpl.name
-                            ),
-                        ));
-                    }
-                } else {
-                    seen_env_vars.insert(
-                        env_tmpl.name.as_str(),
-                        (grant.grant_id.as_str(), cred.id.as_str()),
-                    );
-                }
-            }
-        }
-        if grant.mode == GrantMode::Inject {
-            for existing in &inject_endpoints {
-                for ep_a in *existing {
-                    for ep_b in &grant.profile.endpoints {
-                        if ep_a.overlaps(ep_b) {
-                            return Err(ScbError::new(
-                                ErrorCode::GrantConflict,
-                                format!(
-                                    "overlapping inject grants for '{}:{}' and '{}:{}'",
-                                    ep_a.host, ep_a.port, ep_b.host, ep_b.port
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            inject_endpoints.push(&grant.profile.endpoints);
-        }
-    }
-    Ok(())
-}
-
 fn extract_placeholders(grant: &ResolvedGrant) -> BTreeMap<String, Placeholder> {
     grant
         .bindings
@@ -1435,6 +1265,11 @@ fn compute_initial_refresh_at(
     if !has_ref_binding {
         return None;
     }
+    let periodic_due = config
+        .periodic_refresh_interval
+        .and_then(|d| time::Duration::try_from(d).ok())
+        .filter(|d| *d > time::Duration::ZERO)
+        .map(|d| now + d);
     match effective_expires_at {
         Some(exp) => {
             let ttl = exp - now;
@@ -1446,13 +1281,13 @@ fn compute_initial_refresh_at(
             } else {
                 config.refresh_lead_time.min(ttl / 2)
             };
-            Some(exp - lead)
+            let lead_due = exp - lead;
+            match periodic_due {
+                Some(p) if p < exp => Some(lead_due.min(p)),
+                _ => Some(lead_due),
+            }
         }
-        None => config
-            .periodic_refresh_interval
-            .and_then(|d| time::Duration::try_from(d).ok())
-            .filter(|d| *d > time::Duration::ZERO)
-            .map(|d| now + d),
+        None => periodic_due,
     }
 }
 
@@ -1462,6 +1297,11 @@ fn compute_next_refresh_after_success(
     new_exp: Option<OffsetDateTime>,
     config: &GrantRefreshConfig,
 ) -> Option<OffsetDateTime> {
+    let periodic_due = config
+        .periodic_refresh_interval
+        .and_then(|d| time::Duration::try_from(d).ok())
+        .filter(|d| *d > time::Duration::ZERO)
+        .map(|d| now + d);
     match new_exp {
         Some(exp) => {
             let ttl = exp - now;
@@ -1475,28 +1315,16 @@ fn compute_next_refresh_after_success(
                 } else {
                     config.refresh_lead_time.min(ttl / 2)
                 };
-                Some(exp - lead)
-            } else if let Some(periodic) = config
-                .periodic_refresh_interval
-                .and_then(|d| time::Duration::try_from(d).ok())
-                .filter(|d| *d > time::Duration::ZERO)
-            {
-                let candidate = now + periodic;
-                if candidate < exp {
-                    Some(candidate)
-                } else {
-                    None
+                let lead_due = exp - lead;
+                match periodic_due {
+                    Some(p) if p < exp => Some(lead_due.min(p)),
+                    _ => Some(lead_due),
                 }
             } else {
-                // Hard expiry did not extend and we already refreshed in the lead window.
-                None
+                periodic_due.filter(|p| *p < exp)
             }
         }
-        None => config
-            .periodic_refresh_interval
-            .and_then(|d| time::Duration::try_from(d).ok())
-            .filter(|d| *d > time::Duration::ZERO)
-            .map(|d| now + d),
+        None => periodic_due,
     }
 }
 
@@ -1515,291 +1343,6 @@ fn compute_retry_deadline(
         Some(exp) if candidate >= exp => None,
         _ => Some(candidate),
     }
-}
-
-struct ZeroizingJsonGrants(Vec<Value>);
-
-impl ZeroizingJsonGrants {
-    fn from_resolved(grants: &[ResolvedGrant]) -> Result<Self, ScbError> {
-        let mut values = Vec::with_capacity(grants.len());
-        for grant in grants {
-            values.push(resolved_grant_to_json(grant)?);
-        }
-        Ok(Self(values))
-    }
-
-    fn as_slice(&self) -> &[Value] {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingJsonGrants {
-    fn drop(&mut self) {
-        for val in &mut self.0 {
-            zeroize_json_value(val);
-        }
-    }
-}
-
-fn zeroize_json_value(val: &mut Value) {
-    match val {
-        Value::String(s) => s.zeroize(),
-        Value::Array(arr) => {
-            for item in arr {
-                zeroize_json_value(item);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                zeroize_json_value(v);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn resolved_grant_to_json(grant: &ResolvedGrant) -> Result<Value, ScbError> {
-    let expires_at = match grant.expires_at {
-        Some(ts) => Value::String(ts.format(&Rfc3339).map_err(|err| {
-            ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("failed to format grant expires_at: {err}"),
-            )
-        })?),
-        None => Value::Null,
-    };
-
-    let mut root = Map::new();
-    root.insert(
-        "spec_version".to_owned(),
-        Value::String(grant.spec_version.clone()),
-    );
-    root.insert("grant_id".to_owned(), Value::String(grant.grant_id.clone()));
-    root.insert(
-        "mode".to_owned(),
-        Value::String(
-            match grant.mode {
-                GrantMode::Placeholder => "placeholder",
-                GrantMode::Inject => "inject",
-            }
-            .to_owned(),
-        ),
-    );
-    root.insert("expires_at".to_owned(), expires_at);
-    if !grant.effective_capabilities.is_empty() {
-        root.insert(
-            "required_capabilities".to_owned(),
-            Value::Array(
-                grant
-                    .effective_capabilities
-                    .iter()
-                    .map(|c| Value::String(c.as_str().to_owned()))
-                    .collect(),
-            ),
-        );
-    }
-    root.insert("profile".to_owned(), profile_to_json(&grant.profile));
-    root.insert("bindings".to_owned(), bindings_to_json(&grant.bindings));
-    Ok(Value::Object(root))
-}
-
-fn profile_to_json(profile: &Profile) -> Value {
-    let creds_json: Vec<Value> = profile.credentials.iter().map(credential_to_json).collect();
-    let endpoints_json: Vec<Value> = profile.endpoints.iter().map(endpoint_to_json).collect();
-
-    let mut profile_obj = Map::new();
-    profile_obj.insert(
-        "spec_version".to_owned(),
-        Value::String(profile.spec_version.clone()),
-    );
-    profile_obj.insert("id".to_owned(), Value::String(profile.id.clone()));
-    if let Some(pfx) = &profile.placeholder_prefix {
-        profile_obj.insert("placeholder_prefix".to_owned(), Value::String(pfx.clone()));
-    }
-    if !profile.required_capabilities.is_empty() {
-        profile_obj.insert(
-            "required_capabilities".to_owned(),
-            Value::Array(
-                profile
-                    .required_capabilities
-                    .iter()
-                    .map(|c| Value::String(c.as_str().to_owned()))
-                    .collect(),
-            ),
-        );
-    }
-    profile_obj.insert("credentials".to_owned(), Value::Array(creds_json));
-    profile_obj.insert("endpoints".to_owned(), Value::Array(endpoints_json));
-    Value::Object(profile_obj)
-}
-
-fn credential_to_json(cred: &crate::types::CredentialDef) -> Value {
-    let placements_json: Vec<Value> = cred.placements.iter().map(placement_to_json).collect();
-    let mut cred_obj = Map::new();
-    cred_obj.insert("id".to_owned(), Value::String(cred.id.clone()));
-    if !cred.required {
-        cred_obj.insert("required".to_owned(), Value::Bool(false));
-    }
-    if let Some(pfx) = &cred.placeholder_prefix {
-        cred_obj.insert("placeholder_prefix".to_owned(), Value::String(pfx.clone()));
-    }
-    cred_obj.insert("placements".to_owned(), Value::Array(placements_json));
-    if !cred.env.is_empty() {
-        let env_json: Vec<Value> = cred
-            .env
-            .iter()
-            .map(|e| {
-                let mut m = Map::new();
-                m.insert("name".to_owned(), Value::String(e.name.clone()));
-                if let Some(t) = &e.template {
-                    m.insert("template".to_owned(), Value::String(t.clone()));
-                }
-                Value::Object(m)
-            })
-            .collect();
-        cred_obj.insert("env".to_owned(), Value::Array(env_json));
-    }
-    if !cred.files.is_empty() {
-        let files_json: Vec<Value> = cred
-            .files
-            .iter()
-            .map(|f| {
-                let mut m = Map::new();
-                m.insert("path".to_owned(), Value::String(f.path.clone()));
-                m.insert("content".to_owned(), Value::String(f.content.clone()));
-                if let Some(mode) = &f.mode {
-                    m.insert("mode".to_owned(), Value::String(mode.clone()));
-                }
-                Value::Object(m)
-            })
-            .collect();
-        cred_obj.insert("files".to_owned(), Value::Array(files_json));
-    }
-    Value::Object(cred_obj)
-}
-
-fn placement_to_json(p: &crate::types::Placement) -> Value {
-    let mut p_obj = Map::new();
-    match p.kind {
-        PlacementKind::Authorization => {
-            p_obj.insert("kind".to_owned(), Value::String("authorization".to_owned()));
-            if let Some(scheme) = &p.scheme {
-                p_obj.insert("scheme".to_owned(), Value::String(scheme.clone()));
-            }
-        }
-        PlacementKind::AuthorizationBasicPassword => {
-            p_obj.insert(
-                "kind".to_owned(),
-                Value::String("authorization_basic_password".to_owned()),
-            );
-        }
-        PlacementKind::AuthorizationBasicUsername => {
-            p_obj.insert(
-                "kind".to_owned(),
-                Value::String("authorization_basic_username".to_owned()),
-            );
-        }
-        PlacementKind::Header => {
-            p_obj.insert("kind".to_owned(), Value::String("header".to_owned()));
-            if let Some(name) = &p.name {
-                p_obj.insert("name".to_owned(), Value::String(name.clone()));
-            }
-            if let Some(prefix) = &p.prefix {
-                p_obj.insert("prefix".to_owned(), Value::String(prefix.clone()));
-            }
-        }
-        PlacementKind::Query => {
-            p_obj.insert("kind".to_owned(), Value::String("query".to_owned()));
-            if let Some(param) = &p.param {
-                p_obj.insert("param".to_owned(), Value::String(param.clone()));
-            }
-        }
-        PlacementKind::PathTemplate => {
-            p_obj.insert("kind".to_owned(), Value::String("path_template".to_owned()));
-            if let Some(pattern) = &p.pattern {
-                p_obj.insert("pattern".to_owned(), Value::String(pattern.clone()));
-            }
-        }
-        PlacementKind::AwsSigV4 => {
-            p_obj.insert("kind".to_owned(), Value::String("aws_sigv4".to_owned()));
-            if let Some(service) = &p.service {
-                p_obj.insert("service".to_owned(), Value::String(service.clone()));
-            }
-            if let Some(region) = &p.region {
-                p_obj.insert("region".to_owned(), Value::String(region.clone()));
-            }
-        }
-    }
-    Value::Object(p_obj)
-}
-
-fn endpoint_to_json(ep: &crate::types::Endpoint) -> Value {
-    let mut ep_obj = Map::new();
-    ep_obj.insert("host".to_owned(), Value::String(ep.host.clone()));
-    ep_obj.insert("port".to_owned(), Value::from(ep.port));
-    if let Some(creds) = &ep.credentials {
-        ep_obj.insert(
-            "credentials".to_owned(),
-            Value::Array(creds.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    if !ep.rules.is_empty() {
-        let rules_json: Vec<Value> = ep
-            .rules
-            .iter()
-            .map(|r| {
-                let mut rule_obj = Map::new();
-                rule_obj.insert(
-                    "action".to_owned(),
-                    Value::String(
-                        match r.action {
-                            RuleAction::Allow => "allow",
-                            RuleAction::Deny => "deny",
-                        }
-                        .to_owned(),
-                    ),
-                );
-                if let Some(methods) = &r.methods {
-                    rule_obj.insert(
-                        "methods".to_owned(),
-                        Value::Array(methods.iter().cloned().map(Value::String).collect()),
-                    );
-                }
-                rule_obj.insert(
-                    "paths".to_owned(),
-                    Value::Array(r.paths.iter().cloned().map(Value::String).collect()),
-                );
-                Value::Object(rule_obj)
-            })
-            .collect();
-        ep_obj.insert("rules".to_owned(), Value::Array(rules_json));
-    }
-    Value::Object(ep_obj)
-}
-
-fn bindings_to_json(bindings: &BTreeMap<String, ResolvedBinding>) -> Value {
-    let mut bindings_obj = Map::new();
-    for (cred_id, binding) in bindings {
-        let mut b_obj = Map::new();
-        if let Some(ph) = &binding.placeholder {
-            b_obj.insert(
-                "placeholder".to_owned(),
-                Value::String(ph.as_str().to_owned()),
-            );
-        }
-        let secret_val = match &binding.secret {
-            ResolvedSecret::Inline(s) => s.expose(),
-        };
-        b_obj.insert(
-            "secret".to_owned(),
-            json!({
-                "kind": "inline",
-                "value": secret_val,
-            }),
-        );
-        bindings_obj.insert(cred_id.clone(), Value::Object(b_obj));
-    }
-    Value::Object(bindings_obj)
 }
 
 fn validate_resolved_secret_value(secret: &SecretValue) -> Result<(), ScbError> {
@@ -1823,11 +1366,10 @@ fn min_expiry(a: Option<OffsetDateTime>, b: Option<OffsetDateTime>) -> Option<Of
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use time::format_description::well_known::Rfc3339;
 
-    use crate::types::{
-        Capability, CredentialDef, Endpoint, EnvTemplate, FileTemplate, Placement, PlacementKind,
-    };
+    use crate::types::{CredentialDef, Endpoint, FileTemplate, Placement, PlacementKind};
 
     use super::*;
 
@@ -1878,8 +1420,6 @@ mod tests {
         let profile = Profile {
             spec_version: SPEC_VERSION.to_owned(),
             id: "npm".to_owned(),
-            placeholder_prefix: None,
-            required_capabilities: vec![Capability::Core],
             credentials: vec![CredentialDef {
                 id: "token".to_owned(),
                 required: true,
@@ -1894,14 +1434,11 @@ mod tests {
                     service: None,
                     region: None,
                 }],
-                env: vec![EnvTemplate {
-                    name: "NPM_TOKEN".to_owned(),
-                    template: None,
-                }],
+                env: vec!["NPM_TOKEN".to_owned()],
                 files: vec![FileTemplate {
                     path: "/root/.npmrc".to_owned(),
                     content: "//registry.npmjs.org/:_authToken={{placeholder}}\n".to_owned(),
-                    mode: Some("0600".to_owned()),
+                    mode: Some(0o600),
                 }],
             }],
             endpoints: vec![Endpoint {
@@ -1952,6 +1489,7 @@ mod tests {
         let rendered = render_guest_artifacts(&rotated).unwrap();
         assert_eq!(rendered.env["NPM_TOKEN"], first_ph.as_str());
         assert_eq!(rendered.files.len(), 1);
+        assert_eq!(rendered.files[0].mode, Some(0o600));
         assert!(rendered.files[0].content.contains(first_ph.as_str()));
         assert!(!rendered.files[0].content.contains("super-secret-ghp-123"));
         assert!(!rendered.env["NPM_TOKEN"].contains("super-secret-ghp-123"));
@@ -1968,11 +1506,11 @@ mod tests {
             "profile": {
                 "spec_version": "0.1",
                 "id": "multi",
-                "placeholder_prefix": "multi_scb_",
-                "x_tag": "ci",
+                "x-tag": "ci",
                 "credentials": [
                     {
                         "id": "inline_tok",
+                        "placeholder_prefix": "multi_scb_",
                         "placements": [{ "kind": "authorization", "scheme": "bearer" }]
                     },
                     {
@@ -1982,14 +1520,14 @@ mod tests {
                             { "kind": "header", "name": "x-api-key", "prefix": "Key " },
                             { "kind": "query", "param": "token" }
                         ],
-                        "env": [{ "name": "API_KEY", "template": "token={{placeholder}}" }],
-                        "files": [{ "path": "/etc/key", "content": "{{placeholder}}", "mode": "0600" }]
+                        "env": ["API_KEY"],
+                        "files": [{ "path": "/etc/key", "content": "{{placeholder}}", "mode": 384 }]
                     }
                 ],
                 "endpoints": [{
                     "host": "api.example.test",
                     "port": 443,
-                    "rules": [{ "action": "allow", "methods": ["get"], "paths": ["/v1/**"] }]
+                    "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] }]
                 }]
             },
             "bindings": {
@@ -2018,47 +1556,43 @@ mod tests {
             }
         );
 
-        // Round-trip via SecretResolverRegistry + resolved_grant_to_json -> parse_resolved_grant.
-        let resolved_inline = ResolvedGrant {
-            spec_version: grant.spec_version.clone(),
-            grant_id: grant.grant_id.clone(),
-            mode: grant.mode,
-            expires_at: grant.expires_at,
-            profile: grant.profile.clone(),
-            bindings: BTreeMap::from([
-                (
-                    "inline_tok".to_owned(),
-                    ResolvedBinding {
-                        placeholder: Some(Placeholder::from_validated(
-                            "multi_scb_aaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                        )),
-                        secret: ResolvedSecret::Inline(SecretValue::new(
-                            "inline-secret-1".to_owned(),
-                        )),
-                    },
-                ),
-                (
-                    "ref_key".to_owned(),
-                    ResolvedBinding {
-                        placeholder: Some(Placeholder::from_validated(
-                            "ref_scb_bbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-                        )),
-                        secret: ResolvedSecret::Inline(SecretValue::new("ref-secret-2".to_owned())),
-                    },
-                ),
-            ]),
-            effective_capabilities: collect_capabilities(&[], &grant.profile, grant.mode),
-        };
-        let mut json_guard =
-            ZeroizingJsonGrants::from_resolved(std::slice::from_ref(&resolved_inline)).unwrap();
-        let reparsed = parse_resolved_grant(&json_guard.as_slice()[0]).unwrap();
-        assert_eq!(reparsed, resolved_inline);
-        // Zeroize drops strings cleanly.
-        zeroize_json_value(&mut json_guard.0[0]);
-        assert_ne!(
-            json_guard.0[0]["bindings"]["inline_tok"]["secret"]["value"].as_str(),
-            Some("inline-secret-1")
-        );
+        let admitted = GrantSet::admit(
+            vec![ResolvedGrant {
+                spec_version: grant.spec_version.clone(),
+                grant_id: grant.grant_id.clone(),
+                mode: grant.mode,
+                expires_at: grant.expires_at,
+                profile: grant.profile.clone(),
+                bindings: BTreeMap::from([
+                    (
+                        "inline_tok".to_owned(),
+                        ResolvedBinding {
+                            placeholder: Some(Placeholder::from_validated(
+                                "multi_scb_aaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                            )),
+                            secret: ResolvedSecret::Inline(SecretValue::new(
+                                "inline-secret-1".to_owned(),
+                            )),
+                        },
+                    ),
+                    (
+                        "ref_key".to_owned(),
+                        ResolvedBinding {
+                            placeholder: Some(Placeholder::from_validated(
+                                "ref_scb_bbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                            )),
+                            secret: ResolvedSecret::Inline(SecretValue::new(
+                                "ref-secret-2".to_owned(),
+                            )),
+                        },
+                    ),
+                ]),
+                effective_capabilities: Vec::new(),
+            }],
+            AdmissionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(admitted.len(), 1);
     }
 
     #[test]
@@ -2067,7 +1601,7 @@ mod tests {
             "spec_version": "0.1",
             "grant_id": "gr-bad",
             "mode": "placeholder",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "profile": {
                 "spec_version": "0.1",
                 "id": "p",
@@ -2080,7 +1614,6 @@ mod tests {
         });
         assert!(parse_authoring_grant(&base).is_ok());
 
-        // Unknown non-x field on binding
         let mut bad_binding = base.clone();
         bad_binding["bindings"]["t"]["extra"] = json!(1);
         assert_eq!(
@@ -2088,7 +1621,6 @@ mod tests {
             ErrorCode::InvalidGrant
         );
 
-        // Unknown non-x field on secret
         let mut bad_secret = base.clone();
         bad_secret["bindings"]["t"]["secret"]["extra"] = json!(1);
         assert_eq!(
@@ -2096,7 +1628,6 @@ mod tests {
             ErrorCode::InvalidGrant
         );
 
-        // Invalid ref URI (no scheme)
         let mut bad_uri = base.clone();
         bad_uri["bindings"]["t"]["secret"] = json!({ "kind": "ref", "uri": "TOKEN" });
         assert_eq!(
@@ -2104,14 +1635,12 @@ mod tests {
             ErrorCode::InvalidGrant
         );
 
-        // Control bytes in inline secret
         let mut bad_ctl = base.clone();
         bad_ctl["bindings"]["t"]["secret"] = json!({ "kind": "inline", "value": "bad\nval" });
         let ctl_err = parse_authoring_grant(&bad_ctl).unwrap_err();
         assert_eq!(ctl_err.code, ErrorCode::InvalidGrant);
         assert!(!ctl_err.message.contains("bad\nval"));
 
-        // Wrong placeholder prefix
         let mut bad_ph = base.clone();
         bad_ph["bindings"]["t"]["placeholder"] = json!("wrong_aaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(
@@ -2119,7 +1648,6 @@ mod tests {
             ErrorCode::InvalidGrant
         );
 
-        // Unsupported capability
         base["profile"]["credentials"][0]["placements"] =
             json!([{ "kind": "aws_sigv4", "service": "s3", "region": "us-east-1" }]);
         let unsup = parse_authoring_grant(&base).unwrap_err();
@@ -2132,7 +1660,7 @@ mod tests {
         let g1 = json!({
             "spec_version": "0.1",
             "grant_id": "dup-id",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -2150,7 +1678,7 @@ mod tests {
         let g2 = json!({
             "spec_version": "0.1",
             "grant_id": "dup-id",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -2167,14 +1695,14 @@ mod tests {
         });
         assert_eq!(
             parse_authoring_grants(&[g1.clone(), g2]).unwrap_err().code,
-            ErrorCode::InvalidGrant
+            ErrorCode::GrantConflict
         );
 
         let mut g3 = g1.clone();
         g3["grant_id"] = json!("other-id");
         assert_eq!(
             parse_authoring_grants(&[g1, g3]).unwrap_err().code,
-            ErrorCode::InvalidGrant
+            ErrorCode::GrantConflict
         );
     }
 

@@ -18,9 +18,10 @@ use guest_sandbox_core::{
     SandboxStatus, SessionId, WriteFilesRequest,
 };
 use guest_sandbox_scb::{
-    parse_authoring_grants, render_guest_artifacts, AuthoringGrant, EnvSecretSource, ErrorCode,
-    GrantMode, GrantRefreshConfig, GrantRefreshManager, GrantSummary, OnePasswordSecretSource,
-    RenderedGuestFile, ResolvedGrant, ScbError, ScbProxy, SecretResolverRegistry,
+    parse_authoring_grants_with_options, render_guest_artifacts, AdmissionOptions, AuthoringGrant,
+    EnvSecretSource, ErrorCode, GrantMode, GrantRefreshConfig, GrantRefreshManager, GrantSummary,
+    OnePasswordSecretSource, RenderedGuestFile, ResolvedGrant, ScbError, ScbProxy,
+    SecretResolverRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -96,6 +97,7 @@ pub(crate) struct ScbRegistry {
     inner: Arc<AsyncMutex<BTreeMap<SessionId, ScbSandboxSession>>>,
     secret_registry: Arc<SecretResolverRegistry>,
     refresh_config: GrantRefreshConfig,
+    admission_options: AdmissionOptions,
 }
 
 impl Default for ScbRegistry {
@@ -104,6 +106,7 @@ impl Default for ScbRegistry {
             inner: Arc::new(AsyncMutex::new(BTreeMap::new())),
             secret_registry: default_secret_resolver_registry(),
             refresh_config: GrantRefreshConfig::default(),
+            admission_options: AdmissionOptions::default(),
         }
     }
 }
@@ -160,6 +163,12 @@ impl ScbRegistry {
 
     pub(crate) fn with_grant_refresh_config(mut self, config: GrantRefreshConfig) -> Self {
         self.refresh_config = config;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_admission_options(mut self, options: AdmissionOptions) -> Self {
+        self.admission_options = options;
         self
     }
 
@@ -336,7 +345,7 @@ async fn put_session_grants(
     Path(session_id): Path<String>,
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
 ) -> Result<Response, DaemonError> {
-    let authoring_grants = match parse_grants_request(request) {
+    let authoring_grants = match parse_grants_request(request, state.scb.admission_options) {
         Ok(grants) => grants,
         Err(response) => return Ok(response),
     };
@@ -362,7 +371,7 @@ async fn put_sandbox_grants(
     Path(id): Path<String>,
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
 ) -> Result<Response, DaemonError> {
-    let authoring_grants = match parse_grants_request(request) {
+    let authoring_grants = match parse_grants_request(request, state.scb.admission_options) {
         Ok(grants) => grants,
         Err(response) => return Ok(response),
     };
@@ -386,6 +395,7 @@ async fn put_sandbox_grants(
 #[allow(clippy::result_large_err)]
 fn parse_grants_request(
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
+    admission_options: AdmissionOptions,
 ) -> Result<Vec<AuthoringGrant>, Response> {
     let payload = match request {
         Ok(Json(payload)) => payload,
@@ -399,7 +409,7 @@ fn parse_grants_request(
         Err(error) => return Err(error.into_response()),
     };
     let raw_grants = payload.into_raw_grants();
-    let authoring_grants = parse_authoring_grants(&raw_grants)
+    let authoring_grants = parse_authoring_grants_with_options(&raw_grants, admission_options)
         .map_err(|err| DaemonError::from(scb_error_to_sandbox(err)).into_response())?;
     validate_authoring_guest_templates(&authoring_grants)
         .map_err(|err| DaemonError::from(err).into_response())?;
@@ -722,16 +732,13 @@ fn normalize_guest_file_path(raw: &str) -> Result<String, SandboxError> {
 
 fn validate_authoring_guest_templates(grants: &[AuthoringGrant]) -> Result<(), SandboxError> {
     for grant in grants {
+        if grant.mode == GrantMode::Inject {
+            // Per SCB §4.1 / ADM-02, `mode: "inject"` ignores guest `env`/`files` templates.
+            continue;
+        }
         for cred in &grant.profile.credentials {
-            if grant.mode == GrantMode::Inject && (!cred.env.is_empty() || !cred.files.is_empty()) {
-                return Err(SandboxError::invalid_request(format!(
-                    "credential '{}' has guest env/files templates without a placeholder",
-                    cred.id
-                )));
-            }
             for file in &cred.files {
                 let _ = normalize_guest_file_path(&file.path)?;
-                parse_octal_mode(file.mode.as_deref())?;
             }
         }
     }
@@ -779,7 +786,7 @@ fn render_all_guest_artifacts(grants: &[ResolvedGrant]) -> Result<RenderedBundle
     let mut file_writes = Vec::with_capacity(merged_files.len());
     let mut file_paths = Vec::with_capacity(merged_files.len());
     for (path, file) in merged_files {
-        let mode = parse_octal_mode(file.mode.as_deref())?;
+        let mode = file.mode.map(u32::from);
         file_paths.push(path.clone());
         file_writes.push(FileWrite {
             path,
@@ -794,25 +801,6 @@ fn render_all_guest_artifacts(grants: &[ResolvedGrant]) -> Result<RenderedBundle
         file_writes,
         file_paths,
     })
-}
-
-fn parse_octal_mode(raw: Option<&str>) -> Result<Option<u32>, SandboxError> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(SandboxError::invalid_request("file mode must not be empty"));
-    }
-    let parsed = u32::from_str_radix(trimmed, 8).map_err(|_| {
-        SandboxError::invalid_request(format!("invalid octal file mode '{trimmed}'"))
-    })?;
-    if parsed > 0o777 {
-        return Err(SandboxError::invalid_request(format!(
-            "octal file mode '{trimmed}' out of range (max 0777)"
-        )));
-    }
-    Ok(Some(parsed))
 }
 
 fn collect_grant_envs(

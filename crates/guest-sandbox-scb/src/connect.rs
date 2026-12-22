@@ -702,20 +702,20 @@ async fn write_http_error<W: AsyncWrite + Unpin>(
         serde_json::from_value::<ErrorCode>(serde_json::Value::String(wire_code.to_owned()))
     {
         serde_json::to_vec(&ErrorBody {
-            error_code: code,
+            error: code,
             message: message.to_owned(),
             missing_capabilities: Vec::new(),
         })
         .unwrap_or_else(|_| {
-            br#"{"error_code":"scb_upstream_failed","message":"internal error"}"#.to_vec()
+            br#"{"error":"scb_upstream_failed","message":"internal error"}"#.to_vec()
         })
     } else {
         serde_json::to_vec(&serde_json::json!({
-            "error_code": wire_code,
+            "error": wire_code,
             "message": message,
         }))
         .unwrap_or_else(|_| {
-            br#"{"error_code":"scb_invalid_authority","message":"bad request"}"#.to_vec()
+            br#"{"error":"scb_invalid_authority","message":"bad request"}"#.to_vec()
         })
     };
 

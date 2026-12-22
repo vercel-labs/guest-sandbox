@@ -26,7 +26,8 @@ use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use crate::ca::CertAuthority;
 use crate::error::{ErrorCode, ScbError};
 use crate::eval::{evaluate_request, EvalOutcome, ProxyRequest, RequestHeader};
-use crate::store::GrantStore;
+use crate::parse::GrantSet;
+use crate::store::{GrantStore, StoreDiff};
 use crate::types::{normalize_host, split_authority, ResolvedGrant};
 
 /// Type-erased async stream returned by [`UpstreamDialer`].
@@ -365,28 +366,77 @@ impl ScbProxy {
         &self.dialer
     }
 
-    /// Installs or rotates grants atomically and retires any invalidated or
-    /// narrowed keep-alive connections.
+    /// Installs or replaces grants via explicit authenticated Owner Replace (§7.2)
+    /// and retires any invalidated or narrowed keep-alive connections.
     ///
     /// # Errors
-    /// Returns [`ScbError`] if grant parsing or capability admission fails.
+    /// Returns [`ScbError`] if grant parsing, admission, or owner-replace rules fail.
     pub async fn set_grants_json(&self, raw_grants: &[Value]) -> Result<(), ScbError> {
-        let _ = self.set_grants_json_with_revisions(raw_grants).await?;
+        let _ = self.replace_grants_json(raw_grants).await?;
         Ok(())
     }
 
-    pub(crate) async fn set_grants_json_with_revisions(
+    /// Replaces the active grant set via explicit authenticated Owner Replace (§7.2),
+    /// returning the [`StoreDiff`] (retired grant IDs and newly tombstoned placeholders).
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] if an owner-replace lifecycle rule is violated.
+    pub async fn replace_grants(&self, grant_set: GrantSet) -> Result<StoreDiff, ScbError> {
+        let diff = self.store.replace_grants(grant_set)?;
+        self.retire_and_notify(&diff.retire_grant_ids).await;
+        Ok(diff)
+    }
+
+    /// Parses, admits, and replaces the active grant set via explicit authenticated
+    /// Owner Replace (§7.2), returning the [`StoreDiff`].
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] if grant admission or owner-replace rules fail.
+    pub async fn replace_grants_json(&self, raw_grants: &[Value]) -> Result<StoreDiff, ScbError> {
+        let diff = self.store.replace_grants_json(raw_grants)?;
+        self.retire_and_notify(&diff.retire_grant_ids).await;
+        Ok(diff)
+    }
+
+    pub(crate) async fn replace_grants_with_revisions(
         &self,
-        raw_grants: &[Value],
+        grant_set: GrantSet,
     ) -> Result<BTreeMap<String, u64>, ScbError> {
-        let (diff, revisions) = self.store.set_grants_json_with_revisions(raw_grants)?;
-        self.connections
-            .retire_and_wait(&diff.retire_grant_ids)
-            .await;
-        if let Some(observer) = &self.observer {
-            observer.on_grants_updated(&diff.retire_grant_ids).await;
-        }
+        let (diff, revisions) = self.store.replace_grants_with_revisions(grant_set)?;
+        self.retire_and_notify(&diff.retire_grant_ids).await;
         Ok(revisions)
+    }
+
+    /// Performs an automated in-place refresh (§7.2) of an already-active grant.
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] if the grant is not active, was revoked, or violates
+    /// in-place refresh monotonicity rules.
+    pub async fn refresh_grant(&self, grant: ResolvedGrant) -> Result<StoreDiff, ScbError> {
+        let diff = self.store.refresh_grant(grant)?;
+        if !diff.retire_grant_ids.is_empty() {
+            self.retire_and_notify(&diff.retire_grant_ids).await;
+        }
+        Ok(diff)
+    }
+
+    /// Parses and performs an automated in-place refresh (§7.2) of an already-active grant.
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] if admission fails or refresh monotonicity is violated.
+    pub async fn refresh_grant_json(&self, raw_grant: &Value) -> Result<StoreDiff, ScbError> {
+        let diff = self.store.refresh_grant_json(raw_grant)?;
+        if !diff.retire_grant_ids.is_empty() {
+            self.retire_and_notify(&diff.retire_grant_ids).await;
+        }
+        Ok(diff)
+    }
+
+    async fn retire_and_notify(&self, retire_grant_ids: &[String]) {
+        self.connections.retire_and_wait(retire_grant_ids).await;
+        if let Some(observer) = &self.observer {
+            observer.on_grants_updated(retire_grant_ids).await;
+        }
     }
 
     pub(crate) async fn merge_refreshed_grants(
@@ -714,10 +764,8 @@ impl ScbProxy {
             Err(err) => return self.error_response(&err),
         };
 
-        let (dest_host, dest_port) = match resolve_upstream_dest(&proxy_req) {
-            Ok(dest) => dest,
-            Err(err) => return self.error_response(&err),
-        };
+        let dest_host = eval.dest_host().to_owned();
+        let dest_port = eval.dest_port();
 
         let (bound_grant_revisions, expiry_deadline) =
             match self.bind_eval_revisions(conn_id, &eval) {
@@ -893,7 +941,7 @@ impl ScbProxy {
         let mut body_obj = err.to_body();
         body_obj.message = self.store.redact_secrets(&body_obj.message);
         let payload = serde_json::to_vec(&body_obj).unwrap_or_else(|_| {
-            br#"{"error_code":"scb_upstream_failed","message":"internal error"}"#.to_vec()
+            br#"{"error":"scb_upstream_failed","message":"internal error"}"#.to_vec()
         });
 
         let mut resp = Response::new(
@@ -1004,23 +1052,6 @@ fn extract_proxy_request(
     })
 }
 
-fn resolve_upstream_dest(req: &ProxyRequest) -> Result<(String, u16), ScbError> {
-    if let Some(raw_host) = req.host_headers.first() {
-        if let Some((h, p)) = split_authority(raw_host) {
-            return Ok((h, p.unwrap_or(req.connected_port)));
-        }
-    }
-    if let Some(raw_auth) = req.uri_authority.as_deref() {
-        if let Some((h, p)) = split_authority(raw_auth) {
-            return Ok((h, p.unwrap_or(req.connected_port)));
-        }
-    }
-    Err(ScbError::new(
-        ErrorCode::AuthorityMismatch,
-        "cannot determine upstream host from request",
-    ))
-}
-
 fn prepare_outbound_parts(
     store: &GrantStore,
     parts: &mut http::request::Parts,
@@ -1043,14 +1074,7 @@ fn prepare_outbound_parts(
         .collect();
 
     if !(parts.method == http::Method::OPTIONS && parts.uri == "*") {
-        let new_target = match &eval {
-            EvalOutcome::Passthrough => parts
-                .uri
-                .path_and_query()
-                .map_or_else(|| parts.uri.path(), http::uri::PathAndQuery::as_str)
-                .to_owned(),
-            EvalOutcome::Forward(rewrite) => rewrite.target.clone(),
-        };
+        let new_target = eval.target().to_owned();
 
         let new_uri = Uri::builder()
             .path_and_query(new_target)
@@ -1065,7 +1089,7 @@ fn prepare_outbound_parts(
     }
 
     match eval {
-        EvalOutcome::Passthrough => {
+        EvalOutcome::Passthrough(_) => {
             strip_hop_by_hop_headers(&mut parts.headers, &nominated_hop_headers, None);
         }
         EvalOutcome::Forward(rewrite) => {
@@ -1234,6 +1258,8 @@ mod tests {
         let (mut parts, ()) = req.into_parts();
 
         let eval = EvalOutcome::Forward(UpstreamRewrite {
+            host: "api.example.test".to_owned(),
+            port: 443,
             target: "/v1/items".to_owned(),
             headers: vec![RequestHeader {
                 name: "authorization".to_owned(),

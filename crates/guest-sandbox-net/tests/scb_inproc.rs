@@ -883,7 +883,7 @@ fn placeholder_grant(grant_id: &str, host: &str, placeholder: &str, secret: &str
     json!({
         "spec_version": "0.1",
         "grant_id": grant_id,
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "placeholder",
         "profile": {
             "spec_version": "0.1",
@@ -910,7 +910,7 @@ fn inject_grant(grant_id: &str, host: &str, port: u16, secret: &str) -> Value {
     json!({
         "spec_version": "0.1",
         "grant_id": grant_id,
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "inject",
         "profile": {
             "spec_version": "0.1",
@@ -948,7 +948,6 @@ fn inject_grant(grant_id: &str, host: &str, port: u16, secret: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scb_inproc_placeholder_and_inject_across_allow_list_and_allow_all() {
     let h = ScbSocketpairHarness::start().await;
-    let ph = "scb_ph_v1_inproc_aaaaaaaaaaaaaaaa";
     let ph_secret = "REAL_PLACEHOLDER_SECRET_42";
     let inj_secret = "REAL_INJECT_SECRET_99";
 
@@ -1003,8 +1002,10 @@ async fn scb_inproc_placeholder_and_inject_across_allow_list_and_allow_all() {
         ),
     ];
 
-    for (label, policy, expect_hybrid_header) in policies_to_test {
+    for (idx, (label, policy, expect_hybrid_header)) in policies_to_test.into_iter().enumerate() {
         h.apply_policy(policy);
+        let ph = format!("scb_ph_v1_inproc_{idx}_aaaaaaaaaaaaa");
+        let ph = ph.as_str();
 
         // A. Placeholder substitution (Authorization: Bearer + query param)
         h.set_grants(&[placeholder_grant("g-ph", "api.example.com", ph, ph_secret)])
@@ -1115,10 +1116,9 @@ async fn scb_inproc_placeholder_and_inject_across_allow_list_and_allow_all() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scb_inproc_plaintext_http_refused_with_prefix_replay() {
     let h = ScbSocketpairHarness::start().await;
-    let ph = "scb_ph_v1_plain_bbbbbbbbbbbbbbbb";
     let secret = "PLAIN_SECRET_MUST_NEVER_LEAK";
 
-    for (label, policy) in [
+    for (idx, (label, policy)) in [
         (
             "allow_all",
             PolicySnapshot {
@@ -1139,8 +1139,13 @@ async fn scb_inproc_plaintext_http_refused_with_prefix_replay() {
                 ..PolicySnapshot::default()
             },
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         h.apply_policy(policy);
+        let ph = format!("scb_ph_v1_plain_{idx}_bbbbbbbbbbbbbb");
+        let ph = ph.as_str();
 
         // Case 1: Placeholder in Authorization header + overread body bytes in single write.
         h.set_grants(&[placeholder_grant(
@@ -1173,7 +1178,7 @@ async fn scb_inproc_plaintext_http_refused_with_prefix_replay() {
             "{label} X-Scb-Error mismatch"
         );
         let parsed1: Value = serde_json::from_slice(&resp1.body).expect("JSON error body");
-        assert_eq!(parsed1["error_code"], "scb_plaintext_refused");
+        assert_eq!(parsed1["error"], "scb_plaintext_refused");
         assert!(!String::from_utf8_lossy(&resp1.body).contains(secret));
         assert!(h.upstream.drain_recorded().is_empty());
 
@@ -1207,10 +1212,9 @@ async fn scb_inproc_plaintext_http_refused_with_prefix_replay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scb_inproc_revoke_grant_retires_keepalive_and_rejects_replay() {
     let h = ScbSocketpairHarness::start().await;
-    let ph = "scb_ph_v1_rev_cccccccccccccccccc";
     let secret = "REVOKED_KEEPALIVE_SECRET";
 
-    for (label, policy, co_resident_grant) in [
+    for (idx, (label, policy, co_resident_grant)) in [
         (
             "pure_scb_allow_all",
             PolicySnapshot {
@@ -1243,8 +1247,13 @@ async fn scb_inproc_revoke_grant_retires_keepalive_and_rejects_replay() {
             },
             false,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         h.apply_policy(policy);
+        let ph = format!("scb_ph_v1_rev_{idx}_cccccccccccccccc");
+        let ph = ph.as_str();
         let mut grants = vec![placeholder_grant("g-revoke", "api.example.com", ph, secret)];
         if co_resident_grant {
             // Keep a co-resident grant on the same host so pure AllowAll continues
@@ -1318,7 +1327,7 @@ async fn scb_inproc_revoke_grant_retires_keepalive_and_rejects_replay() {
             "{label} X-Scb-Error"
         );
         let err_json: Value = serde_json::from_slice(&replay_resp.body).expect("error JSON");
-        assert_eq!(err_json["error_code"], "scb_grant_revoked");
+        assert_eq!(err_json["error"], "scb_grant_revoked");
         assert!(!String::from_utf8_lossy(&replay_resp.body).contains(secret));
         assert!(h.upstream.drain_recorded().is_empty());
     }
@@ -1472,7 +1481,7 @@ async fn scb_inproc_hybrid_forward_url_conflict_refused() {
         Some("scb_placeholder_misbound")
     );
     let err_json: Value = serde_json::from_slice(&resp_conflict.body).expect("error JSON");
-    assert_eq!(err_json["error_code"], "scb_placeholder_misbound");
+    assert_eq!(err_json["error"], "scb_placeholder_misbound");
     assert!(!String::from_utf8_lossy(&resp_conflict.body).contains(secret));
     assert!(
         h.upstream.drain_recorded().is_empty(),

@@ -52,10 +52,26 @@ pub struct ProxyRequest {
     pub headers: Vec<RequestHeader>,
 }
 
+/// Canonicalized outbound destination and request target for a passthrough request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassthroughRequest {
+    /// Validated destination host.
+    pub host: String,
+    /// Validated destination port.
+    pub port: u16,
+    /// Canonicalized request-target (`canonical_path` when path canonicalization ran,
+    /// otherwise raw path, plus optional raw `?query`).
+    pub target: String,
+}
+
 /// Rewritten request target and headers produced on a successful evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRewrite {
-    /// Raw request-target (`path` + optional rewritten `?query`) to send upstream.
+    /// Validated destination host.
+    pub host: String,
+    /// Validated destination port.
+    pub port: u16,
+    /// Canonicalized request-target (`canonical_path` + optional rewritten `?query`) to send upstream.
     pub target: String,
     /// Final headers to forward upstream.
     pub headers: Vec<RequestHeader>,
@@ -75,12 +91,51 @@ impl UpstreamRewrite {
 }
 
 /// Result of SCB evaluation for a single request.
+///
+/// Both variants carry the validated destination `(host, port)` and canonicalized
+/// outbound `target` so callers never re-read or forward raw client paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalOutcome {
-    /// Request contains no placeholders and no bound `inject` grants; forward unmodified.
-    Passthrough,
+    /// Request contains no placeholders and no bound `inject` grants; forward using
+    /// its canonicalized outbound destination and target.
+    Passthrough(PassthroughRequest),
     /// Request was authorized and (for bound slots) placeholders/injections were applied.
     Forward(UpstreamRewrite),
+}
+
+impl EvalOutcome {
+    /// Returns the validated destination host.
+    #[must_use]
+    pub fn dest_host(&self) -> &str {
+        match self {
+            Self::Passthrough(pt) => &pt.host,
+            Self::Forward(rw) => &rw.host,
+        }
+    }
+
+    /// Returns the validated destination port.
+    #[must_use]
+    pub const fn dest_port(&self) -> u16 {
+        match self {
+            Self::Passthrough(pt) => pt.port,
+            Self::Forward(rw) => rw.port,
+        }
+    }
+
+    /// Returns the canonicalized outbound request-target (`path` + optional `?query`).
+    #[must_use]
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Passthrough(pt) => &pt.target,
+            Self::Forward(rw) => &rw.target,
+        }
+    }
+
+    /// Returns `true` if this outcome is [`EvalOutcome::Passthrough`].
+    #[must_use]
+    pub const fn is_passthrough(&self) -> bool {
+        matches!(self, Self::Passthrough(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +238,11 @@ pub fn evaluate_request(store: &GrantStore, req: &ProxyRequest) -> Result<EvalOu
                 "inject grant cannot execute over plaintext HTTP",
             ));
         }
-        return Ok(EvalOutcome::Passthrough);
+        return Ok(EvalOutcome::Passthrough(PassthroughRequest {
+            host,
+            port,
+            target: req.raw_target.clone(),
+        }));
     }
 
     let (dest_host, dest_port) = resolve_destination(req)?;
@@ -207,16 +266,36 @@ pub fn evaluate_request(store: &GrantStore, req: &ProxyRequest) -> Result<EvalOu
         });
         matches_ep || (matches_host && uses_path_template)
     });
-    let canonical_path = if needs_canon {
-        canonicalize_path(&req.raw_target)?
+    let canonical_path_opt = if needs_canon {
+        Some(canonicalize_path(&req.raw_target)?)
     } else {
-        String::new()
+        None
     };
+    let canonical_path = canonical_path_opt.as_deref().unwrap_or("");
+    let base_target = build_canonical_target(&req.raw_target, canonical_path_opt.as_deref());
 
     check_duplicate_slots(req, &snap, &dest_host, dest_port)?;
 
     let found = scan_request_slots(req, &known, &inspected);
-    evaluate_step3_and_step4(&snap, req, &found, &dest_host, dest_port, &canonical_path)
+    evaluate_step3_and_step4(
+        &snap,
+        req,
+        &found,
+        &dest_host,
+        dest_port,
+        canonical_path,
+        &base_target,
+    )
+}
+
+fn build_canonical_target(raw_target: &str, canonical_path: Option<&str>) -> String {
+    let Some(canon_path) = canonical_path else {
+        return raw_target.to_owned();
+    };
+    match raw_target.split_once('?') {
+        Some((_, raw_query)) => format!("{canon_path}?{raw_query}"),
+        None => canon_path.to_owned(),
+    }
 }
 
 fn resolve_destination(req: &ProxyRequest) -> Result<(String, u16), ScbError> {
@@ -333,7 +412,8 @@ fn check_duplicate_slots(
         ));
     }
 
-    // Scope header/query duplicate checks to active grants matching `(dest_host, dest_port)`.
+    // Scope header/query duplicate and smuggling checks to active grants matching `(dest_host, dest_port)`.
+    let mut active_query_params: BTreeSet<&str> = BTreeSet::new();
     for grant in &snap.grants {
         if !grant
             .profile
@@ -363,23 +443,55 @@ fn check_duplicate_slots(
                     }
                     PlacementKind::Query => {
                         if let Some(target_param) = placement.param.as_deref() {
-                            if let Some(query) = query_slice(&req.raw_target) {
-                                let count = split_raw_query(query)
-                                    .into_iter()
-                                    .filter(|(k, _)| {
-                                        decode_query_component(k).as_deref() == Ok(target_param)
-                                    })
-                                    .count();
-                                if count > 1 {
-                                    return Err(ScbError::new(
-                                        ErrorCode::DuplicateSlot,
-                                        format!("duplicate query slot '{target_param}'"),
-                                    ));
-                                }
-                            }
+                            active_query_params.insert(target_param);
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    if !active_query_params.is_empty() {
+        if let Some(query) = query_slice(&req.raw_target) {
+            // §4.3.5: Reject semicolon query-delimiter smuggling alongside a bound query param.
+            if query.contains(';') {
+                for token in query.split(['&', ';']) {
+                    let raw_k = token.split('=').next().unwrap_or("");
+                    if active_query_params.contains(raw_k)
+                        || (raw_k.contains('%')
+                            && decode_query_component(raw_k)
+                                .is_ok_and(|dk| active_query_params.contains(dk.as_str())))
+                    {
+                        return Err(ScbError::new(
+                            ErrorCode::DuplicateSlot,
+                            "semicolon query delimiter smuggling on bound query parameter",
+                        ));
+                    }
+                }
+            }
+
+            let mut literal_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for (raw_k, _) in split_raw_query(query) {
+                // §4.3.5: Reject percent-encoded query-parameter aliases for bound slots.
+                if raw_k.contains('%')
+                    && decode_query_component(raw_k)
+                        .is_ok_and(|dk| active_query_params.contains(dk.as_str()))
+                {
+                    return Err(ScbError::new(
+                        ErrorCode::DuplicateSlot,
+                        format!("percent-encoded query parameter alias '{raw_k}' is forbidden"),
+                    ));
+                }
+                if active_query_params.contains(raw_k) {
+                    let c = literal_counts.entry(raw_k).or_insert(0);
+                    *c += 1;
+                    if *c > 1 {
+                        return Err(ScbError::new(
+                            ErrorCode::DuplicateSlot,
+                            format!("duplicate query slot '{raw_k}'"),
+                        ));
+                    }
                 }
             }
         }
@@ -389,19 +501,9 @@ fn check_duplicate_slots(
 }
 
 fn collect_placeholders(snap: &EvalSnapshot) -> Vec<PlaceholderRef<'_>> {
+    // Defense in depth (§7.2): prioritize revoked and expired tombstones BEFORE active
+    // placeholder owners so a tombstoned placeholder can never be shadowed by an active grant.
     let mut refs = Vec::new();
-    for grant in &snap.grants {
-        for (cred_id, binding) in &grant.bindings {
-            if let Some(ph) = &binding.placeholder {
-                refs.push(PlaceholderRef {
-                    grant_id: &grant.grant_id,
-                    credential_id: cred_id,
-                    placeholder: ph,
-                    status: PlaceholderStatus::Active,
-                });
-            }
-        }
-    }
     for tomb in &snap.revoked_tombstones {
         refs.push(PlaceholderRef {
             grant_id: "",
@@ -417,6 +519,18 @@ fn collect_placeholders(snap: &EvalSnapshot) -> Vec<PlaceholderRef<'_>> {
             placeholder: &tomb.placeholder,
             status: PlaceholderStatus::Expired,
         });
+    }
+    for grant in &snap.grants {
+        for (cred_id, binding) in &grant.bindings {
+            if let Some(ph) = &binding.placeholder {
+                refs.push(PlaceholderRef {
+                    grant_id: &grant.grant_id,
+                    credential_id: cred_id,
+                    placeholder: ph,
+                    status: PlaceholderStatus::Active,
+                });
+            }
+        }
     }
     refs
 }
@@ -525,52 +639,92 @@ fn decode_basic_parts(rest: &str) -> Option<(Zeroizing<Vec<u8>>, usize)> {
     Some((decoded_bytes, colon_pos))
 }
 
+fn split_strict_single_space(trimmed: &str) -> Option<(&str, &str)> {
+    let idx = trimmed.find(' ')?;
+    let scheme = &trimmed[..idx];
+    let rest = &trimmed[idx + 1..];
+    if scheme.is_empty()
+        || scheme.contains('\t')
+        || rest.is_empty()
+        || rest.starts_with([' ', '\t'])
+    {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
 fn scan_authorization_header(
     idx: usize,
     value: &str,
     known: &[PlaceholderRef<'_>],
     found: &mut Vec<FoundSlot>,
 ) {
-    let Some((raw_scheme, rest)) = split_once_ows(value.trim()) else {
-        return;
-    };
-    let scheme_lower = raw_scheme.to_ascii_lowercase();
-    if scheme_lower == "basic" {
-        if let Some((decoded_bytes, colon_pos)) = decode_basic_parts(rest) {
-            let user_bytes = &decoded_bytes[..colon_pos];
-            let pass_bytes = &decoded_bytes[colon_pos + 1..];
-            if let Ok(user) = std::str::from_utf8(user_bytes) {
-                if let Some(m) = match_known_placeholder(user, known) {
-                    found.push(FoundSlot::BasicUser {
-                        header_idx: idx,
-                        credential_id: m.credential_id.to_owned(),
-                        grant_id: m.grant_id.to_owned(),
-                        status: m.status,
-                    });
+    let trimmed = value.trim_matches([' ', '\t']);
+    // §4.3.1: Require strictly a single SP (0x20) between scheme and credentials.
+    // Non-canonical whitespace (multiple spaces or tabs) carrying a known placeholder
+    // must fail closed as an invalid/misbound slot rather than being silently accepted.
+    if let Some((raw_scheme, rest)) = split_strict_single_space(trimmed) {
+        let scheme_lower = raw_scheme.to_ascii_lowercase();
+        if scheme_lower == "basic" {
+            if let Some((decoded_bytes, colon_pos)) = decode_basic_parts(rest) {
+                let user_bytes = &decoded_bytes[..colon_pos];
+                let pass_bytes = &decoded_bytes[colon_pos + 1..];
+                if let Ok(user) = std::str::from_utf8(user_bytes) {
+                    if let Some(m) = match_known_placeholder(user, known) {
+                        found.push(FoundSlot::BasicUser {
+                            header_idx: idx,
+                            credential_id: m.credential_id.to_owned(),
+                            grant_id: m.grant_id.to_owned(),
+                            status: m.status,
+                        });
+                    }
                 }
-            }
-            if let Ok(pass) = std::str::from_utf8(pass_bytes) {
-                if let Some(m) = match_known_placeholder(pass, known) {
-                    found.push(FoundSlot::BasicPass {
-                        header_idx: idx,
-                        credential_id: m.credential_id.to_owned(),
-                        grant_id: m.grant_id.to_owned(),
-                        status: m.status,
-                    });
+                if let Ok(pass) = std::str::from_utf8(pass_bytes) {
+                    if let Some(m) = match_known_placeholder(pass, known) {
+                        found.push(FoundSlot::BasicPass {
+                            header_idx: idx,
+                            credential_id: m.credential_id.to_owned(),
+                            grant_id: m.grant_id.to_owned(),
+                            status: m.status,
+                        });
+                    }
                 }
+                return;
             }
-            return;
         }
+        if let Some(m) = match_known_placeholder(rest, known) {
+            found.push(FoundSlot::AuthScheme {
+                header_idx: idx,
+                raw_scheme: raw_scheme.to_owned(),
+                scheme_lower,
+                credential_id: m.credential_id.to_owned(),
+                grant_id: m.grant_id.to_owned(),
+                status: m.status,
+            });
+        }
+        return;
     }
-    if let Some(m) = match_known_placeholder(rest.trim(), known) {
-        found.push(FoundSlot::AuthScheme {
-            header_idx: idx,
-            raw_scheme: raw_scheme.to_owned(),
-            scheme_lower,
-            credential_id: m.credential_id.to_owned(),
-            grant_id: m.grant_id.to_owned(),
-            status: m.status,
-        });
+
+    // Non-canonical whitespace: detect any known placeholder (raw or Basic-decoded) and
+    // record it as InvalidSlot so it always fails closed (§4.3.1).
+    if let Some((raw_scheme, rest)) = split_once_ows(trimmed) {
+        if raw_scheme.eq_ignore_ascii_case("basic") {
+            if let Some((decoded_bytes, colon_pos)) = decode_basic_parts(rest) {
+                if let Ok(user) = std::str::from_utf8(&decoded_bytes[..colon_pos]) {
+                    if let Some(m) = match_known_placeholder(user, known) {
+                        found.push(FoundSlot::InvalidSlot { status: m.status });
+                    }
+                }
+                if let Ok(pass) = std::str::from_utf8(&decoded_bytes[colon_pos + 1..]) {
+                    if let Some(m) = match_known_placeholder(pass, known) {
+                        found.push(FoundSlot::InvalidSlot { status: m.status });
+                    }
+                }
+            }
+        }
+        if let Some(m) = match_known_placeholder(rest.trim(), known) {
+            found.push(FoundSlot::InvalidSlot { status: m.status });
+        }
     }
 }
 
@@ -656,30 +810,41 @@ fn scan_query_params(
     let Some(query) = query_slice(raw_target) else {
         return;
     };
+    // If the query string contains `;`, check semicolon-delimited tokens for known placeholders
+    // so semicolon-smuggled placeholders fail closed even on non-matching hosts.
+    if query.contains(';') {
+        for token in query.split(['&', ';']) {
+            if let Some((_, raw_val)) = token.split_once('=') {
+                if let Ok(dec_val) = decode_query_component(raw_val) {
+                    if let Some(m) = match_known_placeholder(&dec_val, known) {
+                        found.push(FoundSlot::InvalidSlot { status: m.status });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (p_idx, (raw_key, raw_val)) in split_raw_query(query).into_iter().enumerate() {
         let Some(raw_val) = raw_val else { continue };
         let Ok(dec_val) = decode_query_component(raw_val) else {
             continue;
         };
-        match decode_query_component(raw_key) {
-            Ok(dec_key) => {
-                if !inspected_query_params.contains(&dec_key) {
-                    continue;
-                }
-                if let Some(m) = match_known_placeholder(&dec_val, known) {
-                    found.push(FoundSlot::QueryParam {
-                        param_index: p_idx,
-                        param_name: dec_key,
-                        credential_id: m.credential_id.to_owned(),
-                        grant_id: m.grant_id.to_owned(),
-                        status: m.status,
-                    });
-                }
+        // §4.3.5: Only literal (non-percent-encoded) query parameter names match a declared
+        // QueryParam slot; a percent-encoded alias carrying a known placeholder fails closed.
+        if !raw_key.contains('%') && inspected_query_params.contains(raw_key) {
+            if let Some(m) = match_known_placeholder(&dec_val, known) {
+                found.push(FoundSlot::QueryParam {
+                    param_index: p_idx,
+                    param_name: raw_key.to_owned(),
+                    credential_id: m.credential_id.to_owned(),
+                    grant_id: m.grant_id.to_owned(),
+                    status: m.status,
+                });
             }
-            Err(()) => {
-                if let Some(m) = match_known_placeholder(&dec_val, known) {
-                    found.push(FoundSlot::InvalidSlot { status: m.status });
-                }
+        } else if raw_key.contains('%') {
+            if let Some(m) = match_known_placeholder(&dec_val, known) {
+                found.push(FoundSlot::InvalidSlot { status: m.status });
             }
         }
     }
@@ -701,6 +866,7 @@ fn evaluate_step3_and_step4(
     dest_host: &str,
     dest_port: u16,
     canonical_path: &str,
+    base_target: &str,
 ) -> Result<EvalOutcome, ScbError> {
     if found
         .iter()
@@ -755,10 +921,14 @@ fn evaluate_step3_and_step4(
     )?;
 
     if bound_grant_ids.is_empty() {
-        return Ok(EvalOutcome::Passthrough);
+        return Ok(EvalOutcome::Passthrough(PassthroughRequest {
+            host: dest_host.to_owned(),
+            port: dest_port,
+            target: base_target.to_owned(),
+        }));
     }
 
-    let after_rewrites = rewrite_target_query(&req.raw_target, &query_rewrites);
+    let after_rewrites = rewrite_target_query(base_target, &query_rewrites);
     let final_target = append_or_replace_query(&after_rewrites, &query_appends);
     let bound_grant_revisions: Vec<(String, u64)> = bound_grant_ids
         .iter()
@@ -771,6 +941,8 @@ fn evaluate_step3_and_step4(
         .collect();
 
     Ok(EvalOutcome::Forward(UpstreamRewrite {
+        host: dest_host.to_owned(),
+        port: dest_port,
         target: final_target,
         headers: out_headers,
         bound_grant_ids,
@@ -1255,12 +1427,23 @@ fn check_endpoints_l7_rules(
     method: &str,
     canonical_path: &str,
 ) -> Result<(), ScbError> {
+    if endpoints.is_empty() {
+        return Err(ScbError::new(
+            ErrorCode::EndpointDenied,
+            "no matching endpoint",
+        ));
+    }
     if endpoints.iter().all(|ep| ep.rules.is_empty()) {
         return Ok(());
     }
     let method_upper = method.to_ascii_uppercase();
 
+    // Defense-in-depth conjunctive fail-closed evaluation: EVERY matching endpoint
+    // must authorize the request (matching @scb/core).
     for ep in endpoints {
+        if ep.rules.is_empty() {
+            continue;
+        }
         for rule in ep.rules.iter().filter(|r| r.action == RuleAction::Deny) {
             if rule_matches(rule, &method_upper, canonical_path) {
                 return Err(ScbError::new(
@@ -1269,30 +1452,22 @@ fn check_endpoints_l7_rules(
                 ));
             }
         }
-    }
-
-    for ep in endpoints {
-        if ep.rules.is_empty() {
-            return Ok(());
-        }
         let has_allow = ep.rules.iter().any(|r| r.action == RuleAction::Allow);
-        if !has_allow {
-            return Ok(());
-        }
-        if ep
-            .rules
-            .iter()
-            .filter(|r| r.action == RuleAction::Allow)
-            .any(|rule| rule_matches(rule, &method_upper, canonical_path))
+        if has_allow
+            && !ep
+                .rules
+                .iter()
+                .filter(|r| r.action == RuleAction::Allow)
+                .any(|rule| rule_matches(rule, &method_upper, canonical_path))
         {
-            return Ok(());
+            return Err(ScbError::new(
+                ErrorCode::EndpointDenied,
+                format!("no endpoint allow rule matched {method_upper} '{canonical_path}'"),
+            ));
         }
     }
 
-    Err(ScbError::new(
-        ErrorCode::EndpointDenied,
-        format!("no endpoint allow rule matched {method_upper} '{canonical_path}'"),
-    ))
+    Ok(())
 }
 
 fn rule_matches(rule: &Rule, method_upper: &str, canonical_path: &str) -> bool {
@@ -1543,7 +1718,15 @@ impl FoundSlot {
 mod tests {
     use serde_json::json;
 
+    use crate::parse::AdmissionOptions;
+
     use super::*;
+
+    fn test_store() -> GrantStore {
+        GrantStore::new().with_admission_options(AdmissionOptions {
+            allow_non_expiring: true,
+        })
+    }
 
     fn test_req(headers: Vec<(&str, &str)>) -> ProxyRequest {
         ProxyRequest {
@@ -1568,7 +1751,7 @@ mod tests {
 
     #[test]
     fn bearer_and_query_encoding() {
-        let store = GrantStore::new();
+        let store = test_store();
         store
             .set_grants_json(&[json!({
                 "spec_version": "0.1",
@@ -1599,8 +1782,185 @@ mod tests {
     }
 
     #[test]
+    fn canonical_outbound_target_is_forwarded_for_normalized_paths() {
+        let store = test_store();
+        let ph = "scb_ph_v1_canonicalpath123456789012";
+        store
+            .set_grants_json(&[json!({
+                "spec_version": "0.1",
+                "grant_id": "gr-canon",
+                "expires_at": null,
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "canon",
+                    "credentials": [{ "id": "t", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }],
+                    "endpoints": [{
+                        "host": "api.example.test",
+                        "port": 443,
+                        "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/v1/ok"] }]
+                    }]
+                },
+                "bindings": {
+                    "t": {
+                        "placeholder": ph,
+                        "secret": { "kind": "inline", "value": "real-canon-secret" }
+                    }
+                }
+            })])
+            .unwrap();
+
+        let auth = format!("Bearer {ph}");
+        for raw in ["/v1/a/../ok", "/v1//ok", "/v1/%6fk", "/v1/a/../ok?x=1"] {
+            let mut req = test_req(vec![("Authorization", auth.as_str())]);
+            req.raw_target = raw.to_owned();
+            let EvalOutcome::Forward(rw) = evaluate_request(&store, &req).unwrap() else {
+                panic!("expected Forward for {raw}");
+            };
+            let expected = if raw.contains('?') {
+                "/v1/ok?x=1"
+            } else {
+                "/v1/ok"
+            };
+            assert_eq!(rw.target, expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn authorization_rejects_non_canonical_whitespace_carrying_placeholder() {
+        let store = test_store();
+        let ph = "scb_ph_v1_strictwhitespace123456789";
+        let ph_basic = "scb_ph_v1_strictbasicws123456789012";
+        store
+            .set_grants_json(&[
+                json!({
+                    "spec_version": "0.1",
+                    "grant_id": "gr-ws-bearer",
+                    "expires_at": null,
+                    "mode": "placeholder",
+                    "profile": {
+                        "spec_version": "0.1",
+                        "id": "ws-bearer",
+                        "credentials": [{ "id": "t", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }],
+                        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                    },
+                    "bindings": {
+                        "t": {
+                            "placeholder": ph,
+                            "secret": { "kind": "inline", "value": "real-ws-secret" }
+                        }
+                    }
+                }),
+                json!({
+                    "spec_version": "0.1",
+                    "grant_id": "gr-ws-basic",
+                    "expires_at": null,
+                    "mode": "placeholder",
+                    "profile": {
+                        "spec_version": "0.1",
+                        "id": "ws-basic",
+                        "credentials": [{ "id": "pw", "placements": [{ "kind": "authorization_basic_password" }] }],
+                        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                    },
+                    "bindings": {
+                        "pw": {
+                            "placeholder": ph_basic,
+                            "secret": { "kind": "inline", "value": "real-basic-pw" }
+                        }
+                    }
+                }),
+            ])
+            .unwrap();
+
+        // Single SP works.
+        let ok_req = test_req(vec![("Authorization", &format!("Bearer {ph}"))]);
+        assert!(matches!(
+            evaluate_request(&store, &ok_req).unwrap(),
+            EvalOutcome::Forward(_)
+        ));
+
+        // Double space and tab fail closed with PlaceholderMisbound (§4.3.1).
+        for bad_hdr in [format!("Bearer  {ph}"), format!("Bearer\t{ph}")] {
+            let req = test_req(vec![("Authorization", bad_hdr.as_str())]);
+            assert_eq!(
+                evaluate_request(&store, &req).unwrap_err().code,
+                ErrorCode::PlaceholderMisbound,
+                "header={bad_hdr:?}"
+            );
+        }
+
+        // Plaintext multi-space still fails closed with PlaintextRefused.
+        let mut plain_req = test_req(vec![("Authorization", &format!("Bearer  {ph}"))]);
+        plain_req.is_tls = false;
+        assert_eq!(
+            evaluate_request(&store, &plain_req).unwrap_err().code,
+            ErrorCode::PlaintextRefused
+        );
+
+        // Multi-space Basic carrying placeholder fails closed with PlaceholderMisbound.
+        let b64 = BASE64_STANDARD.encode(format!("user:{ph_basic}"));
+        let bad_basic = test_req(vec![("Authorization", &format!("Basic  {b64}"))]);
+        assert_eq!(
+            evaluate_request(&store, &bad_basic).unwrap_err().code,
+            ErrorCode::PlaceholderMisbound
+        );
+    }
+
+    #[test]
+    fn query_rejects_percent_encoded_alias_and_semicolon_smuggling() {
+        let store = test_store();
+        let ph = "scb_ph_v1_queryalias123456789012345";
+        store
+            .set_grants_json(&[json!({
+                "spec_version": "0.1",
+                "grant_id": "gr-q-smuggle",
+                "expires_at": null,
+                "mode": "placeholder",
+                "profile": {
+                    "spec_version": "0.1",
+                    "id": "q-smuggle",
+                    "credentials": [{ "id": "k", "placements": [{ "kind": "query", "param": "key" }] }],
+                    "endpoints": [{ "host": "api.example.test", "port": 443 }]
+                },
+                "bindings": {
+                    "k": {
+                        "placeholder": ph,
+                        "secret": { "kind": "inline", "value": "real-q-secret" }
+                    }
+                }
+            })])
+            .unwrap();
+
+        // Percent-encoded alias `%6b%65%79` on matching host rejects with DuplicateSlot (§4.3.5).
+        let mut alias_req = test_req(vec![]);
+        alias_req.raw_target = format!("/v1/search?%6b%65%79={ph}");
+        assert_eq!(
+            evaluate_request(&store, &alias_req).unwrap_err().code,
+            ErrorCode::DuplicateSlot
+        );
+
+        // Semicolon smuggling alongside bound param rejects with DuplicateSlot (§4.3.5).
+        let mut semi_req = test_req(vec![]);
+        semi_req.raw_target = format!("/v1/search?x=1;key={ph}");
+        assert_eq!(
+            evaluate_request(&store, &semi_req).unwrap_err().code,
+            ErrorCode::DuplicateSlot
+        );
+
+        // Percent-encoded alias carrying placeholder on an unrelated host fails closed with PlaceholderMisbound.
+        let mut foreign_alias = test_req(vec![]);
+        foreign_alias.sni = Some("other.example.test".to_owned());
+        foreign_alias.host_headers = vec!["other.example.test".to_owned()];
+        foreign_alias.raw_target = format!("/v1/search?%6b%65%79={ph}");
+        assert_eq!(
+            evaluate_request(&store, &foreign_alias).unwrap_err().code,
+            ErrorCode::PlaceholderMisbound
+        );
+    }
+
+    #[test]
     fn hostless_missing_sni_and_pinned_host_checks() {
-        let store = GrantStore::new();
+        let store = test_store();
 
         // Missing Host header fails closed even when uri_authority is present.
         let mut missing_host = test_req(vec![]);
@@ -1632,15 +1992,14 @@ mod tests {
         ip_no_sni.sni = None;
         ip_no_sni.pinned_host = Some("203.0.113.10".to_owned());
         ip_no_sni.host_headers = vec!["203.0.113.10".to_owned()];
-        assert_eq!(
-            evaluate_request(&store, &ip_no_sni).unwrap(),
-            EvalOutcome::Passthrough
-        );
+        assert!(evaluate_request(&store, &ip_no_sni)
+            .unwrap()
+            .is_passthrough());
     }
 
     #[test]
     fn multi_grant_disjoint_slots_endpoint_creds_and_deny_only_rules() {
-        let store = GrantStore::new();
+        let store = test_store();
         store
             .set_grants_json(&[
                 json!({
@@ -1741,8 +2100,8 @@ mod tests {
     }
 
     #[test]
-    fn inject_rule_denied_skips_cleanly_and_query_decode_replaces() {
-        let store = GrantStore::new();
+    fn inject_rule_denied_skips_cleanly_and_query_replaces_or_rejects_alias() {
+        let store = test_store();
         store
             .set_grants_json(&[json!({
                 "spec_version": "0.1",
@@ -1771,24 +2130,32 @@ mod tests {
         // Unmatched GET /health skips inject grant instead of blocking passthrough.
         let mut get_health = test_req(vec![]);
         get_health.raw_target = "/health".to_owned();
-        assert_eq!(
-            evaluate_request(&store, &get_health).unwrap(),
-            EvalOutcome::Passthrough
-        );
+        assert!(evaluate_request(&store, &get_health)
+            .unwrap()
+            .is_passthrough());
 
-        // Percent-encoded existing parameter %61pi_key matches raw param "api_key".
+        // Literal existing parameter `api_key` is replaced cleanly.
         let mut post_infer = test_req(vec![]);
         post_infer.method = "POST".to_owned();
-        post_infer.raw_target = "/v1/infer?%61pi_key=old&other=1".to_owned();
+        post_infer.raw_target = "/v1/infer?api_key=old&other=1".to_owned();
         let EvalOutcome::Forward(rw) = evaluate_request(&store, &post_infer).unwrap() else {
             panic!("expected Forward");
         };
         assert_eq!(rw.target, "/v1/infer?api_key=real-inj-secret&other=1");
+
+        // Percent-encoded alias `%61pi_key` is rejected as smuggling (§4.3.5).
+        let mut post_alias = test_req(vec![]);
+        post_alias.method = "POST".to_owned();
+        post_alias.raw_target = "/v1/infer?%61pi_key=old&other=1".to_owned();
+        assert_eq!(
+            evaluate_request(&store, &post_alias).unwrap_err().code,
+            ErrorCode::DuplicateSlot
+        );
     }
 
     #[test]
     fn inject_per_endpoint_credential_l7_rules_stay_isolated() {
-        let store = GrantStore::new();
+        let store = test_store();
         store
             .set_grants_json(&[json!({
                 "spec_version": "0.1",
@@ -1863,15 +2230,14 @@ mod tests {
         let mut del_other = test_req(vec![]);
         del_other.method = "DELETE".to_owned();
         del_other.raw_target = "/other".to_owned();
-        assert_eq!(
-            evaluate_request(&store, &del_other).unwrap(),
-            EvalOutcome::Passthrough
-        );
+        assert!(evaluate_request(&store, &del_other)
+            .unwrap()
+            .is_passthrough());
     }
 
     #[test]
     fn inject_skips_unbound_optional_credentials() {
-        let store = GrantStore::new();
+        let store = test_store();
         store
             .set_grants_json(&[json!({
                 "spec_version": "0.1",
@@ -1901,7 +2267,7 @@ mod tests {
                             "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/both/**"] }]
                         },
                         {
-                            "host": "api.example.test",
+                            "host": "opt.example.test",
                             "port": 443,
                             "credentials": ["optional_tok"],
                             "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/opt-only/**"] }]
@@ -1930,17 +2296,18 @@ mod tests {
             .any(|h| h.name.eq_ignore_ascii_case("x-optional")));
 
         let mut opt_only_req = test_req(vec![]);
+        opt_only_req.sni = Some("opt.example.test".to_owned());
+        opt_only_req.host_headers = vec!["opt.example.test".to_owned()];
         opt_only_req.method = "GET".to_owned();
         opt_only_req.raw_target = "/opt-only/data".to_owned();
-        assert_eq!(
-            evaluate_request(&store, &opt_only_req).unwrap(),
-            EvalOutcome::Passthrough
-        );
+        assert!(evaluate_request(&store, &opt_only_req)
+            .unwrap()
+            .is_passthrough());
     }
 
     #[test]
     fn prefixed_header_tombstone_rejects_revoked_and_expired_replays() {
-        let store = GrantStore::new();
+        let store = test_store();
         let ph = "scb_ph_v1_prefixedheaderreplay1234";
         store
             .set_grants_json(&[json!({

@@ -245,7 +245,7 @@ fn bearer_grant(grant_id: &str, host: &str, port: u16) -> Value {
     json!({
         "spec_version": "0.1",
         "grant_id": grant_id,
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "placeholder",
         "profile": {
             "spec_version": "0.1",
@@ -466,7 +466,7 @@ async fn connect_bearer_substitution_and_misbound_and_plaintext_refusal() {
         "expected X-Scb-Error header, got: {misbound_head}"
     );
     let err_json: Value = serde_json::from_str(&misbound_body).expect("error JSON");
-    assert_eq!(err_json["error_code"], "scb_placeholder_misbound");
+    assert_eq!(err_json["error"], "scb_placeholder_misbound");
     assert!(!misbound_head.contains(TEST_SECRET));
     assert!(!misbound_body.contains(TEST_SECRET));
     assert!(upstream.drain_recorded().is_empty());
@@ -495,7 +495,7 @@ async fn connect_bearer_substitution_and_misbound_and_plaintext_refusal() {
         );
         assert!(plain_head.contains("scb_plaintext_refused"));
         let plain_json: Value = serde_json::from_str(&plain_body).expect("plain error JSON");
-        assert_eq!(plain_json["error_code"], "scb_plaintext_refused");
+        assert_eq!(plain_json["error"], "scb_plaintext_refused");
         assert!(!plain_head.contains(TEST_SECRET));
         assert!(!plain_body.contains(TEST_SECRET));
         assert!(upstream.drain_recorded().is_empty());
@@ -545,7 +545,7 @@ async fn connect_rejects_malformed_authorities_and_dial_policy_ssrf() {
         assert!(head.starts_with("HTTP/1.1 403"));
         assert!(head.contains("scb_authority_mismatch"));
         let err_json: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(err_json["error_code"], "scb_authority_mismatch");
+        assert_eq!(err_json["error"], "scb_authority_mismatch");
     }
 
     // DialPolicy SSRF refusals before 200 Connection Established.
@@ -566,7 +566,7 @@ async fn connect_rejects_malformed_authorities_and_dial_policy_ssrf() {
             "expected 403 for SSRF CONNECT {target}, got: {head}"
         );
         let err_json: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(err_json["error_code"], "scb_endpoint_denied");
+        assert_eq!(err_json["error"], "scb_endpoint_denied");
     }
 
     server_task.abort();
@@ -750,7 +750,7 @@ async fn plaintext_inject_grant_refused_403() {
     let inject_grant = json!({
         "spec_version": "0.1",
         "grant_id": "gr-inject-plain",
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "inject",
         "profile": {
             "spec_version": "0.1",
@@ -785,7 +785,7 @@ async fn plaintext_inject_grant_refused_403() {
     assert!(head.starts_with("HTTP/1.1 403"));
     assert!(head.contains("scb_plaintext_refused"));
     let err_json: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(err_json["error_code"], "scb_plaintext_refused");
+    assert_eq!(err_json["error"], "scb_plaintext_refused");
     assert!(!head.contains(TEST_SECRET));
     assert!(!body.contains(TEST_SECRET));
     assert!(upstream.drain_recorded().is_empty());
@@ -852,7 +852,7 @@ async fn cli_serve_resolves_env_authoring_grant_and_refuses_non_loopback_bind() 
     let authoring = json!([{
         "spec_version": "0.1",
         "grant_id": "gr-cli-env",
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "placeholder",
         "profile": {
             "spec_version": "0.1",

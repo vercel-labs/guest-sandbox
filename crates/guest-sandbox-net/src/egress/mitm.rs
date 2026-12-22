@@ -693,7 +693,12 @@ async fn apply_hybrid_scb<W: AsyncWrite + Unpin>(
             let _ = write_scb_error_response(guest_wr, scb_proxy, &scb_err).await;
             Err(RequestPolicyVerdict::RejectedOk)
         }
-        Ok(EvalOutcome::Passthrough) => Ok((Vec::new(), Vec::new(), None)),
+        Ok(EvalOutcome::Passthrough(pt)) => {
+            if !(req.method.eq_ignore_ascii_case("OPTIONS") && req.raw_target == "*") {
+                req.raw_target = pt.target;
+            }
+            Ok((Vec::new(), Vec::new(), None))
+        }
         Ok(EvalOutcome::Forward(rewrite)) => {
             if has_forward_url {
                 let conflict = ScbError::new(
@@ -1086,7 +1091,7 @@ pub(crate) async fn write_scb_error_response<W: AsyncWrite + Unpin>(
     let mut body_obj = err.to_body();
     body_obj.message = scb_proxy.store().redact_secrets(&body_obj.message);
     let payload = serde_json::to_vec(&body_obj).unwrap_or_else(|_| {
-        br#"{"error_code":"scb_upstream_failed","message":"internal error"}"#.to_vec()
+        br#"{"error":"scb_upstream_failed","message":"internal error"}"#.to_vec()
     });
     let status = err.code.http_status();
     let reason = status.canonical_reason().unwrap_or("");
@@ -2064,7 +2069,7 @@ mod tests {
             .set_grants_json(&[serde_json::json!({
                 "spec_version": "0.1",
                 "grant_id": "g-ws",
-                "expires_at": null,
+                "expires_at": "2099-01-01T00:00:00Z",
                 "mode": "inject",
                 "profile": {
                     "spec_version": "0.1",
@@ -2286,7 +2291,7 @@ mod tests {
             .set_grants_json(&[serde_json::json!({
                 "spec_version": "0.1",
                 "grant_id": "g-narrow-hybrid",
-                "expires_at": null,
+                "expires_at": "2099-01-01T00:00:00Z",
                 "mode": "inject",
                 "profile": {
                     "spec_version": "0.1",
@@ -2316,7 +2321,7 @@ mod tests {
                 let _ = store.set_grants_json(&[serde_json::json!({
                     "spec_version": "0.1",
                     "grant_id": "g-narrow-hybrid",
-                    "expires_at": null,
+                    "expires_at": "2099-01-01T00:00:00Z",
                     "mode": "inject",
                     "profile": {
                         "spec_version": "0.1",

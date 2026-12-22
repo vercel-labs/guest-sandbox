@@ -909,7 +909,7 @@ async fn regression_plaintext_http_allow_list_with_scb_state_dials_pinned_plan_a
         .set_grants_json(&[json!({
             "spec_version": "0.1",
             "grant_id": "g-plain-test",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -1272,7 +1272,7 @@ async fn regression_mitm_upgrade_101_terminates_on_service_retire_and_grant_revo
         .set_grants_json(&[json!({
             "spec_version": "0.1",
             "grant_id": "g-ws-hybrid",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",

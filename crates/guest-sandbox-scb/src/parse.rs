@@ -1,4 +1,4 @@
-//! Strict parser and admission validator for SCB v0.1 resolved grants.
+//! Strict parser and unified admission validator for SCB v0.1 grants (§4, §6.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,11 +8,10 @@ use time::OffsetDateTime;
 
 use crate::error::{ErrorCode, ScbError};
 use crate::types::{
-    is_valid_concrete_host, is_valid_dns_domain, normalize_host, Capability, CredentialDef,
-    Endpoint, EnvTemplate, FileTemplate, GrantMode, Placeholder, Placement, PlacementKind, Profile,
-    ResolvedBinding, ResolvedGrant, ResolvedSecret, Rule, RuleAction, SecretValue,
-    DEFAULT_PLACEHOLDER_PREFIX, HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_LEN, PLACEHOLDER_MAX_LEN,
-    SPEC_VERSION,
+    host_patterns_overlap, is_valid_host_pattern, Capability, CredentialDef, Endpoint,
+    FileTemplate, GrantMode, Placeholder, Placement, PlacementKind, Profile, ResolvedBinding,
+    ResolvedGrant, ResolvedSecret, Rule, RuleAction, SecretValue, DEFAULT_PLACEHOLDER_PREFIX,
+    HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_LEN, PLACEHOLDER_MAX_LEN, SPEC_VERSION,
 };
 
 const FORBIDDEN_HEADER_TARGETS: &[&str] = &[
@@ -29,75 +28,99 @@ const FORBIDDEN_HEADER_TARGETS: &[&str] = &[
     "keep-alive",
 ];
 
-/// Parses and validates a batch of resolved grants atomically before installing
-/// them into [`crate::GrantStore`].
-///
-/// Enforces:
-/// - `spec_version == "0.1"` and strict schema (rejecting unknown keys except `x-*` / `x_*`),
-/// - capability support (`scb_unsupported` on `scb.path_template`, `scb.aws_sigv4`, or unknown),
-/// - unique `grant_id` values and non-colliding placeholders across distinct bindings,
-/// - `scb_grant_conflict` when two `inject` grants overlap on `(host, port)`.
-///
-/// # Errors
-/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
-/// or [`ErrorCode::InvalidGrant`].
-pub fn parse_resolved_grants(raw_grants: &[Value]) -> Result<Vec<ResolvedGrant>, ScbError> {
-    let mut parsed = Vec::with_capacity(raw_grants.len());
-    let mut seen_grant_ids = BTreeSet::new();
-    let mut seen_placeholders = BTreeSet::new();
-    let mut inject_endpoints: Vec<Vec<Endpoint>> = Vec::new();
-
-    for raw in raw_grants {
-        let grant = parse_resolved_grant(raw)?;
-        if !seen_grant_ids.insert(grant.grant_id.clone()) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("duplicate grant_id '{}'", grant.grant_id),
-            ));
-        }
-
-        for binding in grant.bindings.values() {
-            if let Some(ph) = &binding.placeholder {
-                if !seen_placeholders.insert(ph.as_str().to_owned()) {
-                    return Err(ScbError::new(
-                        ErrorCode::InvalidGrant,
-                        "duplicate placeholder across bindings",
-                    ));
-                }
-            }
-        }
-
-        if grant.mode == GrantMode::Inject {
-            for existing in &inject_endpoints {
-                for ep_a in existing {
-                    for ep_b in &grant.profile.endpoints {
-                        if ep_a.overlaps(ep_b) {
-                            return Err(ScbError::new(
-                                ErrorCode::GrantConflict,
-                                format!(
-                                    "overlapping inject grants for '{}:{}' and '{}:{}'",
-                                    ep_a.host, ep_a.port, ep_b.host, ep_b.port
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            inject_endpoints.push(grant.profile.endpoints.clone());
-        }
-
-        parsed.push(grant);
-    }
-
-    Ok(parsed)
+/// Policy options governing SCB v0.1 grant admission (§4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdmissionOptions {
+    /// Whether `"expires_at": null` (non-expiring grants) is permitted.
+    ///
+    /// Defaults to `false` per SCB v0.1 §4.1 (`ADM-21`); callers may opt in explicitly
+    /// where local policy permits non-expiring grants (`ADM-03`).
+    pub allow_non_expiring: bool,
 }
 
-/// Parses and validates a single SCB v0.1 Resolved Proxy Grant JSON value.
+/// An atomically admitted, validated batch of [`ResolvedGrant`] values.
 ///
-/// # Errors
-/// Returns [`ScbError`] with [`ErrorCode::Unsupported`] or [`ErrorCode::InvalidGrant`].
-#[allow(clippy::too_many_lines)]
-pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
+/// Construction via [`GrantSet::admit`] or [`GrantSet::admit_json`] is the single
+/// authoritative admission gate enforcing all SCB v0.1 schema, syntax, capability,
+/// endpoint-overlap (§4.2.3), placeholder/secret distinctness (§3.2.1, §5.1), and
+/// cross-grant conflict invariants (§6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrantSet {
+    grants: Vec<ResolvedGrant>,
+}
+
+impl GrantSet {
+    /// Parses and atomically admits a batch of raw SCB v0.1 resolved grant JSON values.
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] with [`ErrorCode::InvalidGrant`], [`ErrorCode::Unsupported`],
+    /// or [`ErrorCode::GrantConflict`].
+    pub fn admit_json(raw_grants: &[Value], options: AdmissionOptions) -> Result<Self, ScbError> {
+        let mut parsed = Vec::with_capacity(raw_grants.len());
+        for raw in raw_grants {
+            parsed.push(parse_resolved_grant_with_options(raw, options)?);
+        }
+        Self::admit(parsed, options)
+    }
+
+    /// Atomically validates and admits an already-constructed batch of [`ResolvedGrant`] values.
+    ///
+    /// # Errors
+    /// Returns [`ScbError`] with [`ErrorCode::InvalidGrant`], [`ErrorCode::Unsupported`],
+    /// or [`ErrorCode::GrantConflict`].
+    pub fn admit(
+        mut grants: Vec<ResolvedGrant>,
+        options: AdmissionOptions,
+    ) -> Result<Self, ScbError> {
+        for grant in &mut grants {
+            validate_resolved_grant(grant, options)?;
+        }
+        validate_batch_invariants(&grants)?;
+        Ok(Self { grants })
+    }
+
+    /// Returns the admitted grants as a slice.
+    #[must_use]
+    pub fn grants(&self) -> &[ResolvedGrant] {
+        &self.grants
+    }
+
+    /// Consumes the [`GrantSet`] and returns the admitted [`ResolvedGrant`] vector.
+    #[must_use]
+    pub fn into_grants(self) -> Vec<ResolvedGrant> {
+        self.grants
+    }
+
+    /// Returns the number of admitted grants in this set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.grants.len()
+    }
+
+    /// Returns `true` if this set contains no grants.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+}
+
+/// Shared grant envelope parsed from JSON before binding resolution (used by both
+/// resolved grant admission and authoring grant parsing).
+pub(crate) struct ParsedGrantEnvelope<'a> {
+    pub spec_version: String,
+    pub grant_id: String,
+    pub mode: GrantMode,
+    pub expires_at: Option<OffsetDateTime>,
+    pub profile: Profile,
+    pub bindings_val: &'a Value,
+}
+
+/// Parses and validates the shared SCB v0.1 grant envelope (`spec_version`, `grant_id`,
+/// `mode`, `expires_at`, `profile`, and presence of `bindings`).
+pub(crate) fn parse_grant_envelope(
+    raw: &Value,
+    options: AdmissionOptions,
+) -> Result<ParsedGrantEnvelope<'_>, ScbError> {
     let obj = expect_object(raw, "grant")?;
     reject_unknown_keys(
         obj,
@@ -109,7 +132,6 @@ pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
             "expires_at",
             "profile",
             "bindings",
-            "required_capabilities",
         ],
     )?;
 
@@ -156,7 +178,15 @@ pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
                 "grant missing required expires_at field (RFC 3339 string or null)",
             ));
         }
-        Some(Value::Null) => None,
+        Some(Value::Null) => {
+            if !options.allow_non_expiring {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "grant.expires_at null requires allow_non_expiring admission policy",
+                ));
+            }
+            None
+        }
         Some(Value::String(ts)) => {
             if ts.is_empty() {
                 return Err(ScbError::new(
@@ -180,18 +210,535 @@ pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
         }
     };
 
-    let mut grant_declared_caps = Vec::new();
-    if let Some(caps_val) = obj.get("required_capabilities") {
-        grant_declared_caps = parse_capability_list(caps_val, "grant.required_capabilities")?;
-    }
-
     let profile_val = obj
         .get("profile")
         .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, "grant missing profile"))?;
-    let profile = parse_profile(profile_val)?;
+    let profile = parse_profile(profile_val, mode)?;
 
-    let effective_capabilities = collect_capabilities(&grant_declared_caps, &profile, mode);
-    let missing: Vec<String> = effective_capabilities
+    let bindings_val = obj
+        .get("bindings")
+        .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, "grant missing bindings"))?;
+
+    Ok(ParsedGrantEnvelope {
+        spec_version,
+        grant_id,
+        mode,
+        expires_at,
+        profile,
+        bindings_val,
+    })
+}
+
+/// Parses and validates a batch of resolved grants atomically using default
+/// [`AdmissionOptions`] (`allow_non_expiring: false`).
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
+pub fn parse_resolved_grants(raw_grants: &[Value]) -> Result<Vec<ResolvedGrant>, ScbError> {
+    parse_resolved_grants_with_options(raw_grants, AdmissionOptions::default())
+}
+
+/// Parses and validates a batch of resolved grants atomically with explicit [`AdmissionOptions`].
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
+pub fn parse_resolved_grants_with_options(
+    raw_grants: &[Value],
+    options: AdmissionOptions,
+) -> Result<Vec<ResolvedGrant>, ScbError> {
+    GrantSet::admit_json(raw_grants, options).map(GrantSet::into_grants)
+}
+
+/// Parses and validates a single SCB v0.1 Resolved Proxy Grant JSON value using default
+/// [`AdmissionOptions`] (`allow_non_expiring: false`).
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
+pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
+    parse_resolved_grant_with_options(raw, AdmissionOptions::default())
+}
+
+/// Parses and validates a single SCB v0.1 Resolved Proxy Grant JSON value with explicit
+/// [`AdmissionOptions`].
+///
+/// # Errors
+/// Returns [`ScbError`] with [`ErrorCode::Unsupported`], [`ErrorCode::GrantConflict`],
+/// or [`ErrorCode::InvalidGrant`].
+pub fn parse_resolved_grant_with_options(
+    raw: &Value,
+    options: AdmissionOptions,
+) -> Result<ResolvedGrant, ScbError> {
+    let env = parse_grant_envelope(raw, options)?;
+    // Parse and validate bindings (and secret syntax) BEFORE rejecting unsupported
+    // capabilities so malformed placement/secret inputs return `scb_invalid_grant` (ADM-35).
+    let bindings = parse_bindings(env.bindings_val, &env.profile, env.mode)?;
+    let effective_capabilities = check_supported_capabilities(&env.profile, env.mode)?;
+
+    let mut grant = ResolvedGrant {
+        spec_version: env.spec_version,
+        grant_id: env.grant_id,
+        mode: env.mode,
+        expires_at: env.expires_at,
+        profile: env.profile,
+        bindings,
+        effective_capabilities,
+    };
+    validate_resolved_grant(&mut grant, options)?;
+    Ok(grant)
+}
+
+/// Validates a constructed [`ResolvedGrant`] against all SCB v0.1 single-grant invariants.
+pub(crate) fn validate_resolved_grant(
+    grant: &mut ResolvedGrant,
+    options: AdmissionOptions,
+) -> Result<(), ScbError> {
+    if grant.spec_version != SPEC_VERSION || grant.profile.spec_version != SPEC_VERSION {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "unsupported spec_version in grant or profile",
+        ));
+    }
+    if !is_valid_identifier(&grant.grant_id) {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            format!("invalid grant_id '{}'", grant.grant_id),
+        ));
+    }
+    if grant.expires_at.is_none() && !options.allow_non_expiring {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "grant.expires_at null requires allow_non_expiring admission policy",
+        ));
+    }
+    validate_profile_struct(&grant.profile, grant.mode)?;
+
+    // Validate bindings against profile credentials.
+    let cred_ids: BTreeSet<&str> = grant
+        .profile
+        .credentials
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    for key in grant.bindings.keys() {
+        if !cred_ids.contains(key.as_str()) {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("binding '{key}' does not match any profile credential"),
+            ));
+        }
+    }
+
+    let mut placeholders = BTreeSet::new();
+    let mut all_placeholders: Vec<&str> = Vec::new();
+    let mut all_secrets: Vec<&str> = Vec::new();
+
+    for cred in &grant.profile.credentials {
+        let expected_prefix = cred
+            .placeholder_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
+        let Some(binding) = grant.bindings.get(&cred.id) else {
+            if !cred.required {
+                continue;
+            }
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("missing binding for credential '{}'", cred.id),
+            ));
+        };
+
+        match grant.mode {
+            GrantMode::Placeholder => {
+                let Some(ph) = binding.placeholder.as_ref() else {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        format!(
+                            "placeholder grant binding '{}' missing placeholder",
+                            cred.id
+                        ),
+                    ));
+                };
+                validate_placeholder(ph.as_str(), expected_prefix)?;
+                if !placeholders.insert(ph.as_str()) {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        "duplicate placeholder within grant",
+                    ));
+                }
+                all_placeholders.push(ph.as_str());
+            }
+            GrantMode::Inject => {
+                if binding.placeholder.is_some() {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        "inject grant binding must omit placeholder",
+                    ));
+                }
+            }
+        }
+
+        validate_secret_against_placements(cred, &binding.secret)?;
+        let ResolvedSecret::Inline(sec) = &binding.secret;
+        all_secrets.push(sec.expose());
+    }
+
+    check_placeholder_secret_distinctness(&all_placeholders, &all_secrets)?;
+
+    // Check supported capabilities after syntax/secret validation (ADM-35).
+    grant.effective_capabilities = check_supported_capabilities(&grant.profile, grant.mode)?;
+
+    // Intra-grant conflict checks (env, canonicalized file paths, inject slot overlap).
+    validate_intra_grant_conflicts(&grant.grant_id, grant.mode, &grant.profile, |cid| {
+        grant.bindings.contains_key(cid)
+    })?;
+
+    Ok(())
+}
+
+/// Validates all cross-grant and intra-grant batch invariants (§6.1).
+fn validate_batch_invariants(grants: &[ResolvedGrant]) -> Result<(), ScbError> {
+    let mut seen_grant_ids = BTreeSet::new();
+    let mut seen_placeholders = BTreeSet::new();
+    let mut seen_env = BTreeSet::new();
+    let mut seen_files = BTreeSet::new();
+    let mut inject_claims: Vec<InjectSlotClaim> = Vec::new();
+    let mut batch_placeholders: Vec<&str> = Vec::new();
+    let mut batch_secrets: Vec<&str> = Vec::new();
+
+    for grant in grants {
+        if !seen_grant_ids.insert(grant.grant_id.as_str()) {
+            return Err(ScbError::new(
+                ErrorCode::GrantConflict,
+                format!("duplicate grant_id '{}'", grant.grant_id),
+            ));
+        }
+
+        for binding in grant.bindings.values() {
+            if let Some(ph) = &binding.placeholder {
+                if !seen_placeholders.insert(ph.as_str()) {
+                    return Err(ScbError::new(
+                        ErrorCode::GrantConflict,
+                        "duplicate placeholder across grants",
+                    ));
+                }
+                batch_placeholders.push(ph.as_str());
+            }
+            let ResolvedSecret::Inline(sec) = &binding.secret;
+            batch_secrets.push(sec.expose());
+        }
+
+        match grant.mode {
+            GrantMode::Placeholder => {
+                for cred in &grant.profile.credentials {
+                    if !grant.bindings.contains_key(&cred.id) {
+                        continue;
+                    }
+                    for env_name in &cred.env {
+                        if !seen_env.insert(env_name.as_str()) {
+                            return Err(ScbError::new(
+                                ErrorCode::GrantConflict,
+                                format!("colliding env var '{env_name}' across grants"),
+                            ));
+                        }
+                    }
+                    for file in &cred.files {
+                        let canon = canonicalize_guest_file_path(&file.path)?;
+                        if !seen_files.insert(canon.clone()) {
+                            return Err(ScbError::new(
+                                ErrorCode::GrantConflict,
+                                format!("colliding guest file path '{canon}' across grants"),
+                            ));
+                        }
+                    }
+                }
+            }
+            GrantMode::Inject => {
+                collect_and_check_inject_claims(
+                    &grant.grant_id,
+                    &grant.profile,
+                    |cid| grant.bindings.contains_key(cid),
+                    &mut inject_claims,
+                )?;
+            }
+        }
+    }
+
+    // Cross-grant placeholder/secret distinctness (ADM-25, ADM-36) — never leaks secret bytes.
+    check_placeholder_secret_distinctness(&batch_placeholders, &batch_secrets)?;
+
+    Ok(())
+}
+
+/// Shared batch conflict validation for authoring grants (before secret resolution).
+pub(crate) fn validate_authoring_batch_conflicts(
+    grants: &[crate::authoring::AuthoringGrant],
+) -> Result<(), ScbError> {
+    let mut seen_grant_ids = BTreeSet::new();
+    let mut seen_placeholders = BTreeSet::new();
+    let mut seen_env = BTreeSet::new();
+    let mut seen_files = BTreeSet::new();
+    let mut inject_claims: Vec<InjectSlotClaim> = Vec::new();
+    let mut batch_placeholders: Vec<&str> = Vec::new();
+    let mut batch_inline_secrets: Vec<&str> = Vec::new();
+
+    for grant in grants {
+        if !seen_grant_ids.insert(grant.grant_id.as_str()) {
+            return Err(ScbError::new(
+                ErrorCode::GrantConflict,
+                format!("duplicate grant_id '{}'", grant.grant_id),
+            ));
+        }
+
+        for binding in grant.bindings.values() {
+            if let Some(ph) = binding.placeholder.as_deref() {
+                if !seen_placeholders.insert(ph) {
+                    return Err(ScbError::new(
+                        ErrorCode::GrantConflict,
+                        "duplicate placeholder across grants",
+                    ));
+                }
+                batch_placeholders.push(ph);
+            }
+            if let crate::authoring::SecretRef::Inline(sec) = &binding.secret {
+                batch_inline_secrets.push(sec.expose());
+            }
+        }
+
+        match grant.mode {
+            GrantMode::Placeholder => {
+                for cred in &grant.profile.credentials {
+                    if !grant.bindings.contains_key(&cred.id) {
+                        continue;
+                    }
+                    for env_name in &cred.env {
+                        if !seen_env.insert(env_name.as_str()) {
+                            return Err(ScbError::new(
+                                ErrorCode::GrantConflict,
+                                format!("colliding env var '{env_name}' across grants"),
+                            ));
+                        }
+                    }
+                    for file in &cred.files {
+                        let canon = canonicalize_guest_file_path(&file.path)?;
+                        if !seen_files.insert(canon.clone()) {
+                            return Err(ScbError::new(
+                                ErrorCode::GrantConflict,
+                                format!("colliding guest file path '{canon}' across grants"),
+                            ));
+                        }
+                    }
+                }
+            }
+            GrantMode::Inject => {
+                collect_and_check_inject_claims(
+                    &grant.grant_id,
+                    &grant.profile,
+                    |cid| grant.bindings.contains_key(cid),
+                    &mut inject_claims,
+                )?;
+            }
+        }
+    }
+
+    check_placeholder_secret_distinctness(&batch_placeholders, &batch_inline_secrets)?;
+    Ok(())
+}
+
+/// Validates intra-grant conflicts (colliding env vars, canonicalized file paths, or
+/// overlapping inject claims across distinct credentials of the same grant).
+pub(crate) fn validate_intra_grant_conflicts<F>(
+    grant_id: &str,
+    mode: GrantMode,
+    profile: &Profile,
+    is_bound: F,
+) -> Result<(), ScbError>
+where
+    F: Fn(&str) -> bool,
+{
+    match mode {
+        GrantMode::Placeholder => {
+            let mut seen_env = BTreeSet::new();
+            let mut seen_files = BTreeSet::new();
+            for cred in &profile.credentials {
+                if !is_bound(&cred.id) {
+                    continue;
+                }
+                for env_name in &cred.env {
+                    if !seen_env.insert(env_name.as_str()) {
+                        return Err(ScbError::new(
+                            ErrorCode::GrantConflict,
+                            format!(
+                                "colliding env var '{env_name}' across credentials in grant '{grant_id}'"
+                            ),
+                        ));
+                    }
+                }
+                for file in &cred.files {
+                    let canon = canonicalize_guest_file_path(&file.path)?;
+                    if !seen_files.insert(canon.clone()) {
+                        return Err(ScbError::new(
+                            ErrorCode::GrantConflict,
+                            format!(
+                                "colliding guest file path '{canon}' across credentials in grant '{grant_id}'"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        GrantMode::Inject => {
+            let mut claims = Vec::new();
+            collect_and_check_inject_claims(grant_id, profile, is_bound, &mut claims)?;
+        }
+    }
+    Ok(())
+}
+
+struct InjectSlotClaim {
+    grant_id: String,
+    cred_id: String,
+    host: String,
+    port: u16,
+    slot: String,
+    methods: Option<BTreeSet<String>>,
+}
+
+fn collect_and_check_inject_claims<F>(
+    grant_id: &str,
+    profile: &Profile,
+    is_bound: F,
+    claims: &mut Vec<InjectSlotClaim>,
+) -> Result<(), ScbError>
+where
+    F: Fn(&str) -> bool,
+{
+    for ep in &profile.endpoints {
+        let allowed_creds: Option<BTreeSet<&str>> = ep
+            .credentials
+            .as_ref()
+            .map(|c| c.iter().map(String::as_str).collect());
+        let methods = endpoint_allow_methods(&ep.rules);
+
+        for cred in &profile.credentials {
+            if !is_bound(&cred.id) {
+                continue;
+            }
+            if let Some(ref set) = allowed_creds {
+                if !set.contains(cred.id.as_str()) {
+                    continue;
+                }
+            }
+            for placement in &cred.placements {
+                let Some(slot) = inject_placement_slot_key(placement) else {
+                    continue;
+                };
+                for existing in claims.iter() {
+                    if existing.grant_id == grant_id && existing.cred_id == cred.id {
+                        continue;
+                    }
+                    if existing.port == ep.port
+                        && existing.slot == slot
+                        && host_patterns_overlap(&existing.host, &ep.host)
+                        && method_sets_overlap(existing.methods.as_ref(), methods.as_ref())
+                    {
+                        return Err(ScbError::new(
+                            ErrorCode::GrantConflict,
+                            format!(
+                                "overlapping inject binding for slot '{slot}' on '{}:{}' ('{}') and '{}:{}' ('{grant_id}')",
+                                existing.host, existing.port, existing.grant_id, ep.host, ep.port
+                            ),
+                        ));
+                    }
+                }
+                claims.push(InjectSlotClaim {
+                    grant_id: grant_id.to_owned(),
+                    cred_id: cred.id.clone(),
+                    host: ep.host.clone(),
+                    port: ep.port,
+                    slot,
+                    methods: methods.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inject_placement_slot_key(placement: &Placement) -> Option<String> {
+    match placement.kind {
+        PlacementKind::Authorization => Some("header:authorization".to_owned()),
+        PlacementKind::Header => placement
+            .name
+            .as_deref()
+            .map(|name| format!("header:{}", name.to_ascii_lowercase())),
+        PlacementKind::Query => placement
+            .param
+            .as_deref()
+            .map(|param| format!("query:{param}")),
+        PlacementKind::AuthorizationBasicPassword
+        | PlacementKind::AuthorizationBasicUsername
+        | PlacementKind::PathTemplate
+        | PlacementKind::AwsSigV4 => None,
+    }
+}
+
+fn endpoint_allow_methods(rules: &[Rule]) -> Option<BTreeSet<String>> {
+    let allow_rules: Vec<&Rule> = rules
+        .iter()
+        .filter(|r| r.action == RuleAction::Allow)
+        .collect();
+    if allow_rules.is_empty() {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for rule in allow_rules {
+        let Some(methods) = &rule.methods else {
+            return None;
+        };
+        for m in methods {
+            set.insert(m.clone());
+        }
+    }
+    Some(set)
+}
+
+fn method_sets_overlap(a: Option<&BTreeSet<String>>, b: Option<&BTreeSet<String>>) -> bool {
+    match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(sa), Some(sb)) => sa.iter().any(|m| sb.contains(m)),
+    }
+}
+
+/// Rejects any placeholder that equals, is a substring of, or wraps/contains any secret
+/// (§3.2.1, §5.1, ADM-25, ADM-36), without ever echoing secret material in diagnostics.
+pub(crate) fn check_placeholder_secret_distinctness(
+    placeholders: &[&str],
+    secrets: &[&str],
+) -> Result<(), ScbError> {
+    for &ph in placeholders {
+        for &sec in secrets {
+            if ph == sec || sec.contains(ph) || ph.contains(sec) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "placeholder must be strictly distinct from and must not overlap any bound secret",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes effective capabilities for `(profile, mode)` and fails with
+/// [`ErrorCode::Unsupported`] if any required capability is unsupported.
+pub(crate) fn check_supported_capabilities(
+    profile: &Profile,
+    mode: GrantMode,
+) -> Result<Vec<Capability>, ScbError> {
+    let effective = collect_capabilities(&[], profile, mode);
+    let missing: Vec<String> = effective
         .iter()
         .filter(|cap| !cap.is_supported())
         .map(|cap| cap.as_str().to_owned())
@@ -202,25 +749,222 @@ pub fn parse_resolved_grant(raw: &Value) -> Result<ResolvedGrant, ScbError> {
             format!("missing required capabilities: {}", missing.join(", ")),
         ));
     }
+    Ok(effective)
+}
 
-    let bindings_val = obj
-        .get("bindings")
-        .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, "grant missing bindings"))?;
-    let bindings = parse_bindings(bindings_val, &profile, mode)?;
+/// Validates an already-constructed [`Profile`] (used by [`GrantSet::admit`] and authoring).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn validate_profile_struct(profile: &Profile, mode: GrantMode) -> Result<(), ScbError> {
+    if profile.spec_version != SPEC_VERSION {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            format!(
+                "unsupported profile spec_version '{}'",
+                profile.spec_version
+            ),
+        ));
+    }
+    if !is_valid_profile_id(&profile.id) {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            format!("invalid profile id '{}'", profile.id),
+        ));
+    }
+    if profile.credentials.is_empty() {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "profile.credentials must not be empty",
+        ));
+    }
+    let mut cred_ids = BTreeSet::new();
+    for cred in &profile.credentials {
+        if !is_valid_identifier(&cred.id) {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("invalid credential id '{}'", cred.id),
+            ));
+        }
+        if !cred_ids.insert(cred.id.as_str()) {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("duplicate credential id '{}' in profile", cred.id),
+            ));
+        }
+        if let Some(pfx) = cred.placeholder_prefix.as_deref() {
+            if !is_valid_placeholder_prefix(pfx) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid placeholder_prefix '{pfx}'"),
+                ));
+            }
+        }
+        if cred.placements.is_empty() {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("credential '{}' placements must not be empty", cred.id),
+            ));
+        }
+        let mut seen_p = BTreeSet::new();
+        for p in &cred.placements {
+            validate_placement_struct(p)?;
+            if !seen_p.insert(canonical_placement_key(p)) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("credential '{}' declares duplicate placement", cred.id),
+                ));
+            }
+        }
+        if mode == GrantMode::Inject
+            && (cred.placements.len() != 1
+                || !matches!(
+                    cred.placements[0].kind,
+                    PlacementKind::Authorization | PlacementKind::Header | PlacementKind::Query
+                ))
+        {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!(
+                    "inject grant credential '{}' must declare exactly one authorization/header/query placement",
+                    cred.id
+                ),
+            ));
+        }
+        let mut seen_env = BTreeSet::new();
+        for name in &cred.env {
+            if !is_valid_env_name(name) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid env var name '{name}'"),
+                ));
+            }
+            if !seen_env.insert(name.as_str()) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("duplicate env var '{name}' in credential '{}'", cred.id),
+                ));
+            }
+        }
+        for file in &cred.files {
+            let _ = canonicalize_guest_file_path(&file.path)?;
+            if let Some(m) = file.mode {
+                if m > 0o777 {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        "file.mode integer must be in 0..=511",
+                    ));
+                }
+            }
+        }
+    }
 
-    Ok(ResolvedGrant {
-        spec_version,
-        grant_id,
-        mode,
-        expires_at,
-        profile,
-        bindings,
-        effective_capabilities,
-    })
+    if profile.endpoints.is_empty() {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "profile.endpoints must not be empty",
+        ));
+    }
+    for ep in &profile.endpoints {
+        if !is_valid_host_pattern(&ep.host) {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("invalid endpoint host '{}'", ep.host),
+            ));
+        }
+        if ep.port == 0 {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "endpoint.port must be in 1..=65535",
+            ));
+        }
+        if let Some(ep_creds) = &ep.credentials {
+            if ep_creds.is_empty() {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "endpoint.credentials must not be empty",
+                ));
+            }
+            for cid in ep_creds {
+                if !cred_ids.contains(cid.as_str()) {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        format!("endpoint.credentials references unknown credential '{cid}'"),
+                    ));
+                }
+            }
+        }
+        for rule in &ep.rules {
+            if let Some(methods) = &rule.methods {
+                if methods.is_empty() {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        "rule.methods must not be empty",
+                    ));
+                }
+                for m in methods {
+                    if !is_valid_uppercase_http_method(m) {
+                        return Err(ScbError::new(
+                            ErrorCode::InvalidGrant,
+                            format!("invalid HTTP method '{m}' (must be uppercase)"),
+                        ));
+                    }
+                }
+            }
+            if rule.paths.is_empty() {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "rule.paths must not be empty",
+                ));
+            }
+            for p in &rule.paths {
+                if !is_valid_path_glob(p) {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        format!("invalid rule path pattern '{p}'"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // §4.2.3: Same-profile overlapping (host, port) endpoints sharing any authorized credential.
+    check_same_profile_endpoint_overlaps(profile)?;
+    Ok(())
+}
+
+/// Enforces SCB v0.1 §4.2.3: no two endpoints within a single profile may overlap on
+/// `(host, port)` while authorizing any common credential (`ADM-39..42`).
+pub(crate) fn check_same_profile_endpoint_overlaps(profile: &Profile) -> Result<(), ScbError> {
+    let all_creds: BTreeSet<&str> = profile.credentials.iter().map(|c| c.id.as_str()).collect();
+    for i in 0..profile.endpoints.len() {
+        let ep_a = &profile.endpoints[i];
+        let creds_a: BTreeSet<&str> = match &ep_a.credentials {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => all_creds.clone(),
+        };
+        for ep_b in &profile.endpoints[i + 1..] {
+            if !ep_a.overlaps(ep_b) {
+                continue;
+            }
+            let creds_b: BTreeSet<&str> = match &ep_b.credentials {
+                Some(list) => list.iter().map(String::as_str).collect(),
+                None => all_creds.clone(),
+            };
+            if let Some(shared) = creds_a.intersection(&creds_b).next() {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!(
+                        "profile '{}' declares overlapping endpoints '{}:{}' and '{}:{}' sharing credential '{shared}' (§4.2.3)",
+                        profile.id, ep_a.host, ep_a.port, ep_b.host, ep_b.port
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_profile(raw: &Value) -> Result<Profile, ScbError> {
+fn parse_profile(raw: &Value, mode: GrantMode) -> Result<Profile, ScbError> {
     let obj = expect_object(raw, "profile")?;
     reject_unknown_keys(
         obj,
@@ -230,15 +974,13 @@ fn parse_profile(raw: &Value) -> Result<Profile, ScbError> {
             "id",
             "display_name",
             "description",
-            "placeholder_prefix",
-            "required_capabilities",
             "credentials",
             "endpoints",
         ],
     )?;
     for meta_field in ["display_name", "description"] {
         if let Some(val) = obj.get(meta_field) {
-            if !val.is_null() && !val.is_string() {
+            if !val.is_string() {
                 return Err(ScbError::new(
                     ErrorCode::InvalidGrant,
                     format!("profile.{meta_field} must be string"),
@@ -263,30 +1005,6 @@ fn parse_profile(raw: &Value) -> Result<Profile, ScbError> {
         ));
     }
 
-    let placeholder_prefix = match obj.get("placeholder_prefix") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(pfx)) => {
-            if !is_valid_placeholder_prefix(pfx) {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    format!("invalid placeholder_prefix '{pfx}'"),
-                ));
-            }
-            Some(pfx.clone())
-        }
-        Some(_) => {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                "placeholder_prefix must be a string",
-            ));
-        }
-    };
-
-    let required_capabilities = match obj.get("required_capabilities") {
-        None => Vec::new(),
-        Some(val) => parse_capability_list(val, "profile.required_capabilities")?,
-    };
-
     let creds_val = obj
         .get("credentials")
         .and_then(Value::as_array)
@@ -303,7 +1021,7 @@ fn parse_profile(raw: &Value) -> Result<Profile, ScbError> {
     let mut credentials = Vec::with_capacity(creds_val.len());
     let mut cred_ids = BTreeSet::new();
     for item in creds_val {
-        let cred = parse_credential(item)?;
+        let cred = parse_credential(item, mode)?;
         if !cred_ids.insert(cred.id.clone()) {
             return Err(ScbError::new(
                 ErrorCode::InvalidGrant,
@@ -341,18 +1059,18 @@ fn parse_profile(raw: &Value) -> Result<Profile, ScbError> {
         endpoints.push(ep);
     }
 
-    Ok(Profile {
+    let profile = Profile {
         spec_version,
         id,
-        placeholder_prefix,
-        required_capabilities,
         credentials,
         endpoints,
-    })
+    };
+    check_same_profile_endpoint_overlaps(&profile)?;
+    Ok(profile)
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
+fn parse_credential(raw: &Value, mode: GrantMode) -> Result<CredentialDef, ScbError> {
     let obj = expect_object(raw, "credential")?;
     reject_unknown_keys(
         obj,
@@ -364,20 +1082,8 @@ fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
             "placements",
             "env",
             "files",
-            "description",
-            "display_name",
         ],
     )?;
-    for meta_field in ["description", "display_name"] {
-        if let Some(val) = obj.get(meta_field) {
-            if !val.is_null() && !val.is_string() {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    format!("credential.{meta_field} must be string"),
-                ));
-            }
-        }
-    }
 
     let id = require_non_empty_string(obj, "id", "credential")?;
     if !is_valid_identifier(&id) {
@@ -399,7 +1105,7 @@ fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
     };
 
     let placeholder_prefix = match obj.get("placeholder_prefix") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(pfx)) => {
             if !is_valid_placeholder_prefix(pfx) {
                 return Err(ScbError::new(
@@ -433,9 +1139,10 @@ fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
         ));
     }
     let mut placements = Vec::with_capacity(placements_val.len());
+    let mut seen_placement_keys = BTreeSet::new();
     for item in placements_val {
         let p = parse_placement(item)?;
-        if placements.contains(&p) {
+        if !seen_placement_keys.insert(canonical_placement_key(&p)) {
             return Err(ScbError::new(
                 ErrorCode::InvalidGrant,
                 format!("credential '{id}' declares duplicate placement"),
@@ -444,13 +1151,53 @@ fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
         placements.push(p);
     }
 
+    if mode == GrantMode::Inject
+        && (placements.len() != 1
+            || !matches!(
+                placements[0].kind,
+                PlacementKind::Authorization | PlacementKind::Header | PlacementKind::Query
+            ))
+    {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            format!(
+                "inject grant credential '{id}' must declare exactly one authorization/header/query placement"
+            ),
+        ));
+    }
+
     let mut env = Vec::new();
     if let Some(env_val) = obj.get("env") {
         let arr = env_val.as_array().ok_or_else(|| {
             ScbError::new(ErrorCode::InvalidGrant, "credential.env must be array")
         })?;
+        if arr.is_empty() {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "credential.env must not be empty",
+            ));
+        }
+        let mut seen_env = BTreeSet::new();
         for entry in arr {
-            env.push(parse_env_template(entry)?);
+            let name = entry.as_str().ok_or_else(|| {
+                ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "credential.env entries must be POSIX environment variable strings",
+                )
+            })?;
+            if !is_valid_env_name(name) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid env var name '{name}'"),
+                ));
+            }
+            if !seen_env.insert(name) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("duplicate env var '{name}' in credential '{id}'"),
+                ));
+            }
+            env.push(name.to_owned());
         }
     }
 
@@ -474,54 +1221,11 @@ fn parse_credential(raw: &Value) -> Result<CredentialDef, ScbError> {
     })
 }
 
-fn parse_env_template(raw: &Value) -> Result<EnvTemplate, ScbError> {
-    if let Some(s) = raw.as_str() {
-        if !is_valid_env_name(s) {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("invalid env var name '{s}'"),
-            ));
-        }
-        return Ok(EnvTemplate {
-            name: s.to_owned(),
-            template: None,
-        });
-    }
-    let obj = expect_object(raw, "env")?;
-    reject_unknown_keys(obj, "env", &["name", "template"])?;
-    let name = require_non_empty_string(obj, "name", "env")?;
-    if !is_valid_env_name(&name) {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("invalid env var name '{name}'"),
-        ));
-    }
-    let template = match obj.get("template") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            if contains_ctl(s) {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    "env.template contains control bytes",
-                ));
-            }
-            Some(s.clone())
-        }
-        Some(_) => {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                "env.template must be string",
-            ));
-        }
-    };
-    Ok(EnvTemplate { name, template })
-}
-
 fn parse_file_template(raw: &Value) -> Result<FileTemplate, ScbError> {
     let obj = expect_object(raw, "file")?;
     reject_unknown_keys(obj, "file", &["path", "content", "mode"])?;
     let path = require_non_empty_string(obj, "path", "file")?;
-    validate_template_file_path(&path)?;
+    let _ = canonicalize_guest_file_path(&path)?;
     let content = match obj.get("content") {
         Some(Value::String(s)) => s.clone(),
         _ => {
@@ -532,40 +1236,26 @@ fn parse_file_template(raw: &Value) -> Result<FileTemplate, ScbError> {
         }
     };
     let mode = match obj.get("mode") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty()
-                || !trimmed.bytes().all(|b| matches!(b, b'0'..=b'7'))
-                || u32::from_str_radix(trimmed, 8).is_err_and(|_| true)
-                || u32::from_str_radix(trimmed, 8).unwrap_or(u32::MAX) > 0o777
-            {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    format!("invalid file.mode '{s}'"),
-                ));
-            }
-            Some(trimmed.to_owned())
-        }
+        None => None,
         Some(Value::Number(num)) => {
             let Some(m) = num.as_u64() else {
                 return Err(ScbError::new(
                     ErrorCode::InvalidGrant,
-                    "file.mode integer must be non-negative",
+                    "file.mode must be a non-negative integer in 0..=511",
                 ));
             };
             if m > 0o777 {
                 return Err(ScbError::new(
                     ErrorCode::InvalidGrant,
-                    "file.mode integer must be in 0..=0o777",
+                    "file.mode integer must be in 0..=511",
                 ));
             }
-            Some(format!("{m:04o}"))
+            Some(u16::try_from(m).unwrap_or(0o600))
         }
         Some(_) => {
             return Err(ScbError::new(
                 ErrorCode::InvalidGrant,
-                "file.mode must be octal string or integer",
+                "file.mode must be an integer in 0..=511 (SCB §4.2.2)",
             ));
         }
     };
@@ -576,18 +1266,52 @@ fn parse_file_template(raw: &Value) -> Result<FileTemplate, ScbError> {
     })
 }
 
-fn validate_template_file_path(path: &str) -> Result<(), ScbError> {
-    if contains_ctl(path)
+/// Validates and canonicalizes a guest file path for collision detection (SCB §4.2.2, `ADM-37`).
+///
+/// Rejects empty paths, NUL or control bytes, backslashes, trailing `/`, and `.` or `..`
+/// segments, and collapses repeated `/` separators so `/root/.npmrc` and `/root///.npmrc`
+/// canonicalize to the same path.
+///
+/// # Errors
+/// Returns [`ErrorCode::InvalidGrant`] if the path is invalid.
+pub fn canonicalize_guest_file_path(path: &str) -> Result<String, ScbError> {
+    if path.is_empty()
+        || contains_ctl(path)
         || path.contains('\0')
         || path.contains('\\')
-        || path.split('/').any(|seg| seg == "..")
+        || path.ends_with('/')
     {
         return Err(ScbError::new(
             ErrorCode::InvalidGrant,
-            "file.path must not contain NUL, control bytes, backslashes, or '..' segments",
+            "file.path must be non-empty without NUL, control bytes, backslashes, or trailing '/'",
         ));
     }
-    Ok(())
+    let absolute = path.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "file.path must not contain '.' or '..' traversal segments",
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "file.path must contain at least one path segment",
+        ));
+    }
+    let joined = parts.join("/");
+    if absolute {
+        Ok(format!("/{joined}"))
+    } else {
+        Ok(joined)
+    }
 }
 
 fn empty_placement(kind: PlacementKind) -> Placement {
@@ -607,24 +1331,24 @@ fn parse_placement(raw: &Value) -> Result<Placement, ScbError> {
     let obj = expect_object(raw, "placement")?;
     let kind_str = require_non_empty_string(obj, "kind", "placement")?;
 
-    match kind_str.as_str() {
-        "authorization" => parse_authorization_placement(obj),
+    let placement = match kind_str.as_str() {
+        "authorization" => parse_authorization_placement(obj)?,
         "authorization_basic_password" => {
             reject_unknown_keys(obj, "placement", &["kind"])?;
-            Ok(empty_placement(PlacementKind::AuthorizationBasicPassword))
+            empty_placement(PlacementKind::AuthorizationBasicPassword)
         }
         "authorization_basic_username" => {
             reject_unknown_keys(obj, "placement", &["kind"])?;
-            Ok(empty_placement(PlacementKind::AuthorizationBasicUsername))
+            empty_placement(PlacementKind::AuthorizationBasicUsername)
         }
-        "header" => parse_header_placement(obj),
-        "query" => parse_query_placement(obj),
+        "header" => parse_header_placement(obj)?,
+        "query" => parse_query_placement(obj)?,
         "path_template" => {
             reject_unknown_keys(obj, "placement", &["kind", "pattern"])?;
             let pattern = require_non_empty_string(obj, "pattern", "placement")?;
             let mut p = empty_placement(PlacementKind::PathTemplate);
             p.pattern = Some(pattern);
-            Ok(p)
+            p
         }
         "aws_sigv4" => {
             reject_unknown_keys(obj, "placement", &["kind", "service", "region"])?;
@@ -633,12 +1357,201 @@ fn parse_placement(raw: &Value) -> Result<Placement, ScbError> {
             let mut p = empty_placement(PlacementKind::AwsSigV4);
             p.service = Some(service);
             p.region = Some(region);
-            Ok(p)
+            p
         }
-        other => Err(ScbError::new(
+        other => {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                format!("unsupported placement kind '{other}'"),
+            ));
+        }
+    };
+    validate_placement_struct(&placement)?;
+    Ok(placement)
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_placement_struct(p: &Placement) -> Result<(), ScbError> {
+    match p.kind {
+        PlacementKind::Authorization => {
+            let scheme = p.scheme.as_deref().ok_or_else(|| {
+                ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "authorization placement missing scheme",
+                )
+            })?;
+            let lower = scheme.to_ascii_lowercase();
+            if !is_valid_token(&lower) || lower == "basic" || lower == "aws4-hmac-sha256" {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid authorization scheme '{scheme}'"),
+                ));
+            }
+        }
+        PlacementKind::AuthorizationBasicPassword | PlacementKind::AuthorizationBasicUsername => {}
+        PlacementKind::Header => {
+            let name = p.name.as_deref().ok_or_else(|| {
+                ScbError::new(ErrorCode::InvalidGrant, "header placement missing name")
+            })?;
+            if name.len() > HEADER_NAME_MAX_LEN || name.starts_with(':') || !is_valid_token(name) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid header name '{name}'"),
+                ));
+            }
+            let lower = name.to_ascii_lowercase();
+            if FORBIDDEN_HEADER_TARGETS.contains(&lower.as_str()) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("header placement cannot target reserved header '{name}'"),
+                ));
+            }
+            if let Some(pfx) = p.prefix.as_deref() {
+                if pfx.len() > HEADER_VALUE_MAX_LEN
+                    || contains_ctl(pfx)
+                    || pfx.bytes().any(|b| b >= 0x80)
+                {
+                    return Err(ScbError::new(
+                        ErrorCode::InvalidGrant,
+                        "header placement prefix exceeds limits or contains non-ASCII/control bytes",
+                    ));
+                }
+            }
+        }
+        PlacementKind::Query => {
+            let param = p.param.as_deref().ok_or_else(|| {
+                ScbError::new(ErrorCode::InvalidGrant, "query placement missing param")
+            })?;
+            if param.is_empty()
+                || param.len() > 128
+                || param.bytes().any(|b| {
+                    !(0x21..=0x7e).contains(&b) || matches!(b, b'&' | b'=' | b'?' | b'#' | b'%')
+                })
+            {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    format!("invalid query param '{param}'"),
+                ));
+            }
+        }
+        PlacementKind::PathTemplate => {
+            let pattern = p.pattern.as_deref().ok_or_else(|| {
+                ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "path_template placement missing pattern",
+                )
+            })?;
+            validate_path_template_pattern(pattern)?;
+        }
+        PlacementKind::AwsSigV4 => {
+            let service = p.service.as_deref().ok_or_else(|| {
+                ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "aws_sigv4 placement missing service",
+                )
+            })?;
+            let region = p.region.as_deref().ok_or_else(|| {
+                ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "aws_sigv4 placement missing region",
+                )
+            })?;
+            if !is_valid_aws_service(service) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "aws_sigv4 placement service must be a valid lowercase AWS service identifier",
+                ));
+            }
+            if region != "*" && !is_valid_aws_service(region) {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "aws_sigv4 placement region must be a valid lowercase AWS region identifier or '*'",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_path_template_pattern(pattern: &str) -> Result<(), ScbError> {
+    const TOKEN: &str = "{credential}";
+    let Some(first) = pattern.find(TOKEN) else {
+        return Err(ScbError::new(
             ErrorCode::InvalidGrant,
-            format!("unsupported placement kind '{other}'"),
-        )),
+            "path_template pattern must contain '{credential}'",
+        ));
+    };
+    if pattern[first + TOKEN.len()..].contains(TOKEN) {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "path_template pattern must contain exactly one '{credential}' token",
+        ));
+    }
+    if !pattern.starts_with('/') {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "path_template pattern must start with '/'",
+        ));
+    }
+    for seg in pattern[1..].split('/') {
+        if seg == "." || seg == ".." {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "path_template pattern must not contain '.' or '..' segments",
+            ));
+        }
+        if seg.contains(TOKEN) && seg.contains('*') {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "path_template '{credential}' segment must not contain '*' wildcards",
+            ));
+        }
+    }
+    let substituted = pattern.replacen(TOKEN, "credential", 1);
+    if !is_valid_path_glob(&substituted) {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "path_template pattern has invalid path-glob syntax",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_aws_service(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Canonical deduplication/comparison key for a [`Placement`].
+pub(crate) fn canonical_placement_key(p: &Placement) -> String {
+    match p.kind {
+        PlacementKind::Authorization => {
+            format!(
+                "authorization:{}",
+                p.scheme.as_deref().unwrap_or_default().to_ascii_lowercase()
+            )
+        }
+        PlacementKind::AuthorizationBasicPassword => "authorization_basic_password".to_owned(),
+        PlacementKind::AuthorizationBasicUsername => "authorization_basic_username".to_owned(),
+        PlacementKind::Header => format!(
+            "header:{}:{}",
+            p.name.as_deref().unwrap_or_default().to_ascii_lowercase(),
+            p.prefix.as_deref().unwrap_or_default()
+        ),
+        PlacementKind::Query => format!("query:{}", p.param.as_deref().unwrap_or_default()),
+        PlacementKind::PathTemplate => {
+            format!("path_template:{}", p.pattern.as_deref().unwrap_or_default())
+        }
+        PlacementKind::AwsSigV4 => format!(
+            "aws_sigv4:{}:{}",
+            p.service.as_deref().unwrap_or_default(),
+            p.region.as_deref().unwrap_or_default()
+        ),
     }
 }
 
@@ -663,33 +1576,10 @@ fn parse_authorization_placement(obj: &Map<String, Value>) -> Result<Placement, 
 fn parse_header_placement(obj: &Map<String, Value>) -> Result<Placement, ScbError> {
     reject_unknown_keys(obj, "placement", &["kind", "name", "prefix"])?;
     let name = require_non_empty_string(obj, "name", "placement")?;
-    if name.len() > HEADER_NAME_MAX_LEN || !is_valid_token(&name) {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("invalid header name '{name}'"),
-        ));
-    }
     let lower = name.to_ascii_lowercase();
-    if FORBIDDEN_HEADER_TARGETS.contains(&lower.as_str()) {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("header placement cannot target reserved header '{name}'"),
-        ));
-    }
     let prefix = match obj.get("prefix") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(pfx)) => {
-            if pfx.len() > HEADER_VALUE_MAX_LEN
-                || contains_ctl(pfx)
-                || pfx.bytes().any(|b| b >= 0x80)
-            {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    "header placement prefix exceeds limits or contains non-ASCII/control bytes",
-                ));
-            }
-            Some(pfx.clone())
-        }
+        None => None,
+        Some(Value::String(pfx)) => Some(pfx.clone()),
         Some(_) => {
             return Err(ScbError::new(
                 ErrorCode::InvalidGrant,
@@ -706,17 +1596,6 @@ fn parse_header_placement(obj: &Map<String, Value>) -> Result<Placement, ScbErro
 fn parse_query_placement(obj: &Map<String, Value>) -> Result<Placement, ScbError> {
     reject_unknown_keys(obj, "placement", &["kind", "param"])?;
     let param = require_non_empty_string(obj, "param", "placement")?;
-    if param.len() > 128
-        || contains_ctl(&param)
-        || param
-            .bytes()
-            .any(|b| matches!(b, b'&' | b'=' | b'?' | b'#' | b' '))
-    {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("invalid query param '{param}'"),
-        ));
-    }
     let mut p = empty_placement(PlacementKind::Query);
     p.param = Some(param);
     Ok(p)
@@ -727,7 +1606,13 @@ fn parse_endpoint(raw: &Value) -> Result<Endpoint, ScbError> {
     reject_unknown_keys(obj, "endpoint", &["host", "port", "rules", "credentials"])?;
 
     let raw_host = require_non_empty_string(obj, "host", "endpoint")?;
-    let host = validate_endpoint_host(&raw_host)?;
+    if !is_valid_host_pattern(&raw_host) {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            format!("invalid endpoint host '{raw_host}'"),
+        ));
+    }
+    let host = raw_host;
 
     let port = match obj.get("port") {
         None => 443,
@@ -755,8 +1640,14 @@ fn parse_endpoint(raw: &Value) -> Result<Endpoint, ScbError> {
     };
 
     let credentials = match obj.get("credentials") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(ScbError::new(
+                    ErrorCode::InvalidGrant,
+                    "endpoint.credentials must not be empty",
+                ));
+            }
             let mut ids = Vec::with_capacity(arr.len());
             for item in arr {
                 let s = item.as_str().ok_or_else(|| {
@@ -778,7 +1669,7 @@ fn parse_endpoint(raw: &Value) -> Result<Endpoint, ScbError> {
         Some(_) => {
             return Err(ScbError::new(
                 ErrorCode::InvalidGrant,
-                "endpoint.credentials must be array",
+                "endpoint.credentials must be non-empty array",
             ));
         }
     };
@@ -839,13 +1730,13 @@ fn parse_rule(raw: &Value) -> Result<Rule, ScbError> {
                 let m = item.as_str().ok_or_else(|| {
                     ScbError::new(ErrorCode::InvalidGrant, "rule.methods entry must be string")
                 })?;
-                if m.is_empty() || !is_valid_token(m) {
+                if !is_valid_uppercase_http_method(m) {
                     return Err(ScbError::new(
                         ErrorCode::InvalidGrant,
-                        format!("invalid HTTP method '{m}'"),
+                        format!("invalid HTTP method '{m}' (must be uppercase RFC 9110 method)"),
                     ));
                 }
-                out.push(m.to_ascii_uppercase());
+                out.push(m.to_owned());
             }
             Some(out)
         }
@@ -871,14 +1762,7 @@ fn parse_rule(raw: &Value) -> Result<Rule, ScbError> {
                 let p = item.as_str().ok_or_else(|| {
                     ScbError::new(ErrorCode::InvalidGrant, "rule.paths entry must be string")
                 })?;
-                if !p.starts_with('/')
-                    || contains_ctl(p)
-                    || p.contains('\\')
-                    || p.contains('?')
-                    || p.contains('#')
-                    || p.contains('%')
-                    || p.bytes().any(|b| b.is_ascii_whitespace() || b >= 0x80)
-                {
+                if !is_valid_path_glob(p) {
                     return Err(ScbError::new(
                         ErrorCode::InvalidGrant,
                         format!("invalid rule path pattern '{p}'"),
@@ -903,6 +1787,46 @@ fn parse_rule(raw: &Value) -> Result<Rule, ScbError> {
     })
 }
 
+fn is_valid_uppercase_http_method(m: &str) -> bool {
+    !m.is_empty()
+        && m.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn is_valid_path_glob(p: &str) -> bool {
+    if !p.starts_with('/')
+        || contains_ctl(p)
+        || p.contains('\\')
+        || p.contains('?')
+        || p.contains('#')
+        || p.contains('%')
+        || p.bytes().any(|b| b.is_ascii_whitespace() || b >= 0x80)
+    {
+        return false;
+    }
+    if p == "/" {
+        return true;
+    }
+    let trimmed = &p[1..];
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if seg.is_empty() {
+            if !is_last {
+                return false;
+            }
+            continue;
+        }
+        if *seg == "." || *seg == ".." {
+            return false;
+        }
+        if seg.contains("**") && *seg != "**" {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_bindings(
     raw: &Value,
     profile: &Profile,
@@ -920,14 +1844,12 @@ fn parse_bindings(
         }
     }
 
-    let profile_prefix = profile
-        .placeholder_prefix
-        .as_deref()
-        .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
-
     let mut out = BTreeMap::new();
     for cred in &profile.credentials {
-        let expected_prefix = cred.placeholder_prefix.as_deref().unwrap_or(profile_prefix);
+        let expected_prefix = cred
+            .placeholder_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_PLACEHOLDER_PREFIX);
         let Some(entry) = obj.get(&cred.id) else {
             if !cred.required {
                 continue;
@@ -940,27 +1862,11 @@ fn parse_bindings(
         let b_obj = expect_object(entry, "binding")?;
         reject_unknown_keys(b_obj, "binding", &["placeholder", "secret"])?;
 
-        if mode == GrantMode::Inject {
-            if cred.placements.len() != 1
-                || !matches!(
-                    cred.placements[0].kind,
-                    PlacementKind::Authorization | PlacementKind::Header | PlacementKind::Query
-                )
-            {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    format!(
-                        "inject grant credential '{}' must declare exactly one authorization/header/query placement",
-                        cred.id
-                    ),
-                ));
-            }
-            if b_obj.contains_key("placeholder") {
-                return Err(ScbError::new(
-                    ErrorCode::InvalidGrant,
-                    "inject grant binding must omit placeholder",
-                ));
-            }
+        if mode == GrantMode::Inject && b_obj.contains_key("placeholder") {
+            return Err(ScbError::new(
+                ErrorCode::InvalidGrant,
+                "inject grant binding must omit placeholder",
+            ));
         }
 
         let placeholder = match mode {
@@ -990,12 +1896,19 @@ fn parse_bindings(
     Ok(out)
 }
 
-fn validate_secret_against_placements(
+pub(crate) fn validate_secret_against_placements(
     cred: &CredentialDef,
     secret: &ResolvedSecret,
 ) -> Result<(), ScbError> {
     let ResolvedSecret::Inline(val) = secret;
     let raw = val.expose();
+    if raw.is_empty() || raw.len() > HEADER_VALUE_MAX_LEN || contains_ctl(raw) || raw.contains('\0')
+    {
+        return Err(ScbError::new(
+            ErrorCode::InvalidGrant,
+            "secret value is empty, oversized, or contains NUL/control bytes",
+        ));
+    }
     for p in &cred.placements {
         match p.kind {
             PlacementKind::AuthorizationBasicUsername if raw.contains(':') => {
@@ -1004,12 +1917,12 @@ fn validate_secret_against_placements(
                     "secret bound to authorization_basic_username must not contain ':'",
                 ));
             }
-            PlacementKind::Header | PlacementKind::Authorization
-                if raw.bytes().any(|b| b >= 0x80) =>
+            PlacementKind::Header | PlacementKind::Authorization | PlacementKind::AwsSigV4
+                if raw.bytes().any(|b| !(0x20..=0x7e).contains(&b)) =>
             {
                 return Err(ScbError::new(
                     ErrorCode::InvalidGrant,
-                    "secret bound to header placement must be ASCII",
+                    "secret bound to header or aws_sigv4 placement must be printable ASCII",
                 ));
             }
             _ => {}
@@ -1029,7 +1942,7 @@ fn parse_resolved_secret(raw: &Value) -> Result<ResolvedSecret, ScbError> {
     }
     reject_unknown_keys(obj, "secret", &["kind", "value"])?;
     let value = require_non_empty_string(obj, "value", "secret")?;
-    if contains_ctl(&value) || value.len() > HEADER_VALUE_MAX_LEN {
+    if contains_ctl(&value) || value.contains('\0') || value.len() > HEADER_VALUE_MAX_LEN {
         return Err(ScbError::new(
             ErrorCode::InvalidGrant,
             "secret value contains control bytes or exceeds max header value size",
@@ -1046,9 +1959,6 @@ pub(crate) fn collect_capabilities(
     let mut set = BTreeSet::new();
     set.insert(Capability::Core);
     for cap in grant_declared {
-        set.insert(cap.clone());
-    }
-    for cap in &profile.required_capabilities {
         set.insert(cap.clone());
     }
     if mode == GrantMode::Inject {
@@ -1081,29 +1991,6 @@ pub(crate) fn collect_capabilities(
     set.into_iter().collect()
 }
 
-fn parse_capability_list(val: &Value, context: &str) -> Result<Vec<Capability>, ScbError> {
-    let arr = val.as_array().ok_or_else(|| {
-        ScbError::new(ErrorCode::InvalidGrant, format!("{context} must be array"))
-    })?;
-    let mut caps = Vec::with_capacity(arr.len());
-    for item in arr {
-        let s = item.as_str().ok_or_else(|| {
-            ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("{context} entry must be string"),
-            )
-        })?;
-        if s.is_empty() {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("{context} entry must not be empty"),
-            ));
-        }
-        caps.push(Capability::parse(s));
-    }
-    Ok(caps)
-}
-
 pub(crate) fn validate_placeholder(ph: &str, expected_prefix: &str) -> Result<(), ScbError> {
     if ph.len() > PLACEHOLDER_MAX_LEN || !ph.starts_with(expected_prefix) {
         return Err(ScbError::new(
@@ -1127,71 +2014,22 @@ pub(crate) fn validate_placeholder(ph: &str, expected_prefix: &str) -> Result<()
     Ok(())
 }
 
-fn validate_endpoint_host(raw: &str) -> Result<String, ScbError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('@')
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f || b >= 0x80)
-    {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("invalid endpoint host '{raw}'"),
-        ));
-    }
-    let norm = normalize_host(trimmed);
-    if norm.is_empty() {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            "endpoint host must not be empty",
-        ));
-    }
-    // SCB §4.1: leading wildcard `*.domain` must have at least two concrete labels after `*.`.
-    if let Some(rest) = norm.strip_prefix("*.") {
-        if rest.is_empty()
-            || rest.contains('*')
-            || !rest.contains('.')
-            || rest.parse::<std::net::IpAddr>().is_ok()
-            || !is_valid_dns_domain(rest)
-        {
-            return Err(ScbError::new(
-                ErrorCode::InvalidGrant,
-                format!("invalid wildcard endpoint host '{raw}'"),
-            ));
-        }
-    } else if norm.contains('*') {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("wildcard '*' is only allowed as a leading '*.domain' prefix: '{raw}'"),
-        ));
-    } else if norm.matches(':').count() == 1 {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("endpoint host must not include port '{raw}'"),
-        ));
-    } else if !is_valid_concrete_host(&norm) {
-        return Err(ScbError::new(
-            ErrorCode::InvalidGrant,
-            format!("invalid endpoint host '{raw}'"),
-        ));
-    }
-    Ok(norm)
-}
-
-fn expect_object<'a>(val: &'a Value, context: &str) -> Result<&'a Map<String, Value>, ScbError> {
+pub(crate) fn expect_object<'a>(
+    val: &'a Value,
+    context: &str,
+) -> Result<&'a Map<String, Value>, ScbError> {
     val.as_object()
         .ok_or_else(|| ScbError::new(ErrorCode::InvalidGrant, format!("{context} must be object")))
 }
 
-fn reject_unknown_keys(
+/// Rejects any key not in `allowed` except SCB v0.1 `x-*` extension fields (`ADM-13`).
+pub(crate) fn reject_unknown_keys(
     obj: &Map<String, Value>,
     context: &str,
     allowed: &[&str],
 ) -> Result<(), ScbError> {
     for key in obj.keys() {
-        if key.starts_with("x-") || key.starts_with("x_") {
+        if key.starts_with("x-") {
             continue;
         }
         if !allowed.contains(&key.as_str()) {
@@ -1204,7 +2042,7 @@ fn reject_unknown_keys(
     Ok(())
 }
 
-fn require_non_empty_string(
+pub(crate) fn require_non_empty_string(
     obj: &Map<String, Value>,
     field: &str,
     context: &str,
@@ -1296,7 +2134,7 @@ fn is_valid_token(s: &str) -> bool {
         })
 }
 
-fn contains_ctl(s: &str) -> bool {
+pub(crate) fn contains_ctl(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
@@ -1333,13 +2171,20 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_grant_and_x_extensions() {
+    fn accepts_valid_grant_and_x_hyphen_extensions_only() {
         let mut g = minimal_grant();
         g["x-debug-id"] = json!("ok");
-        g["profile"]["x_note"] = json!(123);
+        g["profile"]["x-note"] = json!(123);
         let parsed = parse_resolved_grant(&g).unwrap();
         assert_eq!(parsed.grant_id, "gr-1");
         assert!(parsed.effective_capabilities.contains(&Capability::Core));
+
+        let mut g_underscore = minimal_grant();
+        g_underscore["profile"]["x_note"] = json!(123);
+        assert_eq!(
+            parse_resolved_grant(&g_underscore).unwrap_err().code,
+            ErrorCode::InvalidGrant
+        );
     }
 
     #[test]
@@ -1360,13 +2205,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_expires_at_and_unsupported_capabilities() {
+    fn rejects_empty_expires_at_null_without_option_and_unsupported_capabilities() {
         let mut g = minimal_grant();
         g["expires_at"] = json!("");
         assert_eq!(
             parse_resolved_grant(&g).unwrap_err().code,
             ErrorCode::InvalidGrant
         );
+
+        let mut g_null = minimal_grant();
+        g_null["expires_at"] = json!(null);
+        assert_eq!(
+            parse_resolved_grant(&g_null).unwrap_err().code,
+            ErrorCode::InvalidGrant
+        );
+        assert!(parse_resolved_grant_with_options(
+            &g_null,
+            AdmissionOptions {
+                allow_non_expiring: true
+            }
+        )
+        .is_ok());
 
         let mut g2 = minimal_grant();
         g2["profile"]["credentials"][0]["placements"] =
@@ -1381,7 +2240,7 @@ mod tests {
         let g1 = json!({
             "spec_version": "0.1",
             "grant_id": "inj-1",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "inject",
             "profile": {
                 "spec_version": "0.1",
@@ -1394,7 +2253,7 @@ mod tests {
         let g2 = json!({
             "spec_version": "0.1",
             "grant_id": "inj-2",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "inject",
             "profile": {
                 "spec_version": "0.1",
@@ -1410,7 +2269,6 @@ mod tests {
 
     #[test]
     fn enforces_scb_4_1_identifiers_prefixes_and_percent_free_path_globs() {
-        // Profile IDs allow dots (up to 64 chars); grant/credential IDs reject dots and >64 chars.
         let mut g_profile_dot = minimal_grant();
         g_profile_dot["profile"]["id"] = json!("acme.github.v1");
         assert!(parse_resolved_grant(&g_profile_dot).is_ok());
@@ -1446,16 +2304,23 @@ mod tests {
             ErrorCode::InvalidGrant
         );
 
-        // Placeholder prefix: 1..=32 [A-Za-z0-9_-], no dots.
+        // Placeholder prefix: credential-only, 1..=32 [A-Za-z0-9_-], no dots.
+        let mut g_pfx_profile = minimal_grant();
+        g_pfx_profile["profile"]["placeholder_prefix"] = json!("scb_ph_");
+        assert_eq!(
+            parse_resolved_grant(&g_pfx_profile).unwrap_err().code,
+            ErrorCode::InvalidGrant
+        );
+
         let mut g_pfx_dot = minimal_grant();
-        g_pfx_dot["profile"]["placeholder_prefix"] = json!("scb.ph_");
+        g_pfx_dot["profile"]["credentials"][0]["placeholder_prefix"] = json!("scb.ph_");
         assert_eq!(
             parse_resolved_grant(&g_pfx_dot).unwrap_err().code,
             ErrorCode::InvalidGrant
         );
 
         let mut g_pfx_long = minimal_grant();
-        g_pfx_long["profile"]["placeholder_prefix"] = json!("p".repeat(33));
+        g_pfx_long["profile"]["credentials"][0]["placeholder_prefix"] = json!("p".repeat(33));
         assert_eq!(
             parse_resolved_grant(&g_pfx_long).unwrap_err().code,
             ErrorCode::InvalidGrant

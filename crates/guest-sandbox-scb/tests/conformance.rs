@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use guest_sandbox_scb::proxy::{AsyncStream, BoxedAsyncStream};
 use guest_sandbox_scb::{
-    parse_resolved_grants, CertAuthority, Clock, GrantStore, ScbError, ScbProxy, UpstreamDialer,
+    AdmissionOptions as ScbAdmissionOptions, CertAuthority, Clock, GrantSet, GrantStore, ScbError,
+    ScbProxy, UpstreamDialer,
 };
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -31,401 +32,33 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
-#[derive(Debug, Clone, Copy)]
-struct KnownDivergence {
-    key: &'static str,
-    reason: &'static str,
-}
-
-// Explicit allowlists of canonical SCB v0.1 conformance vectors that currently
-// fail on `guest-sandbox-scb` and are scheduled to be fixed in Stage A PR 4.
-//
-// `assert_divergences_match` enforces TWO invariants:
-// 1. Every unlisted vector/step MUST pass (zero regressions).
-// 2. Every listed entry MUST currently fail (zero stale entries — PR 4 deletes
-//    each entry as it fixes the underlying bug until all lists reach 0).
-const KNOWN_ADMISSION_DIVERGENCES: &[KnownDivergence] = &[
-    KnownDivergence {
-        key: "ADM-06",
-        reason: "PR 4: reject non-standard required_capabilities key on grant",
-    },
-    KnownDivergence {
-        key: "ADM-07",
-        reason: "PR 4: reject non-standard required_capabilities key on profile",
-    },
-    KnownDivergence {
-        key: "ADM-08",
-        reason: "PR 4: reject profile-level placeholder_prefix (credential-only)",
-    },
-    KnownDivergence {
-        key: "ADM-09",
-        reason: "PR 4: reject display_name/description on credential declaration",
-    },
-    KnownDivergence {
-        key: "ADM-10",
-        reason: "PR 4: reject object templates in credential.env[] (POSIX string[] only)",
-    },
-    KnownDivergence {
-        key: "ADM-11",
-        reason: "PR 4: reject octal string files[].mode (integer 0..=511 only)",
-    },
-    KnownDivergence {
-        key: "ADM-13",
-        reason: "PR 4: reject x_ underscore extension keys (x- prefix only)",
-    },
-    KnownDivergence {
-        key: "ADM-14",
-        reason: "PR 4: reject uppercase endpoint.host instead of normalizing",
-    },
-    KnownDivergence {
-        key: "ADM-15",
-        reason: "PR 4: reject trailing dot in endpoint.host instead of stripping",
-    },
-    KnownDivergence {
-        key: "ADM-17",
-        reason: "PR 4: reject numeric/IPv4 wildcard endpoint.host (*.1.2.3)",
-    },
-    KnownDivergence {
-        key: "ADM-18",
-        reason: "PR 4: reject lowercase rule.methods instead of normalizing",
-    },
-    KnownDivergence {
-        key: "ADM-19",
-        reason: "PR 4: reject empty endpoint.credentials array (minItems: 1)",
-    },
-    KnownDivergence {
-        key: "ADM-21",
-        reason: "PR 4: reject expires_at: null by default when allow_non_expiring is false",
-    },
-    KnownDivergence {
-        key: "ADM-25",
-        reason: "PR 4: reject placeholder equal to or substring of secret",
-    },
-    KnownDivergence {
-        key: "ADM-30",
-        reason: "PR 4: return scb_grant_conflict (not scb_invalid_grant) on duplicate grant_id",
-    },
-    KnownDivergence {
-        key: "ADM-31",
-        reason: "PR 4: return scb_grant_conflict (not scb_invalid_grant) on duplicate placeholder",
-    },
-    KnownDivergence {
-        key: "ADM-32",
-        reason: "PR 4: reject colliding env[] names across placeholder grants with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "ADM-35",
-        reason: "PR 4: validate aws_sigv4 service/secret syntax (scb_invalid_grant) before capability check",
-    },
-    KnownDivergence {
-        key: "ADM-36",
-        reason: "PR 4: reject placeholder wrapping or containing real secret material",
-    },
-    KnownDivergence {
-        key: "ADM-37",
-        reason: "PR 4: reject colliding canonicalized files[].path across grants with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "ADM-39",
-        reason: "PR 4: reject same-profile overlapping endpoints (wildcard-first, placeholder)",
-    },
-    KnownDivergence {
-        key: "ADM-40",
-        reason: "PR 4: reject same-profile overlapping endpoints (exact-first, placeholder)",
-    },
-    KnownDivergence {
-        key: "ADM-41",
-        reason: "PR 4: reject same-profile overlapping endpoints (wildcard-first, inject)",
-    },
-    KnownDivergence {
-        key: "ADM-42",
-        reason: "PR 4: reject same-profile overlapping endpoints (exact-first, inject)",
-    },
-];
-
-const KNOWN_LIFECYCLE_DIVERGENCES: &[KnownDivergence] = &[
-    KnownDivergence {
-        key: "LFC-01#2/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "LFC-02#0",
-        reason: "PR 4: §7.2 refresh_grant must reject widening host with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "LFC-02#1",
-        reason: "PR 4: §7.2 refresh_grant must reject removing deny rule with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "LFC-02#2",
-        reason: "PR 4: §7.2 refresh_grant must reject changing placeholder with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "LFC-02#3",
-        reason: "PR 4: §7.2 refresh_grant must reject changing mode with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "LFC-02#4",
-        reason: "PR 4: cascading from LFC-02#0..3 mutating active grant instead of rejecting",
-    },
-    KnownDivergence {
-        key: "LFC-03#1",
-        reason: "PR 4: §7.2 refresh_grant must reject reviving revoked placeholder grant_id",
-    },
-    KnownDivergence {
-        key: "LFC-03#2",
-        reason: "PR 4: §7.2 refresh_grant must reject reviving revoked grant_id even with new placeholder",
-    },
-    KnownDivergence {
-        key: "LFC-03#3/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "LFC-04#1",
-        reason: "PR 4: §7.2 refresh_grant must reject reviving revoked inject grant_id",
-    },
-    KnownDivergence {
-        key: "LFC-04#2",
-        reason: "PR 4: cascading from LFC-04#1 reviving revoked inject grant",
-    },
-    KnownDivergence {
-        key: "LFC-05#1",
-        reason: "PR 4: §7.2 owner_replace must reject reusing permanently tombstoned placeholder (same grant_id)",
-    },
-    KnownDivergence {
-        key: "LFC-05#2",
-        reason: "PR 4: §7.2 owner_replace must reject reusing permanently tombstoned placeholder (new grant_id)",
-    },
-    KnownDivergence {
-        key: "LFC-05#3",
-        reason: "PR 4: cascading from LFC-05#1..2 clearing revoked placeholder tombstone",
-    },
-    KnownDivergence {
-        key: "LFC-05#3/error_body",
-        reason: "PR 4: cascading from LFC-05#3 returning 200 and canonical error_body schema",
-    },
-    KnownDivergence {
-        key: "LFC-06#2/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "LFC-07#0",
-        reason: "PR 4: §7.2 owner_replace retaining active placeholder must reject widening",
-    },
-    KnownDivergence {
-        key: "LFC-07#2/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "LFC-09#0",
-        reason: "PR 4: §7.2 owner_replace must reject swapping active placeholders across grant_ids",
-    },
-    KnownDivergence {
-        key: "LFC-09#1",
-        reason: "PR 4: §7.2 owner_replace must reject migrating active placeholder to a new grant_id",
-    },
-    KnownDivergence {
-        key: "LFC-09#2",
-        reason: "PR 4: cascading from LFC-09#0..1 migrating placeholder onto widened wildcard grant",
-    },
-    KnownDivergence {
-        key: "LFC-09#2/error_body",
-        reason: "PR 4: cascading from LFC-09#2 returning 200 and canonical error_body schema",
-    },
-];
-
-const KNOWN_WIRE_DIVERGENCES: &[KnownDivergence] = &[
-    KnownDivergence {
-        key: "SCB-04#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-04#1/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-05#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-06#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-07#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-07#1/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-08#2/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-09#3/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-09#4",
-        reason: "PR 4: §7.2 set_grants must reject reusing permanently tombstoned placeholder with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "SCB-09#5",
-        reason: "PR 4: cascading from SCB-09#4 clearing revoked placeholder tombstone",
-    },
-    KnownDivergence {
-        key: "SCB-09#5/error_body",
-        reason: "PR 4: cascading from SCB-09#5 returning 200 and canonical error_body schema",
-    },
-    KnownDivergence {
-        key: "SCB-10#4",
-        reason: "PR 4: §7.2 set_grants retaining active placeholder must reject widening host with scb_grant_conflict",
-    },
-    KnownDivergence {
-        key: "SCB-10#5",
-        reason: "PR 4: cascading from SCB-10#4 overwriting grant with widened secret-v3-widened",
-    },
-    KnownDivergence {
-        key: "SCB-12#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-15#1/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#0/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#1/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#2/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#3/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#4/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#5/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#6",
-        reason: "PR 4: reject matrix/path-parameter dot-segment smuggling (..;foo=bar) with 400 scb_malformed_path",
-    },
-    KnownDivergence {
-        key: "SCB-16#6/error_body",
-        reason: "PR 4: cascading from SCB-16#6 returning 200 and canonical error_body schema",
-    },
-    KnownDivergence {
-        key: "SCB-16#7/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#8",
-        reason: "PR 4: reject percent-encoded '?' (%3f) in path with 400 scb_malformed_path",
-    },
-    KnownDivergence {
-        key: "SCB-16#8/error_body",
-        reason: "PR 4: cascading from SCB-16#8 returning 200 and canonical error_body schema",
-    },
-    KnownDivergence {
-        key: "SCB-16#9/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-    KnownDivergence {
-        key: "SCB-16#10",
-        reason: "PR 4: forward canonicalized path (/v1/ok) instead of raw /v1/a/../ok upstream",
-    },
-    KnownDivergence {
-        key: "SCB-16#11",
-        reason: "PR 4: forward canonicalized path (/v1/ok) instead of raw /v1//ok upstream",
-    },
-    KnownDivergence {
-        key: "SCB-16#12",
-        reason: "PR 4: forward canonicalized path (/v1/ok) instead of raw /v1/%6fk upstream",
-    },
-    KnownDivergence {
-        key: "SCB-19#1/error_body",
-        reason: "PR 4: emit canonical {\"error\":\"scb_...\"} key instead of {\"error_code\":...}",
-    },
-];
-
 fn specs_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs")
 }
 
-fn assert_divergences_match(
-    suite: &str,
-    results: &BTreeMap<String, Result<(), String>>,
-    known: &[KnownDivergence],
-) {
-    let mut known_map: BTreeMap<&str, &str> = BTreeMap::new();
-    for entry in known {
-        assert!(
-            known_map.insert(entry.key, entry.reason).is_none(),
-            "{suite}: duplicate KNOWN_DIVERGENCES entry '{}'",
-            entry.key
-        );
-    }
-
-    let mut unexpected_failures = Vec::new();
-    let mut stale_allowlist = Vec::new();
+fn assert_all_passed(suite: &str, results: &BTreeMap<String, Result<(), String>>) {
+    let mut failures = Vec::new();
     let mut passed_count = 0usize;
-    let mut known_failing_count = 0usize;
 
     for (key, outcome) in results {
-        match (outcome, known_map.contains_key(key.as_str())) {
-            (Ok(()), false) => passed_count += 1,
-            (Ok(()), true) => stale_allowlist.push(format!(
-                "{key} (now passes; remove from KNOWN_*_DIVERGENCES — was: {})",
-                known_map[key.as_str()]
-            )),
-            (Err(_), true) => known_failing_count += 1,
-            (Err(msg), false) => unexpected_failures.push(format!("{key}: {msg}")),
-        }
-    }
-
-    for key in known_map.keys() {
-        if !results.contains_key(*key) {
-            stale_allowlist.push(format!(
-                "{key} (key was never executed by {suite}; remove or fix key)"
-            ));
+        match outcome {
+            Ok(()) => passed_count += 1,
+            Err(msg) => failures.push(format!("{key}: {msg}")),
         }
     }
 
     eprintln!(
-        "[{suite}] total={} passing={} known_divergences={}",
+        "[{suite}] total={} passing={} failures={}",
         results.len(),
         passed_count,
-        known_failing_count
+        failures.len()
     );
 
     assert!(
-        unexpected_failures.is_empty() && stale_allowlist.is_empty(),
-        "{suite} conformance check failed:\n\nUnexpected failures ({}):\n  {}\n\nStale KNOWN_DIVERGENCES ({}):\n  {}",
-        unexpected_failures.len(),
-        if unexpected_failures.is_empty() {
-            "(none)".to_owned()
-        } else {
-            unexpected_failures.join("\n  ")
-        },
-        stale_allowlist.len(),
-        if stale_allowlist.is_empty() {
-            "(none)".to_owned()
-        } else {
-            stale_allowlist.join("\n  ")
-        },
+        failures.is_empty(),
+        "{suite} conformance check failed ({} failures):\n  {}",
+        failures.len(),
+        failures.join("\n  "),
     );
 }
 
@@ -683,13 +316,15 @@ struct AdmissionExpected {
 }
 
 fn evaluate_admission_case(case: &AdmissionCase) -> Result<(), String> {
-    let _ = case.options.allow_non_expiring;
-    let res = parse_resolved_grants(&case.grants);
+    let options = ScbAdmissionOptions {
+        allow_non_expiring: case.options.allow_non_expiring,
+    };
+    let res = GrantSet::admit_json(&case.grants, options);
 
     if case.expected.ok {
-        let grants = res.map_err(|err| format!("expected ok=true, got error: {err}"))?;
+        let grant_set = res.map_err(|err| format!("expected ok=true, got error: {err}"))?;
         let mut actual_caps = BTreeSet::new();
-        for g in &grants {
+        for g in grant_set.grants() {
             for cap in &g.effective_capabilities {
                 actual_caps.insert(cap.as_str().to_owned());
             }
@@ -709,7 +344,7 @@ fn evaluate_admission_case(case: &AdmissionCase) -> Result<(), String> {
     } else {
         let Err(err) = res else {
             return Err(format!(
-                "expected error {:?}, but parse_resolved_grants succeeded",
+                "expected error {:?}, but GrantSet::admit_json succeeded",
                 case.expected.error
             ));
         };
@@ -749,7 +384,7 @@ fn scb_v0_1_admission_conformance_corpus() {
         results.insert(case.id.clone(), outcome);
     }
 
-    assert_divergences_match("ADM-01..44", &results, KNOWN_ADMISSION_DIVERGENCES);
+    assert_all_passed("ADM-01..44", &results);
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,14 +1032,10 @@ fn check_expected_response(
     if let Some(expected_code) = exp.error_code.as_deref() {
         match serde_json::from_slice::<Value>(&resp.body) {
             Ok(json_val) => {
-                let got_code = json_val
-                    .get("error")
-                    .or_else(|| json_val.get("error_code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let got_code = json_val.get("error").and_then(Value::as_str).unwrap_or("");
                 if got_code != expected_code {
                     record_err(format!(
-                        "error_code mismatch: got '{got_code}', expected '{expected_code}' (body: {body_str})"
+                        "error mismatch: got '{got_code}', expected '{expected_code}' (body: {body_str})"
                     ));
                 }
             }
@@ -1546,6 +1177,57 @@ struct LifecycleMutationExpect {
     tombstoned_placeholders: Option<Vec<String>>,
 }
 
+fn check_lifecycle_diff(
+    op: &str,
+    diff: &guest_sandbox_scb::StoreDiff,
+    exp: &LifecycleMutationExpect,
+) -> Result<(), String> {
+    if !exp.ok {
+        return Err(format!(
+            "expected error {:?}, but {op} succeeded",
+            exp.error
+        ));
+    }
+    if let Some(expected_retire) = &exp.retire_grant_ids {
+        if &diff.retire_grant_ids != expected_retire {
+            return Err(format!(
+                "retire_grant_ids mismatch: got {:?}, expected {:?}",
+                diff.retire_grant_ids, expected_retire
+            ));
+        }
+    }
+    if let Some(expected_tombstones) = &exp.tombstoned_placeholders {
+        let mut exp_sorted = expected_tombstones.clone();
+        exp_sorted.sort();
+        if diff.tombstoned_placeholders != exp_sorted {
+            return Err(format!(
+                "tombstoned_placeholders mismatch: got {:?}, expected {:?}",
+                diff.tombstoned_placeholders, exp_sorted
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_lifecycle_err(
+    op: &str,
+    err: &ScbError,
+    exp: &LifecycleMutationExpect,
+) -> Result<(), String> {
+    if exp.ok {
+        return Err(format!("expected {op} ok=true, got {err}"));
+    }
+    if let Some(expected_err) = exp.error.as_deref() {
+        if err.code.as_str() != expected_err {
+            return Err(format!(
+                "wrong error code: got '{}', expected '{expected_err}' ({err})",
+                err.code.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_lifecycle_case(
     case: &LifecycleCase,
@@ -1555,7 +1237,10 @@ async fn run_lifecycle_case(
     let mut harness =
         ProxyHarness::start(base_time, collect_fixture_secrets(&case.initial_grants)).await;
 
-    let init_res = harness.proxy.set_grants_json(&case.initial_grants).await;
+    let init_res = harness
+        .proxy
+        .replace_grants_json(&case.initial_grants)
+        .await;
     assert!(
         init_res.is_ok(),
         "{} ({}): initial_grants failed: {:?}",
@@ -1563,8 +1248,6 @@ async fn run_lifecycle_case(
         case.name,
         init_res
     );
-
-    let mut active_grant_jsons = case.initial_grants.clone();
 
     for (step_idx, step) in case.steps.iter().enumerate() {
         let key = format!("{}#{step_idx}", case.id);
@@ -1575,8 +1258,6 @@ async fn run_lifecycle_case(
                     .as_deref()
                     .unwrap_or_else(|| panic!("{key}: revoke_grant missing grant_id"));
                 let existed = harness.proxy.revoke_grant(gid).await;
-                active_grant_jsons
-                    .retain(|g| g.get("grant_id").and_then(Value::as_str) != Some(gid));
                 results.insert(
                     key,
                     if existed {
@@ -1601,54 +1282,10 @@ async fn run_lifecycle_case(
                 )
                 .unwrap_or_else(|e| panic!("{key}: invalid expect: {e}"));
 
-                let target_id = grant
-                    .get("grant_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let mut candidate = active_grant_jsons.clone();
-                if let Some(slot) = candidate
-                    .iter_mut()
-                    .find(|g| g.get("grant_id").and_then(Value::as_str) == Some(target_id))
-                {
-                    *slot = grant.clone();
-                } else {
-                    candidate.push(grant.clone());
-                }
-
-                let res = harness.proxy.store().set_grants_json(&candidate);
+                let res = harness.proxy.refresh_grant_json(grant).await;
                 let outcome = match res {
-                    Ok(diff) => {
-                        harness
-                            .proxy
-                            .connections()
-                            .retire_and_wait(&diff.retire_grant_ids)
-                            .await;
-                        active_grant_jsons = candidate;
-                        if exp.ok {
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "expected refresh_grant error {:?}, but set_grants_json succeeded",
-                                exp.error
-                            ))
-                        }
-                    }
-                    Err(err) => {
-                        if exp.ok {
-                            Err(format!("expected refresh_grant ok=true, got {err}"))
-                        } else if let Some(expected_err) = exp.error.as_deref() {
-                            if err.code.as_str() == expected_err {
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "wrong error code: got '{}', expected '{expected_err}' ({err})",
-                                    err.code.as_str()
-                                ))
-                            }
-                        } else {
-                            Ok(())
-                        }
-                    }
+                    Ok(diff) => check_lifecycle_diff("refresh_grant_json", &diff, &exp),
+                    Err(err) => check_lifecycle_err("refresh_grant", &err, &exp),
                 };
                 results.insert(key, outcome);
             }
@@ -1663,50 +1300,10 @@ async fn run_lifecycle_case(
                 )
                 .unwrap_or_else(|e| panic!("{key}: invalid expect: {e}"));
 
-                let res = harness.proxy.store().set_grants_json(&step.grants);
+                let res = harness.proxy.replace_grants_json(&step.grants).await;
                 let outcome = match res {
-                    Ok(diff) => {
-                        harness
-                            .proxy
-                            .connections()
-                            .retire_and_wait(&diff.retire_grant_ids)
-                            .await;
-                        active_grant_jsons = step.grants.clone();
-                        if !exp.ok {
-                            Err(format!(
-                                "expected owner_replace_grants error {:?}, but set_grants_json succeeded",
-                                exp.error
-                            ))
-                        } else if let Some(expected_retire) = &exp.retire_grant_ids {
-                            if &diff.retire_grant_ids == expected_retire {
-                                let _ = &exp.tombstoned_placeholders;
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "retire_grant_ids mismatch: got {:?}, expected {:?}",
-                                    diff.retire_grant_ids, expected_retire
-                                ))
-                            }
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    Err(err) => {
-                        if exp.ok {
-                            Err(format!("expected owner_replace_grants ok=true, got {err}"))
-                        } else if let Some(expected_err) = exp.error.as_deref() {
-                            if err.code.as_str() == expected_err {
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "wrong error code: got '{}', expected '{expected_err}' ({err})",
-                                    err.code.as_str()
-                                ))
-                            }
-                        } else {
-                            Ok(())
-                        }
-                    }
+                    Ok(diff) => check_lifecycle_diff("replace_grants_json", &diff, &exp),
+                    Err(err) => check_lifecycle_err("owner_replace_grants", &err, &exp),
                 };
                 results.insert(key, outcome);
             }
@@ -1777,7 +1374,7 @@ async fn scb_v0_1_lifecycle_conformance_corpus() {
         run_lifecycle_case(case, &mut results).await;
     }
 
-    assert_divergences_match("LFC-01..09", &results, KNOWN_LIFECYCLE_DIVERGENCES);
+    assert_all_passed("LFC-01..09", &results);
 }
 
 // ---------------------------------------------------------------------------
@@ -1997,5 +1594,5 @@ async fn scb_v0_1_conformance_vectors() {
         run_wire_fixture(&fixture, &mut results).await;
     }
 
-    assert_divergences_match("SCB-01..21", &results, KNOWN_WIRE_DIVERGENCES);
+    assert_all_passed("SCB-01..21", &results);
 }
