@@ -2,7 +2,7 @@
 
 use crate::{
     list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity,
-    resolve_sandbox_reference, validate_file_path, validate_host_mount_specs,
+    resolve_sandbox_reference, validate_default_env, validate_file_path, validate_host_mount_specs,
     validate_service_registration_specs, CommandId, CommandInfo, CommandOutput, CommandStatus,
     CommandWait, CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest,
     CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest,
@@ -584,7 +584,9 @@ struct InMemoryState {
 struct SandboxRecord {
     info: SandboxInfo,
     retired_sessions: Vec<crate::RetiredSessionInfo>,
+    default_env: BTreeMap<String, String>,
     commands: BTreeMap<CommandId, CommandInfo>,
+    command_envs: BTreeMap<CommandId, BTreeMap<String, String>>,
     files: BTreeMap<String, FileWrite>,
     #[allow(dead_code)]
     local_mounts: Vec<HostMountSpec>,
@@ -627,6 +629,23 @@ impl InMemorySandboxProvider {
     pub fn with_pty_handler(mut self, handler: InMemoryPtyHandler) -> Self {
         self.pty_handler = Some(handler);
         self
+    }
+
+    /// Return the merged environment recorded for a dispatched command in tests.
+    #[must_use]
+    pub fn recorded_command_env(
+        &self,
+        sandbox_id: SandboxId,
+        command_id: CommandId,
+    ) -> Option<BTreeMap<String, String>> {
+        self.state
+            .lock()
+            .ok()?
+            .sandboxes
+            .get(&sandbox_id)?
+            .command_envs
+            .get(&command_id)
+            .cloned()
     }
 
     fn build_scb_proxy(
@@ -692,6 +711,9 @@ impl SandboxProvider for InMemorySandboxProvider {
         if let Err(error) = check_create_network_policy(request.network_policy.as_ref()) {
             return provider_future(Err(error));
         }
+        if let Err(error) = validate_default_env(&request.env) {
+            return provider_future(Err(error));
+        }
         let result = self.with_state(|state| {
             let (requested_id, name) =
                 normalize_sandbox_identity(request.id, request.name.as_deref())?;
@@ -754,7 +776,9 @@ impl SandboxProvider for InMemorySandboxProvider {
                 SandboxRecord {
                     info: info.clone(),
                     retired_sessions: Vec::new(),
+                    default_env: request.env,
                     commands: BTreeMap::new(),
+                    command_envs: BTreeMap::new(),
                     files: BTreeMap::new(),
                     local_mounts,
                     scb_proxy: Some(scb_proxy),
@@ -767,6 +791,7 @@ impl SandboxProvider for InMemorySandboxProvider {
         provider_future(result)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn fork_sandbox(
         &self,
         source_id: SandboxId,
@@ -776,6 +801,9 @@ impl SandboxProvider for InMemorySandboxProvider {
             return provider_future(Err(SandboxError::unsupported("persistent_processes")));
         }
         if let Err(error) = check_create_network_policy(request.network_policy.as_ref()) {
+            return provider_future(Err(error));
+        }
+        if let Err(error) = validate_default_env(&request.env) {
             return provider_future(Err(error));
         }
         let result = self.with_state(|state| {
@@ -824,6 +852,11 @@ impl SandboxProvider for InMemorySandboxProvider {
                 None => source.info.routes.clone(),
             };
             let cloned_files = source.files.clone();
+            let mut default_env = source.default_env.clone();
+            for (key, value) in request.env {
+                default_env.insert(key, value);
+            }
+            validate_default_env(&default_env)?;
             let effective_policy = request
                 .network_policy
                 .unwrap_or_else(NetworkPolicy::deny_all);
@@ -862,7 +895,9 @@ impl SandboxProvider for InMemorySandboxProvider {
                 SandboxRecord {
                     info: info.clone(),
                     retired_sessions: Vec::new(),
+                    default_env,
                     commands: BTreeMap::new(),
+                    command_envs: BTreeMap::new(),
                     files: cloned_files,
                     local_mounts: Vec::new(),
                     scb_proxy: Some(scb_proxy),
@@ -901,7 +936,7 @@ impl SandboxProvider for InMemorySandboxProvider {
     fn create_command(
         &self,
         sandbox_id: SandboxId,
-        request: CreateCommandRequest,
+        mut request: CreateCommandRequest,
     ) -> ProviderFuture<'_, CommandInfo> {
         let result = self.with_state(|state| {
             let record = state
@@ -913,6 +948,12 @@ impl SandboxProvider for InMemorySandboxProvider {
                 return Err(SandboxError::invalid_request(
                     "command argv must not be empty",
                 ));
+            }
+            for (key, value) in &record.default_env {
+                request
+                    .env
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
             }
 
             let now = now_unix_ms();
@@ -934,6 +975,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                 output: CommandOutput::default(),
             };
             record.commands.insert(command_id, command.clone());
+            record.command_envs.insert(command_id, request.env);
             Ok(command)
         });
         provider_future(result)
@@ -1521,20 +1563,26 @@ impl SandboxProvider for InMemorySandboxProvider {
     fn open_pty_stream(
         &self,
         sandbox_id: SandboxId,
-        request: StartPtyRequest,
+        mut request: StartPtyRequest,
     ) -> ProviderFuture<'_, PtySessionStream> {
         let Some(handler) = self.pty_handler.clone() else {
             return provider_future(Err(SandboxError::unsupported("interactive_pty")));
         };
-        let check = self.with_state(|state| {
+        let default_env = self.with_state(|state| {
             let record = state
                 .sandboxes
                 .get(&sandbox_id)
                 .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
-            ensure_running(record, sandbox_id)
+            ensure_running(record, sandbox_id)?;
+            Ok(record.default_env.clone())
         });
-        match check {
-            Ok(()) => provider_future(handler(sandbox_id, request)),
+        match default_env {
+            Ok(default_env) => {
+                for (key, value) in default_env {
+                    request.env.entry(key).or_insert(value);
+                }
+                provider_future(handler(sandbox_id, request))
+            }
             Err(error) => provider_future(Err(error)),
         }
     }

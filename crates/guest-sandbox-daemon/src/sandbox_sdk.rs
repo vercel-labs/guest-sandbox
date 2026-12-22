@@ -14,16 +14,16 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use flate2::read::GzDecoder;
 use guest_sandbox_core::{
-    normalize_sandbox_identity, parse_sandbox_uuid, validate_file_path, validate_route_requests,
-    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
-    CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite,
-    HostMountSpec, ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode,
-    ReadFileRequest, ResolvedSession, RetiredSessionInfo, SandboxArchitecture, SandboxError,
-    SandboxId, SandboxInfo, SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol,
-    SandboxServiceBinding, SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec,
-    SessionId, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo,
-    SnapshotStatus, UpdateSandboxRequest, WriteFilesRequest, MAX_SANDBOX_SERVICES,
-    MAX_SANDBOX_TIMEOUT_MS,
+    normalize_sandbox_identity, parse_sandbox_uuid, validate_default_env, validate_file_path,
+    validate_route_requests, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
+    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
+    ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, ListSandboxesRequest,
+    ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode, ReadFileRequest, ResolvedSession,
+    RetiredSessionInfo, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo,
+    SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
+    SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SessionId,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
+    UpdateSandboxRequest, WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -46,6 +46,7 @@ const SDK_COMMAND_WAIT_CEILING: Duration =
 
 pub(crate) fn add_routes(router: Router<DaemonState>) -> Router<DaemonState> {
     router
+        .route("/v4/sandboxes", post(sdk_create_sandbox))
         .route("/v3/sandboxes", post(sdk_create_sandbox))
         .route(
             "/v2/sandboxes",
@@ -321,9 +322,6 @@ async fn sdk_create_sandbox(
     Json(request): Json<SdkCreateSandboxRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
     let mut create_request = sdk_create_sandbox_request(request)?;
-    if !create_request.env.is_empty() {
-        return Err(SandboxError::unsupported("create_environment").into());
-    }
     if create_request.network_policy.is_none() {
         create_request.network_policy = Some(NetworkPolicy::deny_all());
     }
@@ -802,9 +800,7 @@ fn sdk_fork_sandbox_request(
     if request.image.is_some() {
         return Err(SandboxError::unsupported("fork_image_override"));
     }
-    if !request.env.is_empty() {
-        return Err(SandboxError::unsupported("create_environment"));
-    }
+    validate_default_env(&request.env)?;
     if request.network_id.is_some() {
         return Err(SandboxError::unsupported("network_id"));
     }
@@ -870,6 +866,7 @@ fn sdk_fork_sandbox_request(
         labels: request.tags,
         network_policy,
         timeout_ms: request.timeout,
+        env: request.env,
     })
 }
 
@@ -1501,6 +1498,7 @@ fn sdk_create_sandbox_request(
     if !request.failover_regions.is_empty() {
         return Err(SandboxError::unsupported("failover_regions"));
     }
+    validate_default_env(&request.env)?;
     let (runtime, image) = resolve_sdk_create_image_or_runtime(request.runtime, request.image)?;
     let architecture = parse_sdk_architecture(request.architecture.as_deref())?;
     let (id, name) = normalize_sandbox_identity(None, request.name.as_deref())?;

@@ -3,9 +3,9 @@
 use crate::runtime::host::rename_atomic;
 use crate::runtime::process::host_process_definitely_dead;
 use crate::{
-    normalize_host_pattern, CreateSandboxRouteRequest, HostMountSpec, HostRule, NetworkPolicy,
-    NetworkPolicyMode, SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxStatus,
-    SetNetworkPolicyRequest, SnapshotId, SnapshotInfo, SubnetPolicy,
+    normalize_host_pattern, validate_default_env, CreateSandboxRouteRequest, HostMountSpec,
+    HostRule, NetworkPolicy, NetworkPolicyMode, SandboxError, SandboxId, SandboxInfo,
+    SandboxResult, SandboxStatus, SetNetworkPolicyRequest, SnapshotId, SnapshotInfo, SubnetPolicy,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(any(target_os = "macos", test))]
@@ -13,6 +13,7 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::{
+    collections::BTreeMap,
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -72,6 +73,9 @@ pub struct SandboxRecord {
     /// Bounded history of retired sessions for stale-session `sandbox_stopped` fencing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_sessions: Vec<crate::RetiredSessionInfo>,
+    /// Sandbox-level default environment values seeded on `create` / `fork`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_env: BTreeMap<String, String>,
 }
 
 /// Non-secret network policy a sandbox must restore after a daemon restart.
@@ -268,11 +272,14 @@ struct SandboxRecordWire {
     local_mounts: Vec<HostMountSpec>,
     #[serde(default)]
     retired_sessions: Vec<crate::RetiredSessionInfo>,
+    #[serde(default)]
+    default_env: BTreeMap<String, String>,
 }
 
 impl<'de> Deserialize<'de> for SandboxRecord {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = SandboxRecordWire::deserialize(deserializer)?;
+        validate_default_env(&wire.default_env).map_err(serde::de::Error::custom)?;
         let had_session_id = wire.info.get("current_session_id").is_some();
         let mut info: SandboxInfo =
             serde_json::from_value(wire.info).map_err(serde::de::Error::custom)?;
@@ -299,6 +306,7 @@ impl<'de> Deserialize<'de> for SandboxRecord {
             network_policy: wire.network_policy.unwrap_or_default(),
             local_mounts: wire.local_mounts,
             retired_sessions,
+            default_env: wire.default_env,
         })
     }
 }
@@ -1571,6 +1579,7 @@ mod tests {
             network_policy: PersistedNetworkPolicy::Unrestricted,
             local_mounts: Vec::new(),
             retired_sessions: Vec::new(),
+            default_env: BTreeMap::new(),
         }
     }
 
@@ -2444,5 +2453,32 @@ mod tests {
             round_trip.retired_sessions.last().unwrap().id,
             *ids.last().unwrap()
         );
+    }
+
+    #[test]
+    fn sandbox_record_default_env_defaults_empty_and_rejects_invalid_keys() {
+        let sandbox_id = SandboxId::new();
+        let mut legacy = serde_json::to_value(sample_record(sandbox_id)).unwrap();
+        legacy.as_object_mut().unwrap().remove("default_env");
+        let decoded: SandboxRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded.default_env.is_empty());
+
+        let mut valid_record = sample_record(sandbox_id);
+        valid_record
+            .default_env
+            .insert("APP_ENV".to_string(), "local".to_string());
+        let round_trip: SandboxRecord =
+            serde_json::from_str(&serde_json::to_string(&valid_record).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.default_env.get("APP_ENV").map(String::as_str),
+            Some("local")
+        );
+
+        let mut invalid = legacy;
+        invalid.as_object_mut().unwrap().insert(
+            "default_env".to_string(),
+            serde_json::json!({ "BAD=KEY": "1" }),
+        );
+        assert!(serde_json::from_value::<SandboxRecord>(invalid).is_err());
     }
 }

@@ -110,6 +110,7 @@ pub(crate) struct RetainedSpec {
     pub(crate) route_requests: Vec<CreateSandboxRouteRequest>,
     pub(crate) source_image_path: PathBuf,
     pub(crate) local_mounts: Vec<HostMountSpec>,
+    pub(crate) default_env: BTreeMap<String, String>,
 }
 
 /// Identity captured when an operation starts, checked again before any failure mutates state.

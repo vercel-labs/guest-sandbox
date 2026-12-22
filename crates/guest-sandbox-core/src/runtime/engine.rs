@@ -23,9 +23,9 @@ use crate::runtime::{
     GuestAgentIdentity, ImageResolver, RuntimeComponents, RuntimeConfig,
 };
 use crate::{
-    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, validate_file_path,
-    validate_host_mount_specs, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
-    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
+    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, validate_default_env,
+    validate_file_path, validate_host_mount_specs, CommandId, CommandInfo, CommandWait,
+    CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
     ExtendSandboxTimeoutRequest, ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec,
     ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
     NetworkPolicy, ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse,
@@ -36,6 +36,7 @@ use crate::{
     WriteFilesResponse,
 };
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{mpsc::RecvTimeoutError, Arc, Mutex},
     time::Duration,
@@ -176,6 +177,7 @@ impl ManagedSandboxProvider {
                     route_requests: record.routes,
                     source_image_path: self.config.base_image_path.clone(),
                     local_mounts: record.local_mounts,
+                    default_env: record.default_env,
                 },
             );
             recovered.info.routes.clear();
@@ -262,6 +264,7 @@ impl ManagedSandboxProvider {
                 route_requests: request.routes.clone(),
                 source_image_path: source_image_path.clone(),
                 local_mounts: selection.local_mounts.clone(),
+                default_env: request.env.clone(),
             },
         )?;
         let _operation = self.lock_op(sandbox_id, incarnation, &op)?;
@@ -393,6 +396,7 @@ impl ManagedSandboxProvider {
         if let Some(policy) = request.network_policy.as_ref() {
             policy.validate()?;
         }
+        validate_default_env(&request.env)?;
 
         // Phase 1: Acquire the source sandbox's op-lock directly so we can acquire the
         // fork's op-lock before releasing the source lock (zero unlocked gap between
@@ -404,7 +408,14 @@ impl ManagedSandboxProvider {
         };
         let source_guard = self.lock_op(source_id, source_incarnation, &source_op)?;
 
-        let (source_info, source_runtime, source_routes, source_disk, source_base_image) = {
+        let (
+            source_info,
+            source_runtime,
+            source_routes,
+            source_disk,
+            source_base_image,
+            source_default_env,
+        ) = {
             let state = self.lock_state()?;
             let record = state.record(source_id)?;
             if record.liveness_unproven {
@@ -432,8 +443,15 @@ impl ManagedSandboxProvider {
                 record.spec.route_requests.clone(),
                 disk,
                 record.spec.source_image_path.clone(),
+                record.spec.default_env.clone(),
             )
         };
+
+        let mut default_env = source_default_env;
+        for (key, value) in &request.env {
+            default_env.insert(key.clone(), value.clone());
+        }
+        validate_default_env(&default_env)?;
 
         let (persistent, persist_processes) = match request.persistence {
             Some(mode) => mode.to_flags(),
@@ -483,6 +501,7 @@ impl ManagedSandboxProvider {
                 route_requests: route_requests.clone(),
                 source_image_path: source_base_image.clone(),
                 local_mounts: Vec::new(),
+                default_env: default_env.clone(),
             },
         )?;
         // Hold `fork_guard` continuously from reservation through `boot_runtime` so no
@@ -507,6 +526,7 @@ impl ManagedSandboxProvider {
             launch_state: LaunchState::NotLaunched,
             local_mounts: Vec::new(),
             retired_sessions: Vec::new(),
+            default_env,
         };
         let stage_fork = || {
             self.disk
@@ -1929,6 +1949,7 @@ impl ManagedSandboxProvider {
         request: &CreateSandboxRequest,
     ) -> SandboxResult<CreateSelection> {
         let _ = VmResources::from_request(request.resources)?;
+        validate_default_env(&request.env)?;
         if request.persist_processes && !request.persistent {
             return Err(SandboxError::invalid_request(
                 "persist_processes requires persistent = true",
@@ -2109,6 +2130,22 @@ impl ManagedSandboxProvider {
             .map_err(|_| SandboxError::provider("sandbox provider state lock poisoned"))
     }
 
+    /// Merge sandbox-level default environment values underneath caller- and session-level env.
+    fn apply_default_env(
+        &self,
+        sandbox_id: SandboxId,
+        env: &mut BTreeMap<String, String>,
+    ) -> SandboxResult<()> {
+        let default_env = {
+            let state = self.lock_state()?;
+            state.record(sandbox_id)?.spec.default_env.clone()
+        };
+        for (key, value) in default_env {
+            env.entry(key).or_insert(value);
+        }
+        Ok(())
+    }
+
     fn network_diagnostics_sync(&self) -> SandboxResult<GuestSandboxNetworkDiagnostics> {
         let state = self.lock_state()?;
         let sandboxes = state
@@ -2224,6 +2261,7 @@ impl SandboxProvider for ManagedSandboxProvider {
         let provider = self.clone();
         blocking_provider_future(move || {
             let fence = provider.ensure_running(sandbox_id)?;
+            provider.apply_default_env(sandbox_id, &mut request.env)?;
             provider
                 .agent
                 .create_command(sandbox_id, request, provider.clock.now_unix_ms())
@@ -2482,11 +2520,12 @@ impl SandboxProvider for ManagedSandboxProvider {
     fn open_pty_stream(
         &self,
         sandbox_id: SandboxId,
-        request: StartPtyRequest,
+        mut request: StartPtyRequest,
     ) -> ProviderFuture<'_, PtySessionStream> {
         let provider = self.clone();
         Box::pin(async move {
             let _fence = provider.ensure_running(sandbox_id)?;
+            provider.apply_default_env(sandbox_id, &mut request.env)?;
             let (socket, enriched) = provider.agent.prepare_pty_session(sandbox_id, request)?;
             open_agent_pty_stream(socket, enriched).await
         })
@@ -2514,6 +2553,7 @@ pub(crate) fn persisted_record(record: &SandboxRecord, info: &SandboxInfo) -> Di
         network_policy,
         local_mounts: record.spec.local_mounts.clone(),
         retired_sessions: record.retired_sessions.clone(),
+        default_env: record.spec.default_env.clone(),
     }
 }
 
