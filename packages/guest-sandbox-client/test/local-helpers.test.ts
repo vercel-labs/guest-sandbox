@@ -471,6 +471,98 @@ test("connectPty negotiates /v1/local/sessions/{sessionId}/pty over WebSocket wi
   }
 });
 
+test("connectPty bounds unread output buffer and skips iterator buffering when onData is attached", async () => {
+  type Listener = (event: unknown) => void;
+  function createFakeSocket() {
+    const listeners = new Map<string, Set<Listener>>();
+    const emit = (type: string, event: unknown) => {
+      for (const fn of listeners.get(type) ?? []) {
+        fn(event);
+      }
+    };
+    return {
+      ws: {
+        binaryType: "arraybuffer",
+        readyState: 1,
+        send(data: string | Uint8Array) {
+          if (typeof data === "string") {
+            queueMicrotask(() => {
+              emit("message", {
+                data: new Uint8Array([PTY_OPCODE_READY]).buffer,
+              });
+            });
+          }
+        },
+        close(code = 1000, reason = "") {
+          emit("close", { code, reason });
+        },
+        addEventListener(type: string, listener: Listener) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(listener);
+          if (type === "open") {
+            queueMicrotask(() => emit("open", {}));
+          }
+        },
+        removeEventListener(type: string, listener: Listener) {
+          listeners.get(type)?.delete(listener);
+        },
+      },
+      emitData(text: string) {
+        const frame = encodePtyDataFrame(Buffer.from(text, "utf8"));
+        emit("message", { data: frame.buffer });
+      },
+      emitClose() {
+        emit("close", { code: 1000, reason: "" });
+      },
+    };
+  }
+
+  // 1. With onData attached, data is delivered to listeners without queuing in async iterator.
+  const fake1 = createFakeSocket();
+  const pty1 = await connectPty("se_buf_1", {
+    endpoint: "http://127.0.0.1:9999",
+    token: "tok",
+    processEnv: {},
+    createWebSocket: () => fake1.ws,
+  });
+  const onDataChunks: string[] = [];
+  pty1.onData((chunk) => {
+    onDataChunks.push(Buffer.from(chunk).toString("utf8"));
+  });
+  fake1.emitData("alpha");
+  fake1.emitData("beta");
+  fake1.emitClose();
+  assert.deepEqual(onDataChunks, ["alpha", "beta"]);
+  const iterChunks1: string[] = [];
+  for await (const chunk of pty1) {
+    iterChunks1.push(Buffer.from(chunk).toString("utf8"));
+  }
+  assert.deepEqual(iterChunks1, []);
+
+  // 2. Without onData, unread iterator buffer is capped at maxBufferBytes (evicting oldest).
+  const fake2 = createFakeSocket();
+  const pty2 = await connectPty("se_buf_2", {
+    endpoint: "http://127.0.0.1:9999",
+    token: "tok",
+    processEnv: {},
+    maxBufferBytes: 8,
+    createWebSocket: () => fake2.ws,
+  });
+  fake2.emitData("1111"); // 4 bytes
+  fake2.emitData("2222"); // 8 bytes
+  fake2.emitData("3333"); // evicts "1111", keeps 8 bytes ("2222", "3333")
+  fake2.emitClose();
+  const iterChunks2: string[] = [];
+  for await (const chunk of pty2) {
+    iterChunks2.push(Buffer.from(chunk).toString("utf8"));
+  }
+  assert.equal(iterChunks2.join(""), "22223333");
+});
+
 function tryReadClientWsFrame(
   buf: Buffer,
 ): { opcode: number; payload: Buffer; consumed: number } | undefined {

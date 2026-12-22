@@ -9,11 +9,14 @@ import type {
   ScbBinderFailure,
   ScbBinderMutationResult,
   ScbCapability,
+  ScbEndpointDeclaration,
   ScbGrant,
   ScbGrantMode,
   ScbGrantSummary,
   ScbGuestArtifacts,
   ScbGuestFile,
+  ScbHttpRule,
+  ScbPlacement,
   ScbPrepareOptions,
   ScbPrepareResult,
   ScbRefreshGrantOptions,
@@ -361,6 +364,130 @@ function validateGrantBatch(
   return { ok: true };
 }
 
+function normalizeHostPattern(host: string): string {
+  return host.trim().toLowerCase().replace(/\.$/, "");
+}
+
+function hostPatternCovers(broad: string, narrow: string): boolean {
+  const b = normalizeHostPattern(broad);
+  const n = normalizeHostPattern(narrow);
+  if (b === n) {
+    return true;
+  }
+  if (b.startsWith("*.")) {
+    const suffix = b.slice(1); // ".example.com"
+    if (n.startsWith("*.")) {
+      const nSuffix = n.slice(1);
+      return nSuffix === suffix || nSuffix.endsWith(suffix);
+    }
+    return n.endsWith(suffix) && n.length > suffix.length;
+  }
+  return false;
+}
+
+function hostsOverlap(a: string, b: string): boolean {
+  return hostPatternCovers(a, b) || hostPatternCovers(b, a);
+}
+
+function placementCanonicalKey(p: ScbPlacement): string {
+  switch (p.kind) {
+    case "authorization":
+      return `authorization:${p.scheme.toLowerCase()}`;
+    case "authorization_basic_password":
+      return "authorization_basic_password";
+    case "authorization_basic_username":
+      return "authorization_basic_username";
+    case "header":
+      return `header:${p.name.toLowerCase()}:${p.prefix ?? ""}`;
+    case "query":
+      return `query:${p.param}`;
+    case "path_template":
+      return `path_template:${p.pattern}`;
+    case "aws_sigv4":
+      return `aws_sigv4:${p.service}:${p.region}`;
+  }
+}
+
+function endpointAuthorizedCredentialIds(
+  ep: ScbEndpointDeclaration,
+  grant: ScbGrant,
+): Set<string> {
+  if (ep.credentials !== undefined) {
+    return new Set(ep.credentials);
+  }
+  return new Set(grant.profile.credentials.map((c) => c.id));
+}
+
+function canonicalizeRuleKey(rule: ScbHttpRule): string {
+  const action = rule.action ?? "allow";
+  const methods =
+    rule.methods && rule.methods.length > 0
+      ? [...new Set(rule.methods.map((m) => m.toUpperCase()))].sort(
+          asciiCompare,
+        )
+      : null;
+  const paths =
+    rule.paths && rule.paths.length > 0
+      ? [...new Set(rule.paths)].sort(asciiCompare)
+      : ["/**"];
+  return JSON.stringify({ action, methods, paths });
+}
+
+function rulesDoNotWiden(
+  oldRules: readonly ScbHttpRule[] | undefined,
+  nextRules: readonly ScbHttpRule[] | undefined,
+): boolean {
+  const prev = oldRules ?? [];
+  const next = nextRules ?? [];
+  // Unrestricted original endpoint allows any narrowing rule set on refresh.
+  if (prev.length === 0) {
+    return true;
+  }
+  // Removing all rules on a previously restricted endpoint widens access.
+  if (next.length === 0) {
+    return false;
+  }
+
+  const prevAllows = new Set(
+    prev
+      .filter((r) => (r.action ?? "allow") === "allow")
+      .map(canonicalizeRuleKey),
+  );
+  const nextAllows = new Set(
+    next
+      .filter((r) => (r.action ?? "allow") === "allow")
+      .map(canonicalizeRuleKey),
+  );
+  const prevDenies = new Set(
+    prev.filter((r) => r.action === "deny").map(canonicalizeRuleKey),
+  );
+  const nextDenies = new Set(
+    next.filter((r) => r.action === "deny").map(canonicalizeRuleKey),
+  );
+
+  // Every original deny rule must remain present (adding extra denies is allowed).
+  for (const denyKey of prevDenies) {
+    if (!nextDenies.has(denyKey)) {
+      return false;
+    }
+  }
+
+  // If original had explicit allow rules, refreshed allow rules must be a
+  // non-empty subset of the original allow rules.
+  if (prevAllows.size > 0) {
+    if (nextAllows.size === 0) {
+      return false;
+    }
+    for (const allowKey of nextAllows) {
+      if (!prevAllows.has(allowKey)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 function validateInPlaceRefresh(
   previous: ScbGrant,
   next: ScbGrant,
@@ -374,30 +501,91 @@ function validateInPlaceRefresh(
     );
   }
 
-  if (prevMode === "placeholder") {
-    for (const [credId, prevBinding] of Object.entries(previous.bindings)) {
-      const nextBinding = next.bindings[credId];
-      if (
-        nextBinding &&
-        prevBinding.placeholder !== undefined &&
-        nextBinding.placeholder !== prevBinding.placeholder
-      ) {
+  if (prevMode === "placeholder" && nextMode === "placeholder") {
+    const prevCredIds = Object.keys(previous.bindings).sort(asciiCompare);
+    const nextCredIds = Object.keys(next.bindings).sort(asciiCompare);
+    if (
+      prevCredIds.length !== nextCredIds.length ||
+      prevCredIds.some((id, idx) => id !== nextCredIds[idx])
+    ) {
+      reasons.push(
+        `grant "${next.grant_id}" cannot add or remove bound credentials during in-place refresh`,
+      );
+    } else {
+      for (const credId of prevCredIds) {
+        const prevPh = previous.bindings[credId]?.placeholder;
+        const nextPh = next.bindings[credId]?.placeholder;
+        if (prevPh !== nextPh) {
+          reasons.push(
+            `grant "${next.grant_id}" credential "${credId}" must keep its placeholder immutable during refresh`,
+          );
+        }
+      }
+    }
+  } else if (prevMode === "inject" && nextMode === "inject") {
+    for (const credId of Object.keys(next.bindings)) {
+      if (!(credId in previous.bindings)) {
         reasons.push(
-          `grant "${next.grant_id}" credential "${credId}" must keep its placeholder immutable during refresh`,
+          `grant "${next.grant_id}" cannot bind previously unbound credential "${credId}" during inject-mode refresh`,
         );
       }
     }
   }
 
-  const prevEndpoints = new Set(
-    previous.profile.endpoints.map((ep) => endpointKey(ep.host, ep.port)),
+  // Credentials and placements must not widen during refresh.
+  const prevCredById = new Map(
+    previous.profile.credentials.map((c) => [c.id, c]),
   );
-  for (const ep of next.profile.endpoints) {
-    const key = endpointKey(ep.host, ep.port);
-    if (!prevEndpoints.has(key)) {
+  for (const nextCred of next.profile.credentials) {
+    const oldCred = prevCredById.get(nextCred.id);
+    if (!oldCred) {
       reasons.push(
-        `grant "${next.grant_id}" cannot widen endpoint scope to "${ep.host}" during in-place refresh`,
+        `grant "${next.grant_id}" cannot add credential "${nextCred.id}" during in-place refresh`,
       );
+      continue;
+    }
+    const oldPlacements = new Set(
+      oldCred.placements.map(placementCanonicalKey),
+    );
+    for (const placement of nextCred.placements) {
+      if (!oldPlacements.has(placementCanonicalKey(placement))) {
+        reasons.push(
+          `grant "${next.grant_id}" cannot add placement "${placement.kind}" to credential "${nextCred.id}" during in-place refresh`,
+        );
+      }
+    }
+  }
+
+  // Endpoints, authorized credentials, and L7 rules must not widen during refresh.
+  for (const nextEp of next.profile.endpoints) {
+    const nextPort = nextEp.port ?? 443;
+    const nextCreds = endpointAuthorizedCredentialIds(nextEp, next);
+    for (const credId of nextCreds) {
+      const oldEpsForCred = previous.profile.endpoints.filter(
+        (oldEp) =>
+          (oldEp.port ?? 443) === nextPort &&
+          endpointAuthorizedCredentialIds(oldEp, previous).has(credId),
+      );
+      const covered = oldEpsForCred.some((oldEp) =>
+        hostPatternCovers(oldEp.host, nextEp.host),
+      );
+      if (!covered) {
+        reasons.push(
+          `grant "${next.grant_id}" cannot widen endpoint scope to "${nextEp.host}:${nextPort}" for credential "${credId}" during in-place refresh`,
+        );
+        continue;
+      }
+      const overlappingOld = oldEpsForCred.filter((oldEp) =>
+        hostsOverlap(oldEp.host, nextEp.host),
+      );
+      const rulesSafe = overlappingOld.every((oldEp) =>
+        rulesDoNotWiden(oldEp.rules, nextEp.rules),
+      );
+      if (!rulesSafe) {
+        reasons.push(
+          `grant "${next.grant_id}" cannot widen L7 rules on "${nextEp.host}:${nextPort}" for credential "${credId}" during in-place refresh`,
+        );
+      }
     }
   }
 
@@ -592,6 +780,29 @@ export function createLocalScbBinder(
   };
 
   const sessions = new Map<string, TrackedSessionState>();
+  const sessionLocks = new Map<string, Promise<void>>();
+
+  async function withSessionLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = sessionLocks.get(sessionId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    sessionLocks.set(sessionId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (sessionLocks.get(sessionId) === tail) {
+        sessionLocks.delete(sessionId);
+      }
+    }
+  }
 
   function getOrCreateSession(sessionId: string): TrackedSessionState {
     let state = sessions.get(sessionId);
@@ -644,57 +855,111 @@ export function createLocalScbBinder(
         };
       }
 
-      const allowNonExpiring =
-        bindOptions?.allowNonExpiring ?? options?.allowNonExpiring ?? false;
-      const checked = validateGrantBatch(grants, advertised, allowNonExpiring);
-      if (!checked.ok) {
-        return checked;
-      }
+      return withSessionLock(resolved.sessionId, async () => {
+        const allowNonExpiring =
+          bindOptions?.allowNonExpiring ?? options?.allowNonExpiring ?? false;
+        const checked = validateGrantBatch(
+          grants,
+          advertised,
+          allowNonExpiring,
+        );
+        if (!checked.ok) {
+          return checked;
+        }
 
-      const tracked = sessions.get(resolved.sessionId);
-      if (tracked) {
-        for (const grant of grants) {
-          for (const ph of collectPlaceholders(grant)) {
-            if (tracked.revokedPlaceholders.has(ph)) {
-              return {
-                ok: false,
-                error: "scb_grant_conflict",
-                missing_capabilities: [],
-                reasons: [
-                  `grant "${grant.grant_id}" reuses a previously revoked placeholder`,
-                ],
-              };
+        const tracked = sessions.get(resolved.sessionId);
+        if (tracked) {
+          const existingPlaceholderOwner = new Map<string, string>();
+          for (const prevGrant of tracked.grants.values()) {
+            for (const ph of collectPlaceholders(prevGrant)) {
+              existingPlaceholderOwner.set(ph, prevGrant.grant_id);
+            }
+          }
+
+          for (const grant of grants) {
+            const nextPlaceholders = collectPlaceholders(grant);
+            for (const ph of nextPlaceholders) {
+              if (tracked.revokedPlaceholders.has(ph)) {
+                return {
+                  ok: false,
+                  error: "scb_grant_conflict",
+                  missing_capabilities: [],
+                  reasons: [
+                    `grant "${grant.grant_id}" reuses a previously revoked placeholder`,
+                  ],
+                };
+              }
+              const ownerId = existingPlaceholderOwner.get(ph);
+              if (ownerId !== undefined && ownerId !== grant.grant_id) {
+                return {
+                  ok: false,
+                  error: "scb_grant_conflict",
+                  missing_capabilities: [],
+                  reasons: [
+                    `grant "${grant.grant_id}" cannot migrate active placeholder from grant "${ownerId}"`,
+                  ],
+                };
+              }
+            }
+
+            const prevGrant = tracked.grants.get(grant.grant_id);
+            if (prevGrant) {
+              const prevPhs = new Set(collectPlaceholders(prevGrant));
+              const retainsPlaceholder = nextPlaceholders.some((ph) =>
+                prevPhs.has(ph),
+              );
+              if (retainsPlaceholder) {
+                const refreshCheck = validateInPlaceRefresh(prevGrant, grant);
+                if (!refreshCheck.ok) {
+                  return refreshCheck;
+                }
+              }
             }
           }
         }
-      }
 
-      try {
-        await sessionGrants.replace(resolved.sessionId, grants, requestOptions);
-      } catch (error) {
-        const mapped = mapDaemonMutationError(error);
-        if (mapped) {
-          return mapped;
+        try {
+          await sessionGrants.replace(
+            resolved.sessionId,
+            grants,
+            requestOptions,
+          );
+        } catch (error) {
+          const mapped = mapDaemonMutationError(error);
+          if (mapped) {
+            return mapped;
+          }
+          throw error;
         }
-        throw error;
-      }
 
-      const nextState = getOrCreateSession(resolved.sessionId);
-      const nextIds = new Set(grants.map((grant) => grant.grant_id));
-      for (const [prevId, prevGrant] of nextState.grants) {
-        if (!nextIds.has(prevId)) {
-          for (const ph of collectPlaceholders(prevGrant)) {
-            nextState.revokedPlaceholders.add(ph);
+        const nextState = getOrCreateSession(resolved.sessionId);
+        const nextById = new Map(
+          grants.map((grant) => [grant.grant_id, grant]),
+        );
+        for (const [prevId, prevGrant] of nextState.grants) {
+          const nextGrant = nextById.get(prevId);
+          if (!nextGrant) {
+            nextState.revokedGrantIds.add(prevId);
+            for (const ph of collectPlaceholders(prevGrant)) {
+              nextState.revokedPlaceholders.add(ph);
+            }
+          } else {
+            const nextPhs = new Set(collectPlaceholders(nextGrant));
+            for (const ph of collectPlaceholders(prevGrant)) {
+              if (!nextPhs.has(ph)) {
+                nextState.revokedPlaceholders.add(ph);
+              }
+            }
           }
         }
-      }
-      nextState.grants.clear();
-      for (const grant of grants) {
-        nextState.revokedGrantIds.delete(grant.grant_id);
-        nextState.grants.set(grant.grant_id, structuredClone(grant));
-      }
+        nextState.grants.clear();
+        for (const grant of grants) {
+          nextState.revokedGrantIds.delete(grant.grant_id);
+          nextState.grants.set(grant.grant_id, structuredClone(grant));
+        }
 
-      return { ok: true };
+        return { ok: true };
+      });
     },
 
     async refreshGrant(
@@ -712,81 +977,85 @@ export function createLocalScbBinder(
         };
       }
 
-      const allowNonExpiring =
-        refreshOptions?.allowNonExpiring ?? options?.allowNonExpiring ?? false;
-      const singleCheck = validateGrantBatch(
-        [grant],
-        advertised,
-        allowNonExpiring,
-      );
-      if (!singleCheck.ok) {
-        return singleCheck;
-      }
+      return withSessionLock(resolved.sessionId, async () => {
+        const allowNonExpiring =
+          refreshOptions?.allowNonExpiring ??
+          options?.allowNonExpiring ??
+          false;
+        const singleCheck = validateGrantBatch(
+          [grant],
+          advertised,
+          allowNonExpiring,
+        );
+        if (!singleCheck.ok) {
+          return singleCheck;
+        }
 
-      const tracked = sessions.get(resolved.sessionId);
-      if (tracked?.revokedGrantIds.has(grant.grant_id)) {
-        return {
-          ok: false,
-          error: "scb_grant_conflict",
-          missing_capabilities: [],
-          reasons: [
-            `grant "${grant.grant_id}" was revoked and cannot be resurrected via refreshGrant`,
-          ],
-        };
-      }
-      if (tracked) {
-        for (const ph of collectPlaceholders(grant)) {
-          if (tracked.revokedPlaceholders.has(ph)) {
-            return {
-              ok: false,
-              error: "scb_grant_conflict",
-              missing_capabilities: [],
-              reasons: [
-                `grant "${grant.grant_id}" reuses a previously revoked placeholder`,
-              ],
-            };
+        const tracked = sessions.get(resolved.sessionId);
+        if (tracked?.revokedGrantIds.has(grant.grant_id)) {
+          return {
+            ok: false,
+            error: "scb_grant_conflict",
+            missing_capabilities: [],
+            reasons: [
+              `grant "${grant.grant_id}" was revoked and cannot be resurrected via refreshGrant`,
+            ],
+          };
+        }
+        if (tracked) {
+          for (const ph of collectPlaceholders(grant)) {
+            if (tracked.revokedPlaceholders.has(ph)) {
+              return {
+                ok: false,
+                error: "scb_grant_conflict",
+                missing_capabilities: [],
+                reasons: [
+                  `grant "${grant.grant_id}" reuses a previously revoked placeholder`,
+                ],
+              };
+            }
           }
         }
-      }
 
-      const previous = tracked?.grants.get(grant.grant_id);
-      if (previous) {
-        const refreshCheck = validateInPlaceRefresh(previous, grant);
-        if (!refreshCheck.ok) {
-          return refreshCheck;
+        const previous = tracked?.grants.get(grant.grant_id);
+        if (previous) {
+          const refreshCheck = validateInPlaceRefresh(previous, grant);
+          if (!refreshCheck.ok) {
+            return refreshCheck;
+          }
         }
-      }
 
-      const merged = new Map<string, ScbGrant>(tracked?.grants ?? []);
-      merged.set(grant.grant_id, structuredClone(grant));
-      const nextBatch = [...merged.values()];
+        const merged = new Map<string, ScbGrant>(tracked?.grants ?? []);
+        merged.set(grant.grant_id, structuredClone(grant));
+        const nextBatch = [...merged.values()];
 
-      const batchCheck = validateGrantBatch(
-        nextBatch,
-        advertised,
-        allowNonExpiring,
-      );
-      if (!batchCheck.ok) {
-        return batchCheck;
-      }
-
-      try {
-        await sessionGrants.replace(
-          resolved.sessionId,
+        const batchCheck = validateGrantBatch(
           nextBatch,
-          requestOptions,
+          advertised,
+          allowNonExpiring,
         );
-      } catch (error) {
-        const mapped = mapDaemonMutationError(error);
-        if (mapped) {
-          return mapped;
+        if (!batchCheck.ok) {
+          return batchCheck;
         }
-        throw error;
-      }
 
-      const state = getOrCreateSession(resolved.sessionId);
-      state.grants = merged;
-      return { ok: true };
+        try {
+          await sessionGrants.replace(
+            resolved.sessionId,
+            nextBatch,
+            requestOptions,
+          );
+        } catch (error) {
+          const mapped = mapDaemonMutationError(error);
+          if (mapped) {
+            return mapped;
+          }
+          throw error;
+        }
+
+        const state = getOrCreateSession(resolved.sessionId);
+        state.grants = merged;
+        return { ok: true };
+      });
     },
 
     async revokeGrant(
@@ -799,34 +1068,36 @@ export function createLocalScbBinder(
       }
       validatePathSegment(grantId, "grantId");
 
-      let revoked = false;
-      try {
-        const result = await sessionGrants.revoke(
-          resolved.sessionId,
-          grantId,
-          requestOptions,
-        );
-        revoked = result.revoked;
-      } catch (error) {
-        if (error instanceof DaemonApiError && error.status === 404) {
-          revoked = false;
-        } else {
-          throw error;
+      return withSessionLock(resolved.sessionId, async () => {
+        let revoked = false;
+        try {
+          const result = await sessionGrants.revoke(
+            resolved.sessionId,
+            grantId,
+            requestOptions,
+          );
+          revoked = result.revoked;
+        } catch (error) {
+          if (error instanceof DaemonApiError && error.status === 404) {
+            revoked = false;
+          } else {
+            throw error;
+          }
         }
-      }
 
-      const state = getOrCreateSession(resolved.sessionId);
-      const removed = state.grants.get(grantId);
-      if (removed) {
-        state.grants.delete(grantId);
-        for (const ph of collectPlaceholders(removed)) {
-          state.revokedPlaceholders.add(ph);
+        const state = getOrCreateSession(resolved.sessionId);
+        const removed = state.grants.get(grantId);
+        if (removed) {
+          state.grants.delete(grantId);
+          for (const ph of collectPlaceholders(removed)) {
+            state.revokedPlaceholders.add(ph);
+          }
         }
-      }
-      if (revoked || removed) {
-        state.revokedGrantIds.add(grantId);
-      }
-      return revoked;
+        if (revoked || removed) {
+          state.revokedGrantIds.add(grantId);
+        }
+        return revoked;
+      });
     },
 
     async unbindSession(session: ScbSessionKey): Promise<boolean> {
@@ -835,29 +1106,31 @@ export function createLocalScbBinder(
         throw new Error(resolved.reason);
       }
 
-      const hadTracked = sessions.delete(resolved.sessionId);
-      let hadRemoteGrants = false;
+      return withSessionLock(resolved.sessionId, async () => {
+        const hadTracked = sessions.delete(resolved.sessionId);
+        let hadRemoteGrants = false;
 
-      try {
-        const active = await sessionGrants.list(
-          resolved.sessionId,
-          requestOptions,
-        );
-        hadRemoteGrants = active.length > 0;
-        if (hadRemoteGrants) {
-          await sessionGrants.replace(resolved.sessionId, [], requestOptions);
+        try {
+          const active = await sessionGrants.list(
+            resolved.sessionId,
+            requestOptions,
+          );
+          hadRemoteGrants = active.length > 0;
+          if (hadRemoteGrants) {
+            await sessionGrants.replace(resolved.sessionId, [], requestOptions);
+          }
+        } catch (error) {
+          if (
+            error instanceof DaemonApiError &&
+            (error.status === 404 || error.status === 410)
+          ) {
+            return hadTracked;
+          }
+          throw error;
         }
-      } catch (error) {
-        if (
-          error instanceof DaemonApiError &&
-          (error.status === 404 || error.status === 410)
-        ) {
-          return hadTracked;
-        }
-        throw error;
-      }
 
-      return hadTracked || hadRemoteGrants;
+        return hadTracked || hadRemoteGrants;
+      });
     },
   };
 }

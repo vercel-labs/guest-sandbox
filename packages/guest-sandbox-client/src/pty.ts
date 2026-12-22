@@ -12,6 +12,7 @@ export const PTY_OPCODE_EXIT = 0x03;
 export const MIN_PTY_DIMENSION = 1;
 export const MAX_PTY_DIMENSION = 512;
 export const MAX_PTY_FRAME_PAYLOAD_BYTES = 64 * 1024;
+export const DEFAULT_MAX_PTY_BUFFER_BYTES = 4 * 1024 * 1024;
 
 export type DecodedPtyFrame =
   | { readonly kind: "data"; readonly data: Uint8Array }
@@ -56,6 +57,11 @@ export interface ConnectPtyOptions extends Omit<
   rows?: number;
   /** `TERM` value (defaults to `"xterm-256color"`). */
   term?: string;
+  /**
+   * Maximum unread output bytes retained for async-iterator consumers when no
+   * `onData` listener is attached (defaults to {@link DEFAULT_MAX_PTY_BUFFER_BYTES}).
+   */
+  maxBufferBytes?: number;
   /** Optional `AbortSignal` canceling the initial PTY connect/handshake. */
   signal?: AbortSignal;
   /**
@@ -202,6 +208,13 @@ export async function connectPty(
   const cols = options?.cols ?? 80;
   const rows = options?.rows ?? 24;
   validatePtyDimensions(cols, rows);
+  const maxBufferBytes =
+    options?.maxBufferBytes ?? DEFAULT_MAX_PTY_BUFFER_BYTES;
+  if (!Number.isInteger(maxBufferBytes) || maxBufferBytes <= 0) {
+    throw new Error(
+      `invalid PTY maxBufferBytes: ${maxBufferBytes} (must be a positive integer)`,
+    );
+  }
 
   const connection = resolveLocalDaemonConnection({
     ...(options?.endpoint !== undefined ? { endpoint: options.endpoint } : {}),
@@ -243,6 +256,7 @@ export async function connectPty(
   const closeListeners = new Set<(event: PtyCloseEvent) => void>();
 
   const bufferedChunks: Uint8Array[] = [];
+  let bufferedBytes = 0;
   const pendingReaders: Array<(result: IteratorResult<Uint8Array>) => void> =
     [];
   let closed = false;
@@ -260,9 +274,26 @@ export async function connectPty(
     const reader = pendingReaders.shift();
     if (reader) {
       reader({ value: chunk, done: false });
-    } else {
-      bufferedChunks.push(chunk);
+      return;
     }
+    // Do not retain duplicate output in the async-iterator buffer when `onData`
+    // consumers are already handling output directly.
+    if (dataListeners.size > 0) {
+      return;
+    }
+    const retained =
+      chunk.byteLength > maxBufferBytes
+        ? chunk.subarray(chunk.byteLength - maxBufferBytes)
+        : chunk;
+    while (
+      bufferedBytes + retained.byteLength > maxBufferBytes &&
+      bufferedChunks.length > 0
+    ) {
+      const dropped = bufferedChunks.shift()!;
+      bufferedBytes -= dropped.byteLength;
+    }
+    bufferedChunks.push(retained);
+    bufferedBytes += retained.byteLength;
   }
 
   function finishExit(code: number | null): void {
@@ -471,6 +502,7 @@ export async function connectPty(
         next(): Promise<IteratorResult<Uint8Array>> {
           const nextChunk = bufferedChunks.shift();
           if (nextChunk !== undefined) {
+            bufferedBytes -= nextChunk.byteLength;
             return Promise.resolve({ value: nextChunk, done: false });
           }
           if (closed) {

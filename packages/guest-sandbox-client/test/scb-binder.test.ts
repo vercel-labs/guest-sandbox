@@ -439,3 +439,207 @@ test("createLocalScbBinder drives replaceGrants, refreshGrant, revokeGrant, and 
     await daemon.close();
   }
 });
+
+test("createLocalScbBinder enforces L7 rule non-widening, replaceGrants tombstones, and serialized refresh/revoke", async () => {
+  const daemon = await startMockGrantsDaemon();
+  try {
+    const binder = createLocalScbBinder({
+      endpoint: daemon.endpoint,
+      token: "local-token",
+      env: {},
+    });
+    const session = { sessionId: "se_sec_1" };
+
+    // 1. L7 rule non-widening on in-place refresh: cannot remove deny rules or widen allowed methods/paths.
+    const restrictedGrant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-l7",
+      expires_at: "2030-06-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "github-l7",
+        credentials: [
+          {
+            id: "token",
+            env: ["GITHUB_TOKEN"],
+            placements: [{ kind: "authorization", scheme: "Bearer" }],
+          },
+        ],
+        endpoints: [
+          {
+            host: "api.github.com",
+            rules: [
+              { action: "allow", methods: ["GET"], paths: ["/repos/**"] },
+              {
+                action: "deny",
+                methods: ["DELETE"],
+                paths: ["/repos/*/hooks/**"],
+              },
+            ],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_l7testplaceholder0000000001",
+          secret: { kind: "inline", value: "ghp_l7_secret_v1" },
+        },
+      },
+    };
+    assert.deepEqual(await binder.replaceGrants(session, [restrictedGrant]), {
+      ok: true,
+    });
+
+    const droppedDeny: ScbGrant = structuredClone(restrictedGrant);
+    droppedDeny.profile.endpoints[0]!.rules = [
+      { action: "allow", methods: ["GET"], paths: ["/repos/**"] },
+    ];
+    const denyRes = await binder.refreshGrant(session, droppedDeny);
+    assert.equal(denyRes.ok, false);
+    assert.equal(denyRes.error, "scb_grant_conflict");
+
+    const widenedMethod: ScbGrant = structuredClone(restrictedGrant);
+    widenedMethod.profile.endpoints[0]!.rules = [
+      { action: "allow", methods: ["GET", "POST"], paths: ["/repos/**"] },
+      { action: "deny", methods: ["DELETE"], paths: ["/repos/*/hooks/**"] },
+    ];
+    const methodRes = await binder.refreshGrant(session, widenedMethod);
+    assert.equal(methodRes.ok, false);
+    assert.equal(methodRes.error, "scb_grant_conflict");
+
+    const removedAllRules: ScbGrant = structuredClone(restrictedGrant);
+    delete removedAllRules.profile.endpoints[0]!.rules;
+    const noRulesRes = await binder.refreshGrant(session, removedAllRules);
+    assert.equal(noRulesRes.ok, false);
+    assert.equal(noRulesRes.error, "scb_grant_conflict");
+
+    // 2. Removing a grant via replaceGrants tombstones its grant_id so refreshGrant cannot restore it.
+    const injectGrant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-inject",
+      mode: "inject",
+      expires_at: "2030-06-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "inject-api",
+        credentials: [
+          {
+            id: "primary",
+            placements: [{ kind: "authorization", scheme: "Bearer" }],
+          },
+          {
+            id: "opt_extra",
+            required: false,
+            placements: [{ kind: "header", name: "X-Extra" }],
+          },
+        ],
+        endpoints: [{ host: "inject.example.test" }],
+      },
+      bindings: {
+        primary: { secret: { kind: "inline", value: "inj_secret_v1" } },
+      },
+    };
+    assert.deepEqual(
+      await binder.replaceGrants(session, [restrictedGrant, injectGrant]),
+      { ok: true },
+    );
+
+    // Inject-mode refresh cannot bind a previously unbound optional credential.
+    const widenedInject = structuredClone(injectGrant);
+    widenedInject.bindings.opt_extra = {
+      secret: { kind: "inline", value: "extra_secret" },
+    };
+    const injectWidenRes = await binder.refreshGrant(session, widenedInject);
+    assert.equal(injectWidenRes.ok, false);
+    assert.equal(injectWidenRes.error, "scb_grant_conflict");
+
+    // Remove both grants via replaceGrants([]).
+    assert.deepEqual(await binder.replaceGrants(session, []), { ok: true });
+
+    // Neither the removed inject grant nor the removed placeholder grant (even with a new placeholder) may be restored via refreshGrant.
+    const restoreInject = await binder.refreshGrant(session, injectGrant);
+    assert.equal(restoreInject.ok, false);
+    assert.equal(restoreInject.error, "scb_grant_conflict");
+
+    const restoredPlaceholder = structuredClone(restrictedGrant);
+    restoredPlaceholder.bindings.token!.placeholder =
+      "scb_ph_v1_brandnewplaceholder00000002";
+    const restorePh = await binder.refreshGrant(session, restoredPlaceholder);
+    assert.equal(restorePh.ok, false);
+    assert.equal(restorePh.error, "scb_grant_conflict");
+
+    // 3. Concurrent refreshGrant and revokeGrant on the same session are serialized:
+    // a successfully revoked grant is never reinstalled by an overlapping refresh of a sibling grant.
+    const raceSession = { sessionId: "se_race_1" };
+    const gh = makeGithubGrant();
+    const lin = makeLinearGrant();
+    assert.deepEqual(await binder.replaceGrants(raceSession, [gh, lin]), {
+      ok: true,
+    });
+
+    const delayedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (init?.method === "PUT" && url.includes("se_race_1")) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return fetch(input, init);
+    };
+    const raceBinder = createLocalScbBinder({
+      endpoint: daemon.endpoint,
+      token: "local-token",
+      env: {},
+      fetch: delayedFetch,
+    });
+    assert.deepEqual(await raceBinder.replaceGrants(raceSession, [gh, lin]), {
+      ok: true,
+    });
+
+    const [refreshOutcome, revokeOutcome] = await Promise.all([
+      raceBinder.refreshGrant(
+        raceSession,
+        makeLinearGrant({ secretValue: "lin_rotated_v2" }),
+      ),
+      raceBinder.revokeGrant(raceSession, "gr-github"),
+    ]);
+    assert.deepEqual(refreshOutcome, { ok: true });
+    assert.equal(revokeOutcome, true);
+    assert.deepEqual(
+      daemon.sessionGrants.get("se_race_1")?.map((g) => g.grant_id),
+      ["gr-linear"],
+    );
+
+    // Reverse order: delayed DELETE running concurrently with refreshGrant on sibling grant.
+    const raceSession2 = { sessionId: "se_race_2" };
+    const delayedDeleteFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (init?.method === "DELETE" && url.includes("se_race_2")) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return fetch(input, init);
+    };
+    const raceBinder2 = createLocalScbBinder({
+      endpoint: daemon.endpoint,
+      token: "local-token",
+      env: {},
+      fetch: delayedDeleteFetch,
+    });
+    assert.deepEqual(await raceBinder2.replaceGrants(raceSession2, [gh, lin]), {
+      ok: true,
+    });
+    const [revokeOutcome2, refreshOutcome2] = await Promise.all([
+      raceBinder2.revokeGrant(raceSession2, "gr-github"),
+      raceBinder2.refreshGrant(
+        raceSession2,
+        makeLinearGrant({ secretValue: "lin_rotated_v3" }),
+      ),
+    ]);
+    assert.equal(revokeOutcome2, true);
+    assert.deepEqual(refreshOutcome2, { ok: true });
+    assert.deepEqual(
+      daemon.sessionGrants.get("se_race_2")?.map((g) => g.grant_id),
+      ["gr-linear"],
+    );
+  } finally {
+    await daemon.close();
+  }
+});

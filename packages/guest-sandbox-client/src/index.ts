@@ -26,6 +26,7 @@ export {
 } from "./local.ts";
 
 export {
+  DEFAULT_MAX_PTY_BUFFER_BYTES,
   MAX_PTY_DIMENSION,
   MAX_PTY_FRAME_PAYLOAD_BYTES,
   MIN_PTY_DIMENSION,
