@@ -17,12 +17,13 @@
     "format:text": "prettier --write . --ignore-unknown",
     "format:text:check": "prettier --check . --ignore-unknown",
     "test": "node --test packages/guest-sandbox-client/test/*.test.mjs packages/npm/guest-sandbox/test/*.test.mjs",
+    "test:compat": "node --test packages/guest-sandbox-client/test/sandbox-sdk-facade-compat.test.mjs",
     "typecheck": "tsc -p packages/guest-sandbox-client/tsconfig.json"
   },
   "devDependencies": {
     "@taplo/cli": "0.7.0",
     "@types/node": "^22.15.21",
-    "@vercel/sandbox": "5.1.0",
+    "@vercel/sandbox": "5.4.1",
     "prettier": "3.8.3",
     "typescript": "^5.8.3",
     "undici": "7.30.2"

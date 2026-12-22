@@ -73,6 +73,22 @@ jobs:
           tool: nextest
       - name: Test
         run: cargo nextest run --workspace --all-targets --profile ci
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Enable pnpm
+        run: corepack enable
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build guest-sandbox-daemon
+        run: cargo build -p guest-sandbox-daemon
+      - name: Run @vercel/sandbox SDK compatibility tests
+        env:
+          GUEST_SANDBOX_RUN_SDK_FACADE_COMPAT: "1"
+        run: |
+          GUEST_SANDBOX_DAEMON_BINARY="${CARGO_TARGET_DIR:-$PWD/target}/debug/guest-sandbox-daemon" \
+            pnpm test:compat
 
   linux-kvm-probe:
     name: Linux KVM integration

@@ -31,11 +31,11 @@ Grants are scoped to a single sandbox and managed over the authenticated daemon 
 ```bash
 # List active grants (secrets are never returned)
 guest-sandbox grants list "$SANDBOX_ID" \
-  --runtime-config ~/.guest-sandbox/dev/runtime.json
+  --runtime-config ~/.cache/guest-sandbox/daemon/runtime.json
 
 # Revoke a single grant immediately
 guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway \
-  --runtime-config ~/.guest-sandbox/dev/runtime.json
+  --runtime-config ~/.cache/guest-sandbox/daemon/runtime.json
 ```
 
 For the full grant schema, threat model, standards mapping, and the 21-case conformance suite, see the [Sandbox Credential Binding documentation](https://sandbox-credential-binding.labs.vercel.dev).

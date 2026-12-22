@@ -3,11 +3,11 @@ title: Using with @vercel/sandbox
 description: Point the official Vercel Sandbox SDK at a local guest-sandbox daemon for local development and testing.
 ---
 
-You can drive real Linux microVMs directly from `@vercel/sandbox` without changing how your app creates sandboxes, runs commands, reads or writes files, or configures network policy. The local daemon speaks the same HTTP API as Vercel Sandbox, so the same code works offline on your laptop and in production.
+You can drive real Linux microVMs directly from `@vercel/sandbox` (`5.4.1+`) without changing how your app creates sandboxes, runs commands, reads or writes files, or configures network policy. The local daemon speaks the same HTTP API as Vercel Sandbox, so the same code works offline on your laptop and in production.
 
 ## Pointing `@vercel/sandbox` at a local daemon
 
-Read the daemon's loopback `endpoint` and bearer `token` from `<instance-dir>/runtime.json` and route `@vercel/sandbox` requests to it with a small `fetch` wrapper (with placeholder `teamId` / `projectId` values):
+Start the default per-user daemon (`guest-sandbox daemon start`), read its loopback `endpoint` and bearer `token` from `~/.cache/guest-sandbox/daemon/runtime.json` (`%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows, or `<instance-dir>/runtime.json` for a standalone `guest-sandbox-daemon --instance-dir ...`), and pass `baseUrl` directly to `@vercel/sandbox`:
 
 ```ts
 import fs from "node:fs";
@@ -15,30 +15,19 @@ import path from "node:path";
 import os from "node:os";
 import { Sandbox } from "@vercel/sandbox";
 
-const runtime = JSON.parse(
-  fs.readFileSync(
-    path.join(os.homedir(), ".guest-sandbox/dev/runtime.json"),
-    "utf8",
-  ),
-);
+const runtimePath =
+  process.platform === "win32" && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, "guest-sandbox/daemon/runtime.json")
+    : path.join(os.homedir(), ".cache/guest-sandbox/daemon/runtime.json");
 
-const localFetch: typeof fetch = (input, init) => {
-  const url = new URL(
-    typeof input === "string"
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input.url,
-  );
-  const target = new URL(url.pathname + url.search, runtime.endpoint);
-  return fetch(target, init);
-};
+const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
 
 const sandbox = await Sandbox.create({
+  baseUrl: runtime.endpoint,
   token: runtime.token,
+  // Placeholder scope required by @vercel/sandbox@5.4.1 for custom baseUrl endpoints.
   teamId: "team_local",
   projectId: "prj_local",
-  fetch: localFetch,
   image: "vercel/sandbox/node:24",
   ports: [3000],
 });
@@ -55,6 +44,21 @@ console.log("Dev server URL:", route?.url);
 
 await sandbox.stop();
 ```
+
+### Zero-code configuration with `VERCEL_SANDBOX_API_URL`
+
+`@vercel/sandbox@5.4.1+` also honors `VERCEL_SANDBOX_API_URL` automatically when `baseUrl` is omitted, so existing app code can switch between local and hosted sandboxes through environment variables alone:
+
+```bash
+eval "$(guest-sandbox env --start)"
+unset VERCEL_OIDC_TOKEN
+export VERCEL_SANDBOX_API_URL="$GUEST_SANDBOX_ENDPOINT"
+export VERCEL_TOKEN="$GUEST_SANDBOX_TOKEN"
+export VERCEL_TEAM_ID="team_local"
+export VERCEL_PROJECT_ID="prj_local"
+```
+
+Unsetting `VERCEL_OIDC_TOKEN` avoids `@vercel/sandbox@5.4.1` sending an ambient Vercel OIDC token instead of `VERCEL_TOKEN` to the local daemon.
 
 ## Supported API surface
 
