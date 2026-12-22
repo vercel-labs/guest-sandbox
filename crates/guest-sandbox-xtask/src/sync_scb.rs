@@ -113,6 +113,37 @@ fn read_git_head_commit(source_dir: &Path) -> Result<String> {
     Ok(commit)
 }
 
+fn ensure_clean_source_artifacts(source_dir: &Path) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(source_dir)
+        .args(["status", "--porcelain", "--untracked-files=all", "--"]);
+    for subdir in SYNCED_SUBDIRS {
+        cmd.arg(subdir);
+    }
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to invoke git status in {}", source_dir.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "git status failed in {}: {}",
+            source_dir.display(),
+            stderr.trim()
+        );
+    }
+    let dirty =
+        String::from_utf8(output.stdout).context("git status output was not valid UTF-8")?;
+    if !dirty.trim().is_empty() {
+        bail!(
+            "source repository {} has uncommitted changes in synced SCB directories; commit or stash them before syncing:\n{}",
+            source_dir.display(),
+            dirty.trim_end()
+        );
+    }
+    Ok(())
+}
+
 fn validate_commit_sha(commit: &str) -> Result<()> {
     if commit.len() != 40
         || !commit
@@ -220,6 +251,7 @@ fn path_to_forward_slash(path: &Path) -> Result<String> {
 }
 
 fn sync_from_source(source_dir: &Path, repo_root: &Path) -> Result<ScbConformanceLock> {
+    ensure_clean_source_artifacts(source_dir)?;
     let commit = read_git_head_commit(source_dir)?;
     sync_from_source_with_commit(source_dir, repo_root, &commit)
 }
