@@ -1855,6 +1855,8 @@ mod tests {
             credentials: CredentialLookupOptions {
                 docker_config_dir: Some(PathBuf::from("/nonexistent-docker-cfg")),
                 allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
             },
             ..OciClientConfig::default()
         }

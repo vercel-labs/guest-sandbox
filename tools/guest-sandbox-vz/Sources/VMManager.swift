@@ -70,7 +70,13 @@ final class VMManager: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             )
         }
         let resolvedPath = String(cString: resolvedBuf)
-        let expectedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        // Do not use URL.standardizedFileURL here: on macOS it strips the `/private`
+        // prefix from existing paths under `/private/var`, `/private/tmp`, and
+        // `/private/etc`, causing legitimate canonical paths to disagree with F_GETPATH.
+        var expectedPath = path
+        while expectedPath.count > 1 && expectedPath.hasSuffix("/") {
+            expectedPath.removeLast()
+        }
         guard resolvedPath == expectedPath else {
             throw RunnerError(
                 .invalidRequest,
