@@ -91,16 +91,8 @@ async fn v3_create_supports_5x_fields_and_fails_closed_on_unsupported_options() 
         ("region", json!({ "region": "iad1" })),
         ("failoverRegions", json!({ "failoverRegions": ["sfo1"] })),
         (
-            "snapshotExpiration",
-            json!({ "snapshotExpiration": 60_000 }),
-        ),
-        (
             "expiryNotificationLeadTime",
             json!({ "expiryNotificationLeadTime": 60_000 }),
-        ),
-        (
-            "keepLastSnapshots",
-            json!({ "keepLastSnapshots": { "count": 3 } }),
         ),
     ] {
         let response = send(&app, "POST", "/v3/sandboxes", Some(payload)).await;
@@ -1385,20 +1377,15 @@ async fn v4_sandboxes_accepts_create_env_and_fails_closed_on_unsupported_fields(
             json!({ "mounts": { "vol": { "mountPath": "/mnt/vol" } } }),
         ),
         (
-            "snapshotExpiration",
-            json!({ "snapshotExpiration": 60_000 }),
-        ),
-        (
             "expiryNotificationLeadTime",
             json!({ "expiryNotificationLeadTime": 60_000 }),
         ),
-        ("keepLastSnapshots", json!({ "keepLastSnapshots": 3 })),
         ("nonlocal region", json!({ "region": "iad1" })),
         ("failoverRegions", json!({ "failoverRegions": ["sfo1"] })),
         ("credentials", json!({ "credentials": { "token": "x" } })),
         ("networkId", json!({ "networkId": "net_123" })),
         (
-            "unbacked universal image",
+            "custom image without OCI resolver",
             json!({ "image": "vercel/sandbox/universal" }),
         ),
     ] {
@@ -1575,5 +1562,396 @@ async fn create_and_fork_env_respect_command_and_scb_precedence() {
     assert_eq!(
         fork_observed.get("FORK_ONLY").map(String::as_str),
         Some("fork-only")
+    );
+}
+
+#[tokio::test]
+async fn sandbox_emits_ports_and_session_emits_source_sandbox_name() {
+    let app = app();
+
+    let created_resp = send(
+        &app,
+        "POST",
+        "/v4/sandboxes",
+        Some(json!({
+            "name": "named-box",
+            "persistent": true,
+            "ports": [3000, 8080]
+        })),
+    )
+    .await;
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created = json_body(created_resp).await;
+    assert_eq!(created["sandbox"]["ports"], json!([3000, 8080]));
+    assert_eq!(created["session"]["sourceSandboxName"], json!("named-box"));
+    let first_session_id = created["session"]["id"].as_str().unwrap().to_string();
+
+    let fetched_session = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/sessions/{first_session_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        fetched_session["session"]["sourceSandboxName"],
+        json!("named-box")
+    );
+
+    let listed_sessions = json_body(send(&app, "GET", "/v2/sandboxes/sessions", None).await).await;
+    assert_eq!(
+        listed_sessions["sessions"][0]["sourceSandboxName"],
+        json!("named-box")
+    );
+
+    // PATCH ports updates top-level sandbox.ports as well as routes.
+    let patched_resp = send(
+        &app,
+        "PATCH",
+        "/v2/sandboxes/named-box",
+        Some(json!({ "ports": [4000] })),
+    )
+    .await;
+    assert_eq!(patched_resp.status(), StatusCode::OK);
+    let patched = json_body(patched_resp).await;
+    assert_eq!(patched["sandbox"]["ports"], json!([4000]));
+
+    let fetched_box = json_body(send(&app, "GET", "/v2/sandboxes/named-box", None).await).await;
+    assert_eq!(fetched_box["sandbox"]["ports"], json!([4000]));
+
+    let listed_boxes = json_body(send(&app, "GET", "/v2/sandboxes", None).await).await;
+    assert_eq!(listed_boxes["sandboxes"][0]["ports"], json!([4000]));
+
+    // Stop + resume retires the first session and preserves sourceSandboxName on both.
+    let stopped = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{first_session_id}/stop"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stopped["session"]["sourceSandboxName"], json!("named-box"));
+
+    let resumed =
+        json_body(send(&app, "GET", "/v2/sandboxes/named-box?resume=true", None).await).await;
+    let second_session_id = resumed["session"]["id"].as_str().unwrap().to_string();
+    assert_ne!(second_session_id, first_session_id);
+    assert_eq!(resumed["session"]["sourceSandboxName"], json!("named-box"));
+
+    let retired = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/sessions/{first_session_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retired["session"]["status"], json!("stopped"));
+    assert_eq!(retired["session"]["sourceSandboxName"], json!("named-box"));
+}
+
+struct TestClock(std::sync::atomic::AtomicU64);
+
+impl TestClock {
+    fn new(now: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(now))
+    }
+
+    fn set(&self, now: u64) {
+        self.0.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl guest_sandbox_core::runtime::Clock for TestClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn snapshot_expiration_and_keep_last_snapshots_work_across_lifecycle() {
+    let clock = Arc::new(TestClock::new(10_000));
+    let provider = InMemorySandboxProvider::new().with_clock(clock.clone());
+    let app = api_router(DaemonState::from_arc(Arc::new(provider)));
+
+    // Invalid payloads fail cleanly (400 for domain validation, 422 for negative u64).
+    for (label, payload) in [
+        (
+            "keepLastSnapshots count 0",
+            json!({ "keepLastSnapshots": { "count": 0 } }),
+        ),
+        (
+            "keepLastSnapshots scalar",
+            json!({ "keepLastSnapshots": 3 }),
+        ),
+    ] {
+        let resp = send(&app, "POST", "/v4/sandboxes", Some(payload)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(json_body(resp).await["code"], json!("invalid_request"));
+    }
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({ "snapshotExpiration": -5 })),
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Create persistent sandbox with snapshotExpiration + keepLastSnapshots.
+    let created_resp = send(
+        &app,
+        "POST",
+        "/v4/sandboxes",
+        Some(json!({
+            "name": "retention-box",
+            "persistent": true,
+            "snapshotExpiration": 5_000,
+            "keepLastSnapshots": { "count": 1, "deleteEvicted": true }
+        })),
+    )
+    .await;
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created = json_body(created_resp).await;
+    assert_eq!(created["sandbox"]["snapshotExpiration"], json!(5_000));
+    assert_eq!(
+        created["sandbox"]["keepLastSnapshots"],
+        json!({ "count": 1, "deleteEvicted": true })
+    );
+    let session_id = created["session"]["id"].as_str().unwrap().to_string();
+
+    // First snapshot inherits snapshotExpiration = 5_000 -> expiresAt = 15_000.
+    let snap1_resp = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{session_id}/snapshot"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(snap1_resp.status(), StatusCode::CREATED);
+    let snap1 = json_body(snap1_resp).await;
+    let snap1_id = snap1["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap1["snapshot"]["expiresAt"], json!(15_000));
+
+    // Resume sandbox and take a second snapshot; keepLastSnapshots.count=1 evicts snap1.
+    clock.set(11_000);
+    let resumed =
+        json_body(send(&app, "GET", "/v2/sandboxes/retention-box?resume=true", None).await).await;
+    let session2 = resumed["session"]["id"].as_str().unwrap().to_string();
+    let snap2_resp = send(
+        &app,
+        "POST",
+        &format!("/v2/sandboxes/sessions/{session2}/snapshot"),
+        Some(json!({ "expiration": 2_000 })),
+    )
+    .await;
+    assert_eq!(snap2_resp.status(), StatusCode::CREATED);
+    let snap2 = json_body(snap2_resp).await;
+    let snap2_id = snap2["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap2["snapshot"]["expiresAt"], json!(13_000));
+
+    // snap1 was evicted by keepLastSnapshots.
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap1_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    // snap2 is still visible before 13_000.
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap2_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // PATCH on a STOPPED persistent sandbox updates snapshotExpiration & keepLastSnapshots.
+    let patched_resp = send(
+        &app,
+        "PATCH",
+        "/v2/sandboxes/retention-box",
+        Some(json!({
+            "snapshotExpiration": 60_000,
+            "keepLastSnapshots": { "count": 2, "deleteEvicted": false }
+        })),
+    )
+    .await;
+    assert_eq!(patched_resp.status(), StatusCode::OK);
+    let patched = json_body(patched_resp).await;
+    assert_eq!(patched["sandbox"]["snapshotExpiration"], json!(60_000));
+    assert_eq!(
+        patched["sandbox"]["keepLastSnapshots"],
+        json!({ "count": 2, "deleteEvicted": false })
+    );
+
+    // Advance clock past snap2's expiration (13_000): GET returns 404, list omits it, create rejects it.
+    clock.set(13_500);
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap2_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let listed_snaps = json_body(send(&app, "GET", "/v2/sandboxes/snapshots", None).await).await;
+    assert_eq!(listed_snaps["snapshots"], json!([]));
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({ "source": { "type": "snapshot", "snapshotId": snap2_id } })),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Explicit expiration: 0 disables expiration even when sandbox has snapshotExpiration set.
+    let resumed2 =
+        json_body(send(&app, "GET", "/v2/sandboxes/retention-box?resume=true", None).await).await;
+    let session3 = resumed2["session"]["id"].as_str().unwrap().to_string();
+    let permanent_snap = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session3}/snapshot"),
+            Some(json!({ "expiration": 0 })),
+        )
+        .await,
+    )
+    .await;
+    assert!(permanent_snap["snapshot"].get("expiresAt").is_none());
+}
+
+#[tokio::test]
+async fn delete_sandbox_supports_delete_orphan_snapshots_query_param() {
+    let app = app();
+
+    // Sandbox A: default DELETE preserves snapshots.
+    let created_a = json_body(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({ "name": "keep-snaps", "persistent": true })),
+        )
+        .await,
+    )
+    .await;
+    let session_a = created_a["session"]["id"].as_str().unwrap();
+    let snap_a = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session_a}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let kept_snapshot_id = snap_a["snapshot"]["id"].as_str().unwrap();
+
+    assert_eq!(
+        send(&app, "DELETE", "/v2/sandboxes/keep-snaps", None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{kept_snapshot_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Sandbox B: DELETE ?deleteOrphanSnapshots=true deletes snapshots owned by sandbox B only.
+    let created_b = json_body(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({ "name": "prune-snaps", "persistent": true })),
+        )
+        .await,
+    )
+    .await;
+    let session_b = created_b["session"]["id"].as_str().unwrap();
+    let snap_b = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session_b}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let pruned_snapshot_id = snap_b["snapshot"]["id"].as_str().unwrap();
+
+    assert_eq!(
+        send(
+            &app,
+            "DELETE",
+            "/v2/sandboxes/prune-snaps?deleteOrphanSnapshots=true",
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{pruned_snapshot_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Sandbox A's snapshot remains untouched.
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{kept_snapshot_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
     );
 }

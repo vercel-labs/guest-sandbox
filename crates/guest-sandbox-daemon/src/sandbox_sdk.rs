@@ -17,7 +17,7 @@ use guest_sandbox_core::{
     normalize_sandbox_identity, parse_sandbox_uuid, validate_default_env, validate_file_path,
     validate_route_requests, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
     CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, ListSandboxesRequest,
+    ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, KeepLastSnapshots, ListSandboxesRequest,
     ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode, ReadFileRequest, ResolvedSession,
     RetiredSessionInfo, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxProvider,
     SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
@@ -235,12 +235,10 @@ struct SdkUpdateSandboxRequest {
     tags: Option<PresentField>,
     #[serde(default, deserialize_with = "deserialize_present")]
     current_snapshot_id: Option<PresentField>,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    snapshot_expiration: Option<PresentField>,
+    snapshot_expiration: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_present")]
     expiry_notification_lead_time: Option<PresentField>,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    keep_last_snapshots: Option<PresentField>,
+    keep_last_snapshots: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_present")]
     region: Option<PresentField>,
     #[serde(default, deserialize_with = "deserialize_present")]
@@ -585,12 +583,23 @@ fn parse_sdk_list_sandboxes_query(
     Ok(request)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SdkDeleteSandboxQuery {
+    #[serde(default)]
+    delete_orphan_snapshots: bool,
+}
+
 async fn sdk_delete_sandbox(
     State(state): State<DaemonState>,
     Path(sandbox_name): Path<String>,
+    Query(query): Query<SdkDeleteSandboxQuery>,
 ) -> Result<impl IntoResponse, DaemonError> {
     let sandbox_id = resolve_sdk_sandbox_id(&state, &sandbox_name).await?;
     let sandbox = state.delete_sandbox(sandbox_id).await?;
+    if query.delete_orphan_snapshots {
+        state.delete_sandbox_snapshots(sandbox_id).await?;
+    }
     Ok(Json(json!({
         "sandbox": sdk_sandbox_value(&sandbox, None),
     })))
@@ -808,19 +817,15 @@ fn sdk_fork_sandbox_request(
     if !request.mounts.is_empty() {
         return Err(SandboxError::unsupported("mounts"));
     }
-    if request.snapshot_expiration.is_some() {
-        return Err(SandboxError::unsupported("snapshot_expiration"));
-    }
     if request.expiry_notification_lead_time.is_some() {
         return Err(SandboxError::unsupported("expiry_notification_lead_time"));
     }
-    if request
+    let keep_last_snapshots = request
         .keep_last_snapshots
         .as_ref()
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(SandboxError::unsupported("keep_last_snapshots"));
-    }
+        .map(parse_sdk_keep_last_snapshots)
+        .transpose()?
+        .flatten();
     if request
         .region
         .as_deref()
@@ -867,6 +872,8 @@ fn sdk_fork_sandbox_request(
         labels: request.tags,
         network_policy,
         timeout_ms: request.timeout,
+        snapshot_expiration_ms: request.snapshot_expiration,
+        keep_last_snapshots,
         env: request.env,
     })
 }
@@ -884,9 +891,7 @@ async fn sdk_update_sandbox(
         || request.persistent.is_some()
         || request.tags.is_some()
         || request.current_snapshot_id.is_some()
-        || request.snapshot_expiration.is_some()
         || request.expiry_notification_lead_time.is_some()
-        || request.keep_last_snapshots.is_some()
         || request.region.is_some()
         || request.failover_regions.is_some()
         || request.mounts.is_some()
@@ -903,6 +908,13 @@ async fn sdk_update_sandbox(
     if let Some(timeout_ms) = timeout_ms {
         validate_sandbox_timeout(timeout_ms)?;
     }
+    let keep_last_snapshots = request
+        .keep_last_snapshots
+        .as_ref()
+        .map(parse_sdk_keep_last_snapshots)
+        .transpose()?
+        .flatten();
+    let snapshot_expiration_ms = request.snapshot_expiration;
     let network_policy = request
         .network_policy
         .as_ref()
@@ -919,6 +931,8 @@ async fn sdk_update_sandbox(
                         routes,
                         timeout_ms,
                         network_policy,
+                        snapshot_expiration_ms,
+                        keep_last_snapshots,
                     },
                 )
                 .await
@@ -1311,10 +1325,10 @@ async fn sdk_create_snapshot(
 ) -> Result<impl IntoResponse, DaemonError> {
     let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let request = read_optional_sdk_json::<SdkCreateSnapshotRequest>(body).await?;
-    if request.expiration.is_some_and(|expiration| expiration > 0) {
-        return Err(SandboxError::unsupported("snapshot_expiration").into());
-    }
-    let request = CreateSnapshotRequest { label: None };
+    let request = CreateSnapshotRequest {
+        label: None,
+        expiration_ms: request.expiration,
+    };
     let (snapshot, sandbox) = observe_sdk_provider_result(
         "create_snapshot",
         pinned.sandbox_id,
@@ -1327,6 +1341,11 @@ async fn sdk_create_snapshot(
                     .provider
                     .create_snapshot(pinned.sandbox_id, request)
                     .await?;
+                crate::schedule_snapshot_expiry(
+                    state.clone(),
+                    snapshot.id,
+                    snapshot.expires_at_unix_ms,
+                );
                 let sandbox = state.provider.get_sandbox(pinned.sandbox_id).await?;
                 Ok((snapshot, sandbox))
             },
@@ -1497,19 +1516,15 @@ fn sdk_create_sandbox_request(
     {
         return Err(SandboxError::unsupported("credentials"));
     }
-    if request.snapshot_expiration.is_some() {
-        return Err(SandboxError::unsupported("snapshot_expiration"));
-    }
     if request.expiry_notification_lead_time.is_some() {
         return Err(SandboxError::unsupported("expiry_notification_lead_time"));
     }
-    if request
+    let keep_last_snapshots = request
         .keep_last_snapshots
         .as_ref()
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(SandboxError::unsupported("keep_last_snapshots"));
-    }
+        .map(parse_sdk_keep_last_snapshots)
+        .transpose()?
+        .flatten();
     if request
         .region
         .as_deref()
@@ -1557,11 +1572,24 @@ fn sdk_create_sandbox_request(
         resources,
         userland_spawning: request.userland_spawning,
         timeout_ms: request.timeout,
+        snapshot_expiration_ms: request.snapshot_expiration,
+        keep_last_snapshots,
         network_policy,
         env: request.env,
         labels: request.tags,
         local_mounts,
     })
+}
+
+fn parse_sdk_keep_last_snapshots(value: &Value) -> Result<Option<KeepLastSnapshots>, SandboxError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let rule: KeepLastSnapshots = serde_json::from_value(value.clone()).map_err(|error| {
+        SandboxError::invalid_request(format!("invalid keepLastSnapshots: {error}"))
+    })?;
+    rule.validate()?;
+    Ok(Some(rule))
 }
 
 fn parse_sdk_persistent(persistent: Option<SdkPersistent>) -> Result<(bool, bool), SandboxError> {
@@ -1734,12 +1762,18 @@ async fn command_response_default_cwd(
 fn sdk_sandbox_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> Value {
     let vcpus = sdk_vcpus(sandbox);
     let memory_mib = sdk_memory_mib(sandbox);
+    let ports: Vec<u16> = sandbox
+        .routes
+        .iter()
+        .map(|route| route.target_port)
+        .collect();
     let mut value = json!({
         "name": sandbox.name.clone().unwrap_or_else(|| sandbox.id.to_string()),
         "persistent": sandbox.persistent,
         "region": SDK_DEFAULT_REGION,
         "vcpus": vcpus,
         "memory": memory_mib,
+        "ports": ports,
         "resources": {
             "vcpus": vcpus,
             "memoryMib": memory_mib,
@@ -1765,6 +1799,12 @@ fn sdk_sandbox_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
     if let Some(snapshot) = snapshot {
         value["currentSnapshotId"] = json!(snapshot.id.to_string());
     }
+    if let Some(snapshot_expiration) = sandbox.snapshot_expiration_ms {
+        value["snapshotExpiration"] = json!(snapshot_expiration);
+    }
+    if let Some(keep_last_snapshots) = sandbox.keep_last_snapshots {
+        value["keepLastSnapshots"] = json!(keep_last_snapshots);
+    }
     if let Some(policy) = &sandbox.network_policy {
         value["networkPolicy"] = json!(policy);
     }
@@ -1777,8 +1817,13 @@ fn sdk_session_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
     } else {
         sandbox.created_at_unix_ms
     };
+    let sandbox_name = sandbox
+        .name
+        .clone()
+        .unwrap_or_else(|| sandbox.id.to_string());
     let mut value = json!({
         "id": sandbox.current_session_id.to_string(),
+        "sourceSandboxName": sandbox_name,
         "memory": sdk_memory_mib(sandbox),
         "vcpus": sdk_vcpus(sandbox),
         "region": SDK_DEFAULT_REGION,
@@ -1805,8 +1850,13 @@ fn sdk_session_value(sandbox: &SandboxInfo, snapshot: Option<&SnapshotInfo>) -> 
 }
 
 fn sdk_retired_session_value(sandbox: &SandboxInfo, retired: &RetiredSessionInfo) -> Value {
+    let sandbox_name = sandbox
+        .name
+        .clone()
+        .unwrap_or_else(|| sandbox.id.to_string());
     json!({
         "id": retired.id.to_string(),
+        "sourceSandboxName": sandbox_name,
         "memory": sdk_memory_mib(sandbox),
         "vcpus": sdk_vcpus(sandbox),
         "region": SDK_DEFAULT_REGION,
@@ -1991,7 +2041,7 @@ fn sdk_snapshot_value_with_status(snapshot: &SnapshotInfo, status: &str) -> Valu
     let source_session_id = snapshot
         .source_session_id
         .unwrap_or_else(|| SessionId::from_legacy_sandbox_id(snapshot.sandbox_id));
-    json!({
+    let mut value = json!({
         "id": snapshot.id.to_string(),
         "sourceSessionId": source_session_id.to_string(),
         "region": SDK_DEFAULT_REGION,
@@ -1999,7 +2049,11 @@ fn sdk_snapshot_value_with_status(snapshot: &SnapshotInfo, status: &str) -> Valu
         "sizeBytes": 0,
         "createdAt": snapshot.created_at_unix_ms,
         "updatedAt": snapshot.created_at_unix_ms,
-    })
+    });
+    if let Some(expires_at) = snapshot.expires_at_unix_ms {
+        value["expiresAt"] = json!(expires_at);
+    }
+    value
 }
 
 fn sdk_session_status(status: SandboxStatus) -> &'static str {

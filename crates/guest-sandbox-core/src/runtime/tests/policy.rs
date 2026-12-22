@@ -277,6 +277,8 @@ fn revocation_does_not_require_a_live_grant_deadline() {
         resources: SandboxResources::default(),
         status_updated_at_unix_ms: 1,
         timeout_ms: None,
+        snapshot_expiration_ms: None,
+        keep_last_snapshots: None,
         status: SandboxStatus::Running,
         architecture: SandboxArchitecture::Arm64,
         image: None,

@@ -13,8 +13,9 @@ use crate::runtime::{
 };
 use crate::{
     validate_route_requests, validate_sandbox_timeout, CreateSandboxRouteRequest,
-    ExtendSandboxTimeoutRequest, SandboxError, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
-    SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest, UpdateSandboxRequest,
+    ExtendSandboxTimeoutRequest, KeepLastSnapshots, SandboxError, SandboxId, SandboxInfo,
+    SandboxResult, SandboxRoute, SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest,
+    UpdateSandboxRequest,
 };
 use std::collections::BTreeSet;
 
@@ -25,6 +26,8 @@ struct SpecChange {
     route_requests: Option<Vec<CreateSandboxRouteRequest>>,
     routes: Option<Vec<SandboxRoute>>,
     network_policy: Option<SetNetworkPolicyRequest>,
+    snapshot_expiration_ms: Option<u64>,
+    keep_last_snapshots: Option<KeepLastSnapshots>,
 }
 
 struct RouteChange {
@@ -37,6 +40,14 @@ struct RouteChange {
 struct PolicyUndo {
     handle: NetworkHandle,
     previous: Option<SetNetworkPolicyRequest>,
+}
+
+struct UpdateSnapshot {
+    route_requests: Vec<CreateSandboxRouteRequest>,
+    routes: Vec<SandboxRoute>,
+    agent_socket: Option<AgentSocketHandle>,
+    policy: Option<SetNetworkPolicyRequest>,
+    status: SandboxStatus,
 }
 
 fn route_set(
@@ -219,6 +230,12 @@ impl ManagedSandboxProvider {
             if let Some(policy) = &change.network_policy {
                 candidate.network_policy = Some(policy.redacted());
             }
+            if let Some(snapshot_expiration_ms) = change.snapshot_expiration_ms {
+                candidate.snapshot_expiration_ms = Some(snapshot_expiration_ms);
+            }
+            if let Some(keep_last_snapshots) = change.keep_last_snapshots {
+                candidate.keep_last_snapshots = Some(keep_last_snapshots);
+            }
             let mut persisted = persisted_record(record, &candidate);
             if let Some(timeout_ms) = change.timeout_ms {
                 persisted.timeout_ms = Some(timeout_ms);
@@ -275,6 +292,9 @@ impl ManagedSandboxProvider {
         if let Some(timeout_ms) = request.timeout_ms {
             validate_sandbox_timeout(timeout_ms)?;
         }
+        if let Some(rule) = request.keep_last_snapshots {
+            rule.validate()?;
+        }
         if let Some(policy) = &request.network_policy {
             policy_from_request(policy)?;
         }
@@ -319,6 +339,13 @@ impl ManagedSandboxProvider {
                 "timeout can only be updated on running or stopped persistent sandboxes: {sandbox_id}"
             )));
         }
+        if (request.snapshot_expiration_ms.is_some() || request.keep_last_snapshots.is_some())
+            && !timeout_allowed
+        {
+            return Err(SandboxError::invalid_request(format!(
+                "snapshot retention policy can only be updated on running or stopped persistent sandboxes: {sandbox_id}"
+            )));
+        }
         Ok(())
     }
 
@@ -348,34 +375,41 @@ impl ManagedSandboxProvider {
         Ok(Some(PolicyUndo { handle, previous }))
     }
 
+    fn read_update_snapshot(&self, sandbox_id: SandboxId) -> SandboxResult<UpdateSnapshot> {
+        let state = self.lock_state()?;
+        let record = state.record(sandbox_id)?;
+        Ok(UpdateSnapshot {
+            route_requests: record.spec.route_requests.clone(),
+            routes: record.info.routes.clone(),
+            agent_socket: record.agent_socket.clone(),
+            policy: record.policy.clone(),
+            status: record.info.status,
+        })
+    }
+
     fn update_sandbox_unlocked(
         &self,
         sandbox_id: SandboxId,
         request: UpdateSandboxRequest,
     ) -> SandboxResult<SandboxInfo> {
         self.check_update_allowed(sandbox_id, &request)?;
-        if request.routes.is_none()
-            && request.timeout_ms.is_none()
-            && request.network_policy.is_none()
-        {
+        if request.is_empty() {
             return self.info_of(sandbox_id);
         }
         let UpdateSandboxRequest {
             routes,
             timeout_ms,
             network_policy,
+            snapshot_expiration_ms,
+            keep_last_snapshots,
         } = request;
-        let (current_requests, current_routes, agent_socket, policy, status) = {
-            let state = self.lock_state()?;
-            let record = state.record(sandbox_id)?;
-            (
-                record.spec.route_requests.clone(),
-                record.info.routes.clone(),
-                record.agent_socket.clone(),
-                record.policy.clone(),
-                record.info.status,
-            )
-        };
+        let UpdateSnapshot {
+            route_requests: current_requests,
+            routes: current_routes,
+            agent_socket,
+            policy,
+            status,
+        } = self.read_update_snapshot(sandbox_id)?;
         let applies_policy = network_policy.is_some() && status == SandboxStatus::Running;
         let fence = if applies_policy {
             self.ensure_running_held(sandbox_id)?
@@ -428,6 +462,8 @@ impl ManagedSandboxProvider {
                 route_requests,
                 routes: next_routes,
                 network_policy,
+                snapshot_expiration_ms,
+                keep_last_snapshots,
             },
         ) {
             Ok(info) => info,
@@ -441,6 +477,9 @@ impl ManagedSandboxProvider {
                 ))
             }
         };
+        if let Some(rule) = keep_last_snapshots {
+            self.evict_excess_snapshots_sync(sandbox_id, rule)?;
+        }
         if !removed.is_empty() {
             let removed_ports: BTreeSet<u16> =
                 removed.iter().map(|route| route.target_port).collect();

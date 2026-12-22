@@ -35,9 +35,9 @@ use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
 use guest_sandbox_core::SandboxArchitecture;
 use guest_sandbox_core::{
     normalize_sandbox_identity, CommandId, CommandInfo, CommandStatus, CommandWait,
-    CreateSandboxRequest, ResolvedSession, SandboxError, SandboxErrorCode, SandboxFeature,
-    SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxStatus, SessionId,
-    SANDBOX_SERVICE_GUEST_PORT,
+    CreateSandboxRequest, ListSnapshotsRequest, ResolvedSession, SandboxError, SandboxErrorCode,
+    SandboxFeature, SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxStatus,
+    SessionId, SnapshotId, SANDBOX_SERVICE_GUEST_PORT,
 };
 #[cfg(target_os = "linux")]
 use guest_sandbox_linux::{LinuxConfig, LinuxProvider};
@@ -347,6 +347,52 @@ impl DaemonState {
             state.scb.teardown_sandbox(sandbox_id).await;
             provider.delete_sandbox(sandbox_id).await
         })
+        .await
+    }
+
+    pub(crate) async fn delete_sandbox_snapshots(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<(), SandboxError> {
+        self.run_admitted_provider_operation(
+            "delete orphan snapshots",
+            move |provider| async move {
+                let mut cursor = None;
+                let mut ids = Vec::new();
+                loop {
+                    let page = match provider
+                        .list_snapshots(ListSnapshotsRequest {
+                            sandbox_id: Some(sandbox_id),
+                            cursor: cursor.clone(),
+                            ..ListSnapshotsRequest::default()
+                        })
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(SandboxError::Unsupported { .. }) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    ids.extend(page.snapshots.into_iter().map(|snapshot| snapshot.id));
+                    match page.next_cursor {
+                        Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                            cursor = Some(next);
+                        }
+                        _ => break,
+                    }
+                }
+                for snapshot_id in ids {
+                    match provider.delete_snapshot(snapshot_id).await {
+                        Ok(())
+                        | Err(
+                            SandboxError::SnapshotNotFound { .. }
+                            | SandboxError::Unsupported { .. },
+                        ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -1544,6 +1590,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     guest_sandbox_oci::reset_inflight_oci_pull_cancellation();
+    schedule_recovered_snapshot_expiries(&state).await;
     let (tx, rx) = watch::channel(false);
     let server = serve_bounded_http(listener, router(state.clone(), token), rx);
     tokio::pin!(server);
@@ -1660,6 +1707,89 @@ fn schedule_expiry(state: DaemonState, id: SandboxId, expires: Option<u64>) {
             }
         }
     });
+}
+
+/// Scheduled within admitted snapshot creation and daemon recovery so expired
+/// snapshots are reclaimed on disk even when no subsequent API calls arrive.
+pub(crate) fn schedule_snapshot_expiry(
+    state: DaemonState,
+    snapshot_id: SnapshotId,
+    expires: Option<u64>,
+) {
+    let Some(expires) = expires else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            if state.mutation_admission.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+                });
+            if expires > now {
+                tokio::select! {
+                    () = state.shutdown_token.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(expires - now)) => continue,
+                }
+            }
+            match state
+                .run_admitted_provider_operation("expire snapshot", move |provider| async move {
+                    // Defer to the provider's own clock so reaping happens consistently
+                    // across both production wall clocks and deterministic test clocks.
+                    let _ = provider.get_snapshot(snapshot_id).await?;
+                    Ok(())
+                })
+                .await
+            {
+                Ok(())
+                | Err(SandboxError::SnapshotNotFound { .. } | SandboxError::Unsupported { .. }) => {
+                    break
+                }
+                Err(SandboxError::Conflict { .. })
+                    if state.mutation_admission.closed.load(Ordering::SeqCst) =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %snapshot_id,
+                        %error,
+                        "snapshot expiry cleanup failed; retrying"
+                    );
+                    tokio::select! {
+                        () = state.shutdown_token.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn schedule_recovered_snapshot_expiries(state: &DaemonState) {
+    let mut cursor = None;
+    loop {
+        let Ok(page) = state
+            .provider
+            .list_snapshots(ListSnapshotsRequest {
+                cursor: cursor.clone(),
+                ..ListSnapshotsRequest::default()
+            })
+            .await
+        else {
+            break;
+        };
+        for snapshot in page.snapshots {
+            schedule_snapshot_expiry(state.clone(), snapshot.id, snapshot.expires_at_unix_ms);
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
 }
 
 /// Poll a command until it is terminal or the deadline expires.
@@ -2586,13 +2716,26 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(nonzero_exp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(nonzero_exp.status(), StatusCode::CREATED);
         let nonzero_body = json_body::<Value>(nonzero_exp).await;
-        assert_eq!(nonzero_body["error"]["code"], json!("unsupported"));
-        assert!(nonzero_body["error"]["message"]
+        let created_at = nonzero_body["snapshot"]["createdAt"].as_u64().unwrap();
+        assert_eq!(
+            nonzero_body["snapshot"]["expiresAt"],
+            json!(created_at + 60_000)
+        );
+        let nonzero_id = nonzero_body["snapshot"]["id"]
             .as_str()
-            .unwrap_or_default()
-            .contains("snapshot_expiration"));
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            provider
+                .get_snapshot(nonzero_id)
+                .await
+                .unwrap()
+                .expires_at_unix_ms,
+            Some(created_at + 60_000)
+        );
         assert_eq!(
             provider
                 .list_snapshots(guest_sandbox_core::ListSnapshotsRequest::default())
@@ -2600,7 +2743,7 @@ mod tests {
                 .unwrap()
                 .snapshots
                 .len(),
-            2
+            3
         );
     }
 

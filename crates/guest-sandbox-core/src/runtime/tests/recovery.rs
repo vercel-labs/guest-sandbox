@@ -1,4 +1,5 @@
 use super::*;
+use crate::{KeepLastSnapshots, ListSnapshotsRequest};
 
 #[tokio::test]
 async fn recovered_failed_status_stays_failed_when_launch_pid_is_dead() {
@@ -979,5 +980,136 @@ async fn recover_persisted_cleans_up_ephemeral_ca_keypair() {
         !ca_path.exists(),
         "recover_persisted must clean up CA keypair for discarded ephemeral sandbox"
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn snapshot_expiration_and_keep_last_snapshots_persist_and_reap_from_disk() {
+    let root = std::env::temp_dir().join(format!("runtime-snap-exp-{}", SandboxId::new()));
+    std::fs::create_dir_all(&root).unwrap();
+    let base = root.join("base.img");
+    std::fs::write(&base, b"base").unwrap();
+    let config = RuntimeConfig {
+        root_dir: root.clone(),
+        base_image_path: base,
+        ..RuntimeConfig::default()
+    };
+    let clock = Arc::new(MutableClock::new(10_000));
+    let make_provider = |clock: Arc<MutableClock>| {
+        let disk: Arc<dyn DiskManager> = Arc::new(crate::runtime::disk::open_root_when_unlocked(
+            &config.root_dir,
+            &config.default_root_dir,
+        ));
+        ManagedSandboxProvider::with_components(
+            config.clone(),
+            RuntimeComponents {
+                disk,
+                network: Arc::new(FakeNetwork::default()),
+                process: Arc::new(FakeProcess::default()),
+                agent: Arc::new(InMemoryAgent::default()),
+                routes: Arc::new(FakeRoutes::default()),
+                proxy: Arc::new(FakePortProxy::default()),
+                clock,
+                images: None,
+            },
+        )
+    };
+
+    let first = make_provider(clock.clone());
+    let created = first
+        .create_sandbox(CreateSandboxRequest {
+            persistent: true,
+            snapshot_expiration_ms: Some(5_000),
+            keep_last_snapshots: Some(KeepLastSnapshots {
+                count: 1,
+                delete_evicted: true,
+            }),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    std::fs::write(
+        root.join(created.id.to_string())
+            .join(crate::runtime::disk::DISK_IMAGE_FILE),
+        b"disk",
+    )
+    .unwrap();
+    let snap1 = first
+        .create_snapshot(created.id, CreateSnapshotRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(snap1.expires_at_unix_ms, Some(15_000));
+    let snap1_dir = root.join("snapshots").join(snap1.id.to_string());
+    assert!(snap1_dir.is_dir());
+
+    // Taking a second snapshot evicts snap1 from disk because keep_last_snapshots.count == 1.
+    clock.set(11_000);
+    first.resume_sandbox(created.id).await.unwrap();
+    let snap2 = first
+        .create_snapshot(created.id, CreateSnapshotRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(snap2.expires_at_unix_ms, Some(16_000));
+    let snap2_dir = root.join("snapshots").join(snap2.id.to_string());
+    assert!(
+        !snap1_dir.exists(),
+        "evicted snapshot directory must be deleted"
+    );
+    assert!(snap2_dir.is_dir());
+
+    // Updating retention policy on a stopped persistent sandbox persists across restart.
+    let updated = first
+        .update_sandbox(
+            created.id,
+            UpdateSandboxRequest {
+                snapshot_expiration_ms: Some(30_000),
+                keep_last_snapshots: Some(KeepLastSnapshots {
+                    count: 2,
+                    delete_evicted: false,
+                }),
+                ..UpdateSandboxRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.snapshot_expiration_ms, Some(30_000));
+    assert_eq!(
+        updated.keep_last_snapshots,
+        Some(KeepLastSnapshots {
+            count: 2,
+            delete_evicted: false,
+        })
+    );
+    drop(first);
+
+    // Advance clock past snap2's expiration (16_000) before restarting: recover_persisted reaps it.
+    clock.set(17_000);
+    let restarted = make_provider(clock);
+    restarted.recover_persisted().unwrap();
+
+    let recovered_box = restarted.get_sandbox(created.id).await.unwrap();
+    assert_eq!(recovered_box.snapshot_expiration_ms, Some(30_000));
+    assert_eq!(
+        recovered_box.keep_last_snapshots,
+        Some(KeepLastSnapshots {
+            count: 2,
+            delete_evicted: false,
+        })
+    );
+    assert!(
+        !snap2_dir.exists(),
+        "expired snapshot directory must be reaped on recovery"
+    );
+    assert!(restarted
+        .list_snapshots(ListSnapshotsRequest::default())
+        .await
+        .unwrap()
+        .snapshots
+        .is_empty());
+    assert!(matches!(
+        restarted.get_snapshot(snap2.id).await,
+        Err(SandboxError::SnapshotNotFound { .. })
+    ));
     std::fs::remove_dir_all(&root).ok();
 }

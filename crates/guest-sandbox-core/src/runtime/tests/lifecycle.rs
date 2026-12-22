@@ -1219,6 +1219,7 @@ async fn agent_backed_command_files_and_snapshots_work() {
             sandbox.id,
             CreateSnapshotRequest {
                 label: Some("checkpoint".to_string()),
+                ..CreateSnapshotRequest::default()
             },
         )
         .await
