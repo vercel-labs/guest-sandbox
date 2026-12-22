@@ -340,59 +340,18 @@ impl DaemonState {
     pub(crate) async fn delete_sandbox(
         &self,
         sandbox_id: SandboxId,
+        delete_orphan_snapshots: bool,
     ) -> Result<SandboxInfo, SandboxError> {
         let state = self.clone();
         self.run_admitted_provider_operation("delete sandbox", move |provider| async move {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
             state.scb.teardown_sandbox(sandbox_id).await;
-            provider.delete_sandbox(sandbox_id).await
+            let sandbox = provider.delete_sandbox(sandbox_id).await?;
+            if delete_orphan_snapshots {
+                delete_sandbox_snapshots_with_provider(provider.as_ref(), sandbox_id).await?;
+            }
+            Ok(sandbox)
         })
-        .await
-    }
-
-    pub(crate) async fn delete_sandbox_snapshots(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<(), SandboxError> {
-        self.run_admitted_provider_operation(
-            "delete orphan snapshots",
-            move |provider| async move {
-                let mut cursor = None;
-                let mut ids = Vec::new();
-                loop {
-                    let page = match provider
-                        .list_snapshots(ListSnapshotsRequest {
-                            sandbox_id: Some(sandbox_id),
-                            cursor: cursor.clone(),
-                            ..ListSnapshotsRequest::default()
-                        })
-                        .await
-                    {
-                        Ok(page) => page,
-                        Err(SandboxError::Unsupported { .. }) => return Ok(()),
-                        Err(error) => return Err(error),
-                    };
-                    ids.extend(page.snapshots.into_iter().map(|snapshot| snapshot.id));
-                    match page.next_cursor {
-                        Some(next) if cursor.as_deref() != Some(next.as_str()) => {
-                            cursor = Some(next);
-                        }
-                        _ => break,
-                    }
-                }
-                for snapshot_id in ids {
-                    match provider.delete_snapshot(snapshot_id).await {
-                        Ok(())
-                        | Err(
-                            SandboxError::SnapshotNotFound { .. }
-                            | SandboxError::Unsupported { .. },
-                        ) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(())
-            },
-        )
         .await
     }
 
@@ -1707,6 +1666,43 @@ fn schedule_expiry(state: DaemonState, id: SandboxId, expires: Option<u64>) {
             }
         }
     });
+}
+
+async fn delete_sandbox_snapshots_with_provider(
+    provider: &dyn SandboxProvider,
+    sandbox_id: SandboxId,
+) -> Result<(), SandboxError> {
+    let mut cursor = None;
+    let mut ids = Vec::new();
+    loop {
+        let page = match provider
+            .list_snapshots(ListSnapshotsRequest {
+                sandbox_id: Some(sandbox_id),
+                cursor: cursor.clone(),
+                ..ListSnapshotsRequest::default()
+            })
+            .await
+        {
+            Ok(page) => page,
+            Err(SandboxError::Unsupported { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        ids.extend(page.snapshots.into_iter().map(|snapshot| snapshot.id));
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+    for snapshot_id in ids {
+        match provider.delete_snapshot(snapshot_id).await {
+            Ok(())
+            | Err(SandboxError::SnapshotNotFound { .. } | SandboxError::Unsupported { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Scheduled within admitted snapshot creation and daemon recovery so expired

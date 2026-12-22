@@ -13,7 +13,7 @@ use crate::runtime::{
 };
 use crate::{
     validate_route_requests, validate_sandbox_timeout, CreateSandboxRouteRequest,
-    ExtendSandboxTimeoutRequest, KeepLastSnapshots, SandboxError, SandboxId, SandboxInfo,
+    ExtendSandboxTimeoutRequest, KeepLastSnapshotsUpdate, SandboxError, SandboxId, SandboxInfo,
     SandboxResult, SandboxRoute, SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest,
     UpdateSandboxRequest,
 };
@@ -27,7 +27,7 @@ struct SpecChange {
     routes: Option<Vec<SandboxRoute>>,
     network_policy: Option<SetNetworkPolicyRequest>,
     snapshot_expiration_ms: Option<u64>,
-    keep_last_snapshots: Option<KeepLastSnapshots>,
+    keep_last_snapshots: Option<KeepLastSnapshotsUpdate>,
 }
 
 struct RouteChange {
@@ -234,7 +234,7 @@ impl ManagedSandboxProvider {
                 candidate.snapshot_expiration_ms = Some(snapshot_expiration_ms);
             }
             if let Some(keep_last_snapshots) = change.keep_last_snapshots {
-                candidate.keep_last_snapshots = Some(keep_last_snapshots);
+                candidate.keep_last_snapshots = keep_last_snapshots.into_policy();
             }
             let mut persisted = persisted_record(record, &candidate);
             if let Some(timeout_ms) = change.timeout_ms {
@@ -292,7 +292,7 @@ impl ManagedSandboxProvider {
         if let Some(timeout_ms) = request.timeout_ms {
             validate_sandbox_timeout(timeout_ms)?;
         }
-        if let Some(rule) = request.keep_last_snapshots {
+        if let Some(KeepLastSnapshotsUpdate::Set(rule)) = request.keep_last_snapshots {
             rule.validate()?;
         }
         if let Some(policy) = &request.network_policy {
@@ -477,8 +477,8 @@ impl ManagedSandboxProvider {
                 ))
             }
         };
-        if let Some(rule) = keep_last_snapshots {
-            self.evict_excess_snapshots_sync(sandbox_id, rule)?;
+        if let Some(KeepLastSnapshotsUpdate::Set(rule)) = keep_last_snapshots {
+            self.evict_excess_snapshots_sync(sandbox_id, rule, info.snapshot_expiration_ms)?;
         }
         if !removed.is_empty() {
             let removed_ports: BTreeSet<u16> =

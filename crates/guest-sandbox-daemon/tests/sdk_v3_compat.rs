@@ -1955,3 +1955,201 @@ async fn delete_sandbox_supports_delete_orphan_snapshots_query_param() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clears_on_null_patch() {
+    let clock = Arc::new(TestClock::new(20_000));
+    let provider = InMemorySandboxProvider::new().with_clock(clock.clone());
+    let app = api_router(DaemonState::from_arc(Arc::new(provider)));
+
+    // Unknown field in keepLastSnapshots is rejected with 400 invalid_request.
+    let unknown_field = send(
+        &app,
+        "POST",
+        "/v4/sandboxes",
+        Some(json!({
+            "keepLastSnapshots": { "count": 1, "extra": true }
+        })),
+    )
+    .await;
+    assert_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+
+    // Omitting deleteEvicted defaults to true (evicts older snapshots).
+    let created = json_body(
+        send(
+            &app,
+            "POST",
+            "/v4/sandboxes",
+            Some(json!({
+                "name": "default-evict-box",
+                "persistent": true,
+                "snapshotExpiration": 5_000,
+                "keepLastSnapshots": { "count": 1, "expiration": 60_000 }
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        created["sandbox"]["keepLastSnapshots"],
+        json!({ "count": 1, "expiration": 60_000, "deleteEvicted": true })
+    );
+    let session1 = created["session"]["id"].as_str().unwrap();
+
+    // First snapshot uses keepLastSnapshots.expiration (60_000) rather than snapshotExpiration (5_000).
+    let snap1 = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session1}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let snap1_id = snap1["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap1["snapshot"]["expiresAt"], json!(80_000));
+
+    // Second snapshot evicts snap1 immediately because deleteEvicted defaulted to true.
+    clock.set(21_000);
+    let resumed1 = json_body(
+        send(
+            &app,
+            "GET",
+            "/v2/sandboxes/default-evict-box?resume=true",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let session2 = resumed1["session"]["id"].as_str().unwrap();
+    let snap2 = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session2}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let snap2_id = snap2["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap2["snapshot"]["expiresAt"], json!(81_000));
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap1_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Switching deleteEvicted to false keeps evicted snapshots under default snapshotExpiration (5_000).
+    let patched_non_delete = json_body(
+        send(
+            &app,
+            "PATCH",
+            "/v2/sandboxes/default-evict-box",
+            Some(json!({
+                "keepLastSnapshots": { "count": 1, "expiration": 60_000, "deleteEvicted": false }
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        patched_non_delete["sandbox"]["keepLastSnapshots"],
+        json!({ "count": 1, "expiration": 60_000, "deleteEvicted": false })
+    );
+
+    clock.set(22_000);
+    let resumed2 = json_body(
+        send(
+            &app,
+            "GET",
+            "/v2/sandboxes/default-evict-box?resume=true",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let session3 = resumed2["session"]["id"].as_str().unwrap();
+    let snap3 = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session3}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let snap3_id = snap3["snapshot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(snap3["snapshot"]["expiresAt"], json!(82_000));
+
+    // snap2 was evicted with deleteEvicted=false: still exists, reverted to default 21_000 + 5_000 = 26_000.
+    let snap2_after = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap2_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(snap2_after["snapshot"]["expiresAt"], json!(26_000));
+
+    // PATCH with keepLastSnapshots: null clears the policy completely.
+    let cleared = json_body(
+        send(
+            &app,
+            "PATCH",
+            "/v2/sandboxes/default-evict-box",
+            Some(json!({ "keepLastSnapshots": null })),
+        )
+        .await,
+    )
+    .await;
+    assert!(cleared["sandbox"].get("keepLastSnapshots").is_none());
+
+    // Subsequent snapshot after clearing uses sandbox snapshotExpiration (5_000) and does not evict snap3.
+    clock.set(23_000);
+    let resumed3 = json_body(
+        send(
+            &app,
+            "GET",
+            "/v2/sandboxes/default-evict-box?resume=true",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let session4 = resumed3["session"]["id"].as_str().unwrap();
+    let snap4 = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/v2/sandboxes/sessions/{session4}/snapshot"),
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(snap4["snapshot"]["expiresAt"], json!(28_000));
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/v2/sandboxes/snapshots/{snap3_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}

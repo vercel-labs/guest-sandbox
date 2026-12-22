@@ -23,18 +23,18 @@ use crate::runtime::{
     GuestAgentIdentity, ImageResolver, RuntimeComponents, RuntimeConfig,
 };
 use crate::{
-    evicted_snapshot_ids, list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity,
-    snapshot_expires_at, snapshot_is_expired, validate_default_env, validate_file_path,
-    validate_host_mount_specs, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
-    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec,
-    KeepLastSnapshots, ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest,
-    ListSnapshotsResponse, NetworkPolicy, ProviderFuture, PtySessionStream, ReadFileRequest,
-    ReadFileResponse, SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature,
-    SandboxId, SandboxInfo, SandboxProvider, SandboxResources, SandboxResult, SandboxRoute,
-    SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest,
-    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, StartPtyRequest, UpdateSandboxRequest,
-    WriteFilesRequest, WriteFilesResponse,
+    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, snapshot_expires_at,
+    snapshot_is_expired, validate_default_env, validate_file_path, validate_host_mount_specs,
+    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
+    CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest,
+    ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec, KeepLastSnapshots,
+    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    NetworkPolicy, ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse,
+    SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
+    SandboxProvider, SandboxResources, SandboxResult, SandboxRoute, SandboxServiceBinding,
+    SandboxStatus, SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest,
+    SnapshotId, SnapshotInfo, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest,
+    WriteFilesResponse,
 };
 use std::{
     collections::BTreeMap,
@@ -1719,16 +1719,49 @@ impl ManagedSandboxProvider {
         &self,
         sandbox_id: SandboxId,
         rule: KeepLastSnapshots,
+        sandbox_expiration_ms: Option<u64>,
     ) -> SandboxResult<()> {
-        let evicted: Vec<SnapshotId> = {
+        let now = self.clock.now_unix_ms();
+        let (to_delete, to_update): (Vec<SnapshotId>, Vec<SnapshotInfo>) = {
             let mut state = self.lock_state()?;
-            let ids = evicted_snapshot_ids(state.snapshots.values(), sandbox_id, rule);
-            for id in &ids {
-                state.snapshots.remove(id);
+            let excess =
+                crate::excess_snapshot_ids(state.snapshots.values(), sandbox_id, rule.count);
+            if rule.delete_evicted {
+                for id in &excess {
+                    state.snapshots.remove(id);
+                }
+                (excess, Vec::new())
+            } else if rule.expiration.is_some() {
+                let mut delete = Vec::new();
+                let mut update = Vec::new();
+                for id in excess {
+                    if let Some(snapshot) = state.snapshots.get_mut(&id) {
+                        snapshot.expires_at_unix_ms =
+                            snapshot_expires_at(snapshot.created_at_unix_ms, sandbox_expiration_ms);
+                        if snapshot_is_expired(snapshot, now) {
+                            delete.push(id);
+                        } else {
+                            update.push(snapshot.clone());
+                        }
+                    }
+                }
+                for id in &delete {
+                    state.snapshots.remove(id);
+                }
+                (delete, update)
+            } else {
+                (Vec::new(), Vec::new())
             }
-            ids
         };
-        for snapshot_id in evicted {
+        for snapshot in to_update {
+            if let Err(error) = self.disk.save_snapshot_record(&snapshot) {
+                eprintln!(
+                    "guest-sandbox: failed updating evicted snapshot {} expiry: {error}",
+                    snapshot.id
+                );
+            }
+        }
+        for snapshot_id in to_delete {
             match self.disk.delete_snapshot(snapshot_id) {
                 Ok(()) | Err(SandboxError::SnapshotNotFound { .. }) => {}
                 Err(error) => {
@@ -2530,8 +2563,13 @@ impl SandboxProvider for ManagedSandboxProvider {
                         provider.fail_sandbox_after_control_error(fence, "guest snapshot", error)
                     })?;
                 let info = provider.info_of(sandbox_id)?;
-                let effective_expiration = request_expiration_ms.or(info.snapshot_expiration_ms);
                 let keep_last = info.keep_last_snapshots;
+                let sandbox_expiration_ms = info.snapshot_expiration_ms;
+                let effective_expiration = crate::effective_snapshot_expiration(
+                    request_expiration_ms,
+                    keep_last,
+                    sandbox_expiration_ms,
+                );
                 snapshot.expires_at_unix_ms =
                     snapshot_expires_at(snapshot.created_at_unix_ms, effective_expiration);
                 snapshot.source_session_id = Some(info.current_session_id);
@@ -2551,7 +2589,11 @@ impl SandboxProvider for ManagedSandboxProvider {
                     .snapshots
                     .insert(snapshot.id, snapshot.clone());
                 if let Some(rule) = keep_last {
-                    provider.evict_excess_snapshots_sync(sandbox_id, rule)?;
+                    provider.evict_excess_snapshots_sync(
+                        sandbox_id,
+                        rule,
+                        sandbox_expiration_ms,
+                    )?;
                 }
                 Ok(snapshot)
             })

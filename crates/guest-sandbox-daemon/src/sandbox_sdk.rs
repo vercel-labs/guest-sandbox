@@ -17,13 +17,14 @@ use guest_sandbox_core::{
     normalize_sandbox_identity, parse_sandbox_uuid, validate_default_env, validate_file_path,
     validate_route_requests, CommandId, CommandInfo, CommandWait, CreateCommandRequest,
     CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, KeepLastSnapshots, ListSandboxesRequest,
-    ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode, ReadFileRequest, ResolvedSession,
-    RetiredSessionInfo, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxProvider,
-    SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
-    SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SessionId,
-    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
-    UpdateSandboxRequest, WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
+    ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, KeepLastSnapshots,
+    KeepLastSnapshotsUpdate, ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy,
+    NetworkPolicyMode, ReadFileRequest, ResolvedSession, RetiredSessionInfo, SandboxArchitecture,
+    SandboxError, SandboxId, SandboxInfo, SandboxProvider, SandboxResources, SandboxResult,
+    SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxServiceProtocol,
+    SandboxStatus, ServiceRegistrationSpec, SessionId, SetNetworkPolicyRequest,
+    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest,
+    WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -215,6 +216,13 @@ fn deserialize_present<'de, D: serde::Deserializer<'de>>(
     Ok(Some(PresentField))
 }
 
+fn deserialize_optional_nullable_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SdkUpdateSandboxRequest {
@@ -238,6 +246,7 @@ struct SdkUpdateSandboxRequest {
     snapshot_expiration: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_present")]
     expiry_notification_lead_time: Option<PresentField>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_value")]
     keep_last_snapshots: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_present")]
     region: Option<PresentField>,
@@ -596,10 +605,9 @@ async fn sdk_delete_sandbox(
     Query(query): Query<SdkDeleteSandboxQuery>,
 ) -> Result<impl IntoResponse, DaemonError> {
     let sandbox_id = resolve_sdk_sandbox_id(&state, &sandbox_name).await?;
-    let sandbox = state.delete_sandbox(sandbox_id).await?;
-    if query.delete_orphan_snapshots {
-        state.delete_sandbox_snapshots(sandbox_id).await?;
-    }
+    let sandbox = state
+        .delete_sandbox(sandbox_id, query.delete_orphan_snapshots)
+        .await?;
     Ok(Json(json!({
         "sandbox": sdk_sandbox_value(&sandbox, None),
     })))
@@ -913,7 +921,10 @@ async fn sdk_update_sandbox(
         .as_ref()
         .map(parse_sdk_keep_last_snapshots)
         .transpose()?
-        .flatten();
+        .map(|parsed| match parsed {
+            Some(rule) => KeepLastSnapshotsUpdate::Set(rule),
+            None => KeepLastSnapshotsUpdate::Clear,
+        });
     let snapshot_expiration_ms = request.snapshot_expiration;
     let network_policy = request
         .network_policy
@@ -1585,9 +1596,47 @@ fn parse_sdk_keep_last_snapshots(value: &Value) -> Result<Option<KeepLastSnapsho
     if value.is_null() {
         return Ok(None);
     }
-    let rule: KeepLastSnapshots = serde_json::from_value(value.clone()).map_err(|error| {
-        SandboxError::invalid_request(format!("invalid keepLastSnapshots: {error}"))
+    let Some(map) = value.as_object() else {
+        return Err(SandboxError::invalid_request(
+            "invalid keepLastSnapshots: expected an object",
+        ));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "count" | "expiration" | "deleteEvicted") {
+            return Err(SandboxError::invalid_request(format!(
+                "invalid keepLastSnapshots: unknown field {key:?}"
+            )));
+        }
+    }
+    let count_u64 = map.get("count").and_then(Value::as_u64).ok_or_else(|| {
+        SandboxError::invalid_request(
+            "invalid keepLastSnapshots.count: expected a positive integer",
+        )
     })?;
+    let count = usize::try_from(count_u64).map_err(|_| {
+        SandboxError::invalid_request("invalid keepLastSnapshots.count: value out of range")
+    })?;
+    let expiration = match map.get("expiration") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(raw.as_u64().ok_or_else(|| {
+            SandboxError::invalid_request(
+                "invalid keepLastSnapshots.expiration: expected a non-negative integer",
+            )
+        })?),
+    };
+    let delete_evicted = match map.get("deleteEvicted") {
+        None => true,
+        Some(raw) => raw.as_bool().ok_or_else(|| {
+            SandboxError::invalid_request(
+                "invalid keepLastSnapshots.deleteEvicted: expected a boolean",
+            )
+        })?,
+    };
+    let rule = KeepLastSnapshots {
+        count,
+        expiration,
+        delete_evicted,
+    };
     rule.validate()?;
     Ok(Some(rule))
 }

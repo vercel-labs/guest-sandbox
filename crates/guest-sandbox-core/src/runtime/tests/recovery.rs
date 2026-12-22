@@ -1,5 +1,5 @@
 use super::*;
-use crate::{KeepLastSnapshots, ListSnapshotsRequest};
+use crate::{KeepLastSnapshots, KeepLastSnapshotsUpdate, ListSnapshotsRequest};
 
 #[tokio::test]
 async fn recovered_failed_status_stays_failed_when_launch_pid_is_dead() {
@@ -1023,6 +1023,7 @@ async fn snapshot_expiration_and_keep_last_snapshots_persist_and_reap_from_disk(
             snapshot_expiration_ms: Some(5_000),
             keep_last_snapshots: Some(KeepLastSnapshots {
                 count: 1,
+                expiration: None,
                 delete_evicted: true,
             }),
             ..CreateSandboxRequest::default()
@@ -1064,10 +1065,11 @@ async fn snapshot_expiration_and_keep_last_snapshots_persist_and_reap_from_disk(
             created.id,
             UpdateSandboxRequest {
                 snapshot_expiration_ms: Some(30_000),
-                keep_last_snapshots: Some(KeepLastSnapshots {
+                keep_last_snapshots: Some(KeepLastSnapshotsUpdate::Set(KeepLastSnapshots {
                     count: 2,
+                    expiration: Some(60_000),
                     delete_evicted: false,
-                }),
+                })),
                 ..UpdateSandboxRequest::default()
             },
         )
@@ -1078,6 +1080,7 @@ async fn snapshot_expiration_and_keep_last_snapshots_persist_and_reap_from_disk(
         updated.keep_last_snapshots,
         Some(KeepLastSnapshots {
             count: 2,
+            expiration: Some(60_000),
             delete_evicted: false,
         })
     );
@@ -1094,6 +1097,7 @@ async fn snapshot_expiration_and_keep_last_snapshots_persist_and_reap_from_disk(
         recovered_box.keep_last_snapshots,
         Some(KeepLastSnapshots {
             count: 2,
+            expiration: Some(60_000),
             delete_evicted: false,
         })
     );

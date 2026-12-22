@@ -1,20 +1,21 @@
 //! Provider trait and in-memory implementation.
 
 use crate::{
-    evicted_snapshot_ids, list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity,
-    resolve_sandbox_reference, snapshot_expires_at, snapshot_is_expired, validate_default_env,
-    validate_file_path, validate_host_mount_specs, validate_service_registration_specs, CommandId,
-    CommandInfo, CommandOutput, CommandStatus, CommandWait, CreateCommandRequest,
-    CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest, GuestSandboxNetworkDiagnostics,
-    HostMountSpec, KeepLastSnapshots, ListSandboxesRequest, ListSandboxesResponse,
-    ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy, NetworkPolicyMode, PersistenceMode,
-    ReadFileRequest, ReadFileResponse, RedactedNetworkPolicy, RedactedNetworkPolicyMode,
-    SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
-    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus,
-    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, SnapshotStatus, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest,
-    WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
+    effective_snapshot_expiration, excess_snapshot_ids, list_sandboxes_page, list_snapshots_page,
+    normalize_sandbox_identity, resolve_sandbox_reference, snapshot_expires_at,
+    snapshot_is_expired, validate_default_env, validate_file_path, validate_host_mount_specs,
+    validate_service_registration_specs, CommandId, CommandInfo, CommandOutput, CommandStatus,
+    CommandWait, CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest,
+    CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest,
+    GuestSandboxNetworkDiagnostics, HostMountSpec, KeepLastSnapshots, KeepLastSnapshotsUpdate,
+    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    NetworkPolicy, NetworkPolicyMode, PersistenceMode, ReadFileRequest, ReadFileResponse,
+    RedactedNetworkPolicy, RedactedNetworkPolicyMode, SandboxArchitecture, SandboxCapabilities,
+    SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
+    SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
+    StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
+    MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -1194,7 +1195,7 @@ impl SandboxProvider for InMemorySandboxProvider {
             if let Some(timeout_ms) = request.timeout_ms {
                 validate_sandbox_timeout(timeout_ms)?;
             }
-            if let Some(rule) = request.keep_last_snapshots {
+            if let Some(KeepLastSnapshotsUpdate::Set(rule)) = request.keep_last_snapshots {
                 rule.validate()?;
             }
             if let Some(network_policy) = &request.network_policy {
@@ -1246,7 +1247,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                     record.info.snapshot_expiration_ms = Some(snapshot_expiration_ms);
                 }
                 if let Some(keep_last_snapshots) = request.keep_last_snapshots {
-                    record.info.keep_last_snapshots = Some(keep_last_snapshots);
+                    record.info.keep_last_snapshots = keep_last_snapshots.into_policy();
                 }
                 if let (Some(network_policy), Some(dial_policy)) =
                     (&request.network_policy, next_dial_policy)
@@ -1258,8 +1259,15 @@ impl SandboxProvider for InMemorySandboxProvider {
                 }
                 record.info.clone()
             };
-            if let Some(rule) = updated_keep_last {
-                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
+            if let Some(KeepLastSnapshotsUpdate::Set(rule)) = updated_keep_last {
+                let now = self.current_unix_ms();
+                evict_excess_snapshots(
+                    &mut state.snapshots,
+                    sandbox_id,
+                    rule,
+                    info.snapshot_expiration_ms,
+                    now,
+                );
             }
             if updated_routes {
                 let retained_http_ports: BTreeSet<u16> = info
@@ -1426,8 +1434,13 @@ impl SandboxProvider for InMemorySandboxProvider {
                 .get(&sandbox_id)
                 .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
             ensure_running(record, sandbox_id)?;
-            let effective_expiration = request.expiration_ms.or(record.info.snapshot_expiration_ms);
             let keep_last = record.info.keep_last_snapshots;
+            let sandbox_expiration_ms = record.info.snapshot_expiration_ms;
+            let effective_expiration = effective_snapshot_expiration(
+                request.expiration_ms,
+                keep_last,
+                sandbox_expiration_ms,
+            );
             let snapshot_id = SnapshotId::new();
             let snapshot = SnapshotInfo {
                 id: snapshot_id,
@@ -1444,7 +1457,13 @@ impl SandboxProvider for InMemorySandboxProvider {
             };
             state.snapshots.insert(snapshot_id, snapshot.clone());
             if let Some(rule) = keep_last {
-                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
+                evict_excess_snapshots(
+                    &mut state.snapshots,
+                    sandbox_id,
+                    rule,
+                    sandbox_expiration_ms,
+                    now,
+                );
             }
             Ok(snapshot)
         });
@@ -1739,10 +1758,27 @@ fn evict_excess_snapshots(
     snapshots: &mut BTreeMap<SnapshotId, SnapshotInfo>,
     sandbox_id: SandboxId,
     rule: KeepLastSnapshots,
+    sandbox_expiration_ms: Option<u64>,
+    now_unix_ms: u64,
 ) {
-    let evicted = evicted_snapshot_ids(snapshots.values(), sandbox_id, rule);
-    for id in evicted {
-        snapshots.remove(&id);
+    let excess = excess_snapshot_ids(snapshots.values(), sandbox_id, rule.count);
+    if rule.delete_evicted {
+        for id in excess {
+            snapshots.remove(&id);
+        }
+    } else if rule.expiration.is_some() {
+        for id in excess {
+            let expired = if let Some(snapshot) = snapshots.get_mut(&id) {
+                snapshot.expires_at_unix_ms =
+                    snapshot_expires_at(snapshot.created_at_unix_ms, sandbox_expiration_ms);
+                snapshot_is_expired(snapshot, now_unix_ms)
+            } else {
+                false
+            };
+            if expired {
+                snapshots.remove(&id);
+            }
+        }
     }
 }
 

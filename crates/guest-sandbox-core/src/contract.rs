@@ -571,14 +571,23 @@ impl PersistenceMode {
     }
 }
 
+const fn default_delete_evicted() -> bool {
+    true
+}
+
 /// Retention policy limiting how many snapshots a sandbox keeps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeepLastSnapshots {
     /// Maximum number of snapshots to retain for the sandbox (must be at least 1).
     pub count: usize,
-    /// When `true`, snapshots evicted beyond `count` are deleted from storage.
-    #[serde(default)]
+    /// Optional lifetime override in milliseconds applied to kept snapshots
+    /// (`0` = never expire; falls back to sandbox `snapshotExpiration` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<u64>,
+    /// When `true` (default), snapshots evicted beyond `count` are deleted from storage;
+    /// when `false`, evicted snapshots keep the sandbox's default `snapshotExpiration`.
+    #[serde(default = "default_delete_evicted")]
     pub delete_evicted: bool,
 }
 
@@ -592,6 +601,48 @@ impl KeepLastSnapshots {
         }
         Ok(())
     }
+}
+
+/// Update operation for a sandbox's `keep_last_snapshots` retention policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepLastSnapshotsUpdate {
+    /// Set or replace the retention policy.
+    Set(KeepLastSnapshots),
+    /// Clear the existing retention policy.
+    Clear,
+}
+
+impl KeepLastSnapshotsUpdate {
+    /// Convert this update into the resulting optional policy stored on `SandboxInfo`.
+    #[must_use]
+    pub const fn into_policy(self) -> Option<KeepLastSnapshots> {
+        match self {
+            Self::Set(rule) => Some(rule),
+            Self::Clear => None,
+        }
+    }
+}
+
+/// Resolve the effective snapshot lifetime in milliseconds for a newly created snapshot.
+///
+/// Precedence: explicit per-snapshot `expiration` -> `keepLastSnapshots.expiration` ->
+/// sandbox default `snapshotExpiration`.
+#[must_use]
+pub const fn effective_snapshot_expiration(
+    request_expiration_ms: Option<u64>,
+    keep_last: Option<KeepLastSnapshots>,
+    sandbox_expiration_ms: Option<u64>,
+) -> Option<u64> {
+    if request_expiration_ms.is_some() {
+        return request_expiration_ms;
+    }
+    if let Some(rule) = keep_last {
+        if rule.expiration.is_some() {
+            return rule.expiration;
+        }
+    }
+    sandbox_expiration_ms
 }
 
 /// Compute a snapshot expiration timestamp from its creation time and lifetime in ms.
@@ -617,6 +668,26 @@ pub const fn snapshot_is_expired(snapshot: &SnapshotInfo, now_unix_ms: u64) -> b
     }
 }
 
+/// Return snapshot IDs belonging to `sandbox_id` that fall outside the newest `count` snapshots,
+/// ordered by `(created_at_unix_ms, id)` descending.
+#[must_use]
+pub fn excess_snapshot_ids<'a>(
+    snapshots: impl IntoIterator<Item = &'a SnapshotInfo>,
+    sandbox_id: SandboxId,
+    count: usize,
+) -> Vec<SnapshotId> {
+    let mut owned: Vec<(u64, SnapshotId)> = snapshots
+        .into_iter()
+        .filter(|snapshot| snapshot.sandbox_id == sandbox_id)
+        .map(|snapshot| (snapshot.created_at_unix_ms, snapshot.id))
+        .collect();
+    if owned.len() <= count {
+        return Vec::new();
+    }
+    owned.sort_unstable_by(|left, right| right.cmp(left));
+    owned.into_iter().skip(count).map(|(_, id)| id).collect()
+}
+
 /// Return snapshot IDs belonging to `sandbox_id` that should be deleted to satisfy `rule`.
 ///
 /// Retains the newest `rule.count` snapshots ordered by `(created_at_unix_ms, id)` descending.
@@ -630,20 +701,7 @@ pub fn evicted_snapshot_ids<'a>(
     if !rule.delete_evicted {
         return Vec::new();
     }
-    let mut owned: Vec<(u64, SnapshotId)> = snapshots
-        .into_iter()
-        .filter(|snapshot| snapshot.sandbox_id == sandbox_id)
-        .map(|snapshot| (snapshot.created_at_unix_ms, snapshot.id))
-        .collect();
-    if owned.len() <= rule.count {
-        return Vec::new();
-    }
-    owned.sort_unstable_by(|left, right| right.cmp(left));
-    owned
-        .into_iter()
-        .skip(rule.count)
-        .map(|(_, id)| id)
-        .collect()
+    excess_snapshot_ids(snapshots, sandbox_id, rule.count)
 }
 
 /// Request to fork an existing sandbox into a new independent sandbox.
@@ -1332,9 +1390,9 @@ pub struct UpdateSandboxRequest {
     /// Default lifetime in milliseconds for future snapshots (`0` = never expire), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_expiration_ms: Option<u64>,
-    /// Retention policy limiting how many snapshots are kept for this sandbox, when present.
+    /// Retention policy update for this sandbox (`Set` or `Clear`), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keep_last_snapshots: Option<KeepLastSnapshots>,
+    pub keep_last_snapshots: Option<KeepLastSnapshotsUpdate>,
 }
 
 impl UpdateSandboxRequest {
