@@ -5,6 +5,7 @@ mod hash;
 mod initrd;
 mod notices;
 mod runtime_source;
+mod sync_scb;
 mod vz_runner_test;
 mod xml;
 
@@ -61,6 +62,9 @@ enum Commands {
 
     /// Run automated protocol and live `Virtualization.framework` tests against `guest-sandbox-vz`.
     TestVzRunner(vz_runner_test::TestVzRunnerArgs),
+
+    /// Synchronize or verify pinned SCB v0.1 schemas and conformance fixtures (`scb-conformance.lock.json`).
+    SyncScb(sync_scb::SyncScbArgs),
 }
 
 fn main() -> Result<()> {
@@ -83,5 +87,6 @@ fn main() -> Result<()> {
         Commands::PrepareAppleSigning(args) => ci_helpers::run_prepare_apple_signing(&args),
         Commands::VerifyVzVersion(args) => ci_helpers::run_verify_vz_version(&args),
         Commands::TestVzRunner(args) => vz_runner_test::run_test_vz_runner(&args),
+        Commands::SyncScb(args) => sync_scb::run_sync_scb(&args),
     }
 }

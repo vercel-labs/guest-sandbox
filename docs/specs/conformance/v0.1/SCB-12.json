@@ -45,6 +45,7 @@
       "expect": {
         "client_status": 400,
         "error_code": "scb_duplicate_slot",
+        "error_body": { "error": "scb_duplicate_slot" },
         "upstream_received": false
       }
     }

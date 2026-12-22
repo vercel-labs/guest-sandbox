@@ -41,6 +41,25 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_authority_mismatch",
+        "error_body": { "error": "scb_authority_mismatch" },
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test:8443",
+      "port": 443,
+      "method": "GET",
+      "target": "/port-mismatch",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_gggggggggggggggggggggg"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_authority_mismatch",
+        "error_body": { "error": "scb_authority_mismatch" },
         "upstream_received": false
       }
     }

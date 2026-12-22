@@ -1,0 +1,1644 @@
+{
+  "spec_version": "0.1",
+  "description": "Language-neutral SCB v0.1 Resolved Proxy Grant admission conformance corpus. Each case tests structural schema validity, semantic admission validation, computed required_capabilities, and batch conflict rules across implementations (TypeScript, Rust, Go, etc.).",
+  "cases": [
+    {
+      "id": "ADM-01",
+      "name": "valid minimal Bearer placeholder grant with x- extensions",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-valid-01",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "x-origin": "unit-test",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "display_name": "Example API",
+            "description": "Read-only Example API access",
+            "x-owner": "platform",
+            "credentials": [
+              {
+                "id": "token",
+                "env": ["EXAMPLE_TOKEN"],
+                "files": [
+                  {
+                    "path": "/home/agent/.example-token",
+                    "content": "token={{placeholder}}\n",
+                    "mode": 384,
+                    "x-note": "0600 octal"
+                  }
+                ],
+                "placements": [
+                  { "kind": "authorization", "scheme": "bearer", "x-slot": 1 }
+                ],
+                "x-tier": "standard"
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [
+                  { "action": "allow", "methods": ["GET", "POST"], "paths": ["/v1/**"], "x-rule": 1 }
+                ],
+                "x-ep": true
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_secret_value_01", "x-source": "vault" },
+              "x-binding": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core", "scb.l7_rules"]
+      }
+    },
+    {
+      "id": "ADM-02",
+      "name": "valid mode inject reusing a profile that declares env and files (ignored, not rejected)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-inject-reuse",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "reusable.api",
+            "credentials": [
+              {
+                "id": "token",
+                "env": ["REUSABLE_API_KEY"],
+                "files": [{ "path": "/home/agent/.api", "content": "{{placeholder}}", "mode": 384 }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_inject_secret" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core", "scb.inject"]
+      }
+    },
+    {
+      "id": "ADM-03",
+      "name": "valid expires_at null when allow_non_expiring is enabled",
+      "options": { "allow_non_expiring": true },
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-non-expiring",
+          "expires_at": null,
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_non_expiring" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    },
+    {
+      "id": "ADM-04",
+      "name": "valid custom placeholder_prefix on credential",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-custom-prefix",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "vendor.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placeholder_prefix": "ghp_scb_",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.github.com" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "ghp_scb_1234567890123456789012",
+              "secret": { "kind": "inline", "value": "ghp_real_secret_value" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    },
+    {
+      "id": "ADM-05",
+      "name": "valid optional unbound credential sharing env name with bound credential",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-optional-env",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "optional.api",
+            "credentials": [
+              {
+                "id": "primary",
+                "env": ["SHARED_TOKEN"],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              },
+              {
+                "id": "fallback",
+                "required": false,
+                "env": ["SHARED_TOKEN"],
+                "placements": [{ "kind": "header", "name": "x-alt-token" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "primary": {
+              "placeholder": "scb_ph_v1_cccccccccccccccccccccc",
+              "secret": { "kind": "inline", "value": "sk_live_primary" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    },
+    {
+      "id": "ADM-06",
+      "name": "rejects non-standard required_capabilities key on grant",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-caps",
+          "required_capabilities": ["scb.core"],
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-07",
+      "name": "rejects non-standard required_capabilities key on profile",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-profile-caps",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "required_capabilities": ["scb.core"],
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-08",
+      "name": "rejects profile-level placeholder_prefix (allowed only on credential)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-profile-prefix",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "placeholder_prefix": "custom_",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "custom_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-09",
+      "name": "rejects display_name and description on credential declaration",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-cred-meta",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              {
+                "id": "token",
+                "display_name": "Token",
+                "description": "Not allowed on credential",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-10",
+      "name": "rejects object template inside credential.env[] (must be POSIX string[])",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-env-obj",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              {
+                "id": "token",
+                "env": [{ "name": "API_TOKEN", "template": "Bearer {{placeholder}}" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-11",
+      "name": "rejects octal string files[].mode (must be integer 0..511)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-mode-str",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/home/agent/.tok", "content": "{{placeholder}}", "mode": "0600" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-12",
+      "name": "rejects setuid/special-bit files[].mode > 511",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-mode-setuid",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/home/agent/.tok", "content": "{{placeholder}}", "mode": 2432 }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-13",
+      "name": "rejects underscore extension prefix x_ (only x- is allowed)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-ext-underscore",
+          "x_vendor": "not-allowed",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-14",
+      "name": "rejects uppercase endpoint.host",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-host-upper",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "API.Example.Test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-15",
+      "name": "rejects trailing dot in endpoint.host",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-host-dot",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test." }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-16",
+      "name": "rejects single-label wildcard *.com and numeric wildcard *.1.2",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-wild-tld",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "*.com" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-17",
+      "name": "rejects IPv4 wildcard *.1.2.3",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-wild-ip",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "*.1.2.3" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-18",
+      "name": "rejects lowercase rule.methods",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-method-lower",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "rules": [{ "action": "allow", "methods": ["get"], "paths": ["/v1/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-19",
+      "name": "rejects empty endpoint.credentials array",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-empty-ep-creds",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test", "credentials": [] }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-20",
+      "name": "rejects missing expires_at key",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-no-expiry-key",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-21",
+      "name": "rejects expires_at null when allow_non_expiring is false (default)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-null-expiry-disallowed",
+          "expires_at": null,
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-22",
+      "name": "rejects unresolved secret ref in Resolved Proxy Grant",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ref-unresolved",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "ref", "uri": "op://Vault/Item/secret" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-23",
+      "name": "rejects colon in authorization_basic_username secret (§4.3.4 / RFC 7617)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-basic-user-colon",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "stripe.api",
+            "credentials": [
+              { "id": "key", "placements": [{ "kind": "authorization_basic_username" }] }
+            ],
+            "endpoints": [{ "host": "api.stripe.com" }]
+          },
+          "bindings": {
+            "key": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "rk_live:has_colon" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-24",
+      "name": "rejects CRLF / non-ASCII bytes in header secret without leaking secret",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-crlf-secret",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_topsecret\r\nX-Injected: 1" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant",
+        "forbidden_in_diagnostics": ["sk_live_topsecret", "X-Injected"]
+      }
+    },
+    {
+      "id": "ADM-25",
+      "name": "rejects placeholder equal to or substring of secret",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ph-equals-secret",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-26",
+      "name": "rejects placeholder violating default scb_ph_v1_ prefix",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-default-prefix",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "wrong_prefix_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-27",
+      "name": "rejects forbidden framing header placement (Host)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-forbidden-header",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "header", "name": "Host" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-28",
+      "name": "rejects files[].path traversal and backslashes",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-file-path",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/home/agent/../etc/shadow", "content": "{{placeholder}}" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-29",
+      "name": "rejects mode inject with placeholder present or multiple placements",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-bad-inject-ph",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "example.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-30",
+      "name": "batch rejects duplicate grant_id with scb_grant_conflict",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-dup",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "a.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "a.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-dup",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "b.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "b.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_02" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-31",
+      "name": "batch rejects duplicate placeholder across grants with scb_grant_conflict",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ph-a",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "a.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "a.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_sharedplaceholder00001",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ph-b",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "b.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "b.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_sharedplaceholder00001",
+              "secret": { "kind": "inline", "value": "sk_live_02" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-32",
+      "name": "batch rejects colliding env var names across placeholder grants with scb_grant_conflict",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-env-a",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "a.api",
+            "credentials": [
+              {
+                "id": "token",
+                "env": ["COLLIDING_TOKEN"],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "a.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-env-b",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "b.api",
+            "credentials": [
+              {
+                "id": "token",
+                "env": ["COLLIDING_TOKEN"],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "b.example.test" }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_02" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-33",
+      "name": "batch rejects overlapping mode inject grants on the same wire slot with scb_grant_conflict (§6.1 Step 5, SCB-17)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-inj-exact",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "exact.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": { "secret": { "kind": "inline", "value": "sk_live_exact" } }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-inj-wild",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "wild.api",
+            "credentials": [
+              { "id": "token", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }
+            ],
+            "endpoints": [{ "host": "*.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": { "secret": { "kind": "inline", "value": "sk_live_wild" } }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-34",
+      "name": "rejects duplicate placement definitions within a single credential (§4.2.2)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-dup-placement",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "dup-placement.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [
+                  { "kind": "authorization", "scheme": "bearer" },
+                  { "kind": "authorization", "scheme": "Bearer" }
+                ]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-35",
+      "name": "rejects CRLF / scope injection in aws_sigv4 service and bound secrets (§4.3.7, §6.1)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-aws-crlf",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "aws.crlf",
+            "credentials": [
+              {
+                "id": "akid",
+                "placements": [
+                  { "kind": "aws_sigv4", "service": "s3\r\nX-Evil: 1", "region": "us-east-1" }
+                ]
+              }
+            ],
+            "endpoints": [{ "host": "s3.amazonaws.com", "port": 443 }]
+          },
+          "bindings": {
+            "akid": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "AKIA_SECRET_CRLF\r\nHost: evil.test" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant",
+        "forbidden_in_diagnostics": ["AKIA_SECRET_CRLF"]
+      }
+    },
+    {
+      "id": "ADM-36",
+      "name": "rejects placeholder wrapping or containing real secret material (§3.2.1, §5.1)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ph-wraps-secret",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "wrap.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_sk_live_REAL_SECRET_123456",
+              "secret": { "kind": "inline", "value": "sk_live_REAL_SECRET_123456" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant",
+        "forbidden_in_diagnostics": ["sk_live_REAL_SECRET_123456"]
+      }
+    },
+    {
+      "id": "ADM-37",
+      "name": "batch rejects canonicalized guest file path collision across grants (/root/.npmrc vs /root///.npmrc)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-file-a",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "file-a.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/root/.npmrc", "content": "token={{placeholder}}\n" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "a.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_file_a" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-file-b",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "file-b.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/root///.npmrc", "content": "token={{placeholder}}\n" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "b.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_file_b" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-38",
+      "name": "rejects mode inject with authorization_basic_password placement (§4.3.2, §6.1 Step 5)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-inject-basic",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "basic-inject.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization_basic_password" }]
+              }
+            ],
+            "endpoints": [{ "host": "git.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_basic" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-39",
+      "name": "rejects same-profile overlapping endpoints (wildcard-first, mode placeholder) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-ph-wild-first",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-ph-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_overlap_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-40",
+      "name": "rejects same-profile overlapping endpoints (exact-first, mode placeholder) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-ph-exact-first",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-ph-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              },
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_overlap_02" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-41",
+      "name": "rejects same-profile overlapping endpoints (wildcard-first, mode inject) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-inj-wild-first",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-inj-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_overlap_03" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-42",
+      "name": "rejects same-profile overlapping endpoints (exact-first, mode inject) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-inj-exact-first",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-inj-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              },
+              {
+                "host": "*.example.test",
+                "port": 443
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_overlap_04" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-43",
+      "name": "allows overlapping host patterns in one profile when ports are distinct or authorized credentials are disjoint (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-disjoint-port-and-cred",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "disjoint-ep.api",
+            "credentials": [
+              {
+                "id": "cred_a",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              },
+              {
+                "id": "cred_b",
+                "placements": [{ "kind": "header", "name": "X-API-Key" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "credentials": ["cred_a"]
+              },
+              {
+                "host": "api.example.test",
+                "port": 8443,
+                "credentials": ["cred_a"]
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "credentials": ["cred_b"]
+              }
+            ]
+          },
+          "bindings": {
+            "cred_a": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_disjoint_a" }
+            },
+            "cred_b": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_disjoint_b" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    },
+    {
+      "id": "ADM-44",
+      "name": "batch allows independent placeholder grants with distinct placeholders on overlapping hosts (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-batch-wild",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "batch-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "*.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_batch_wild" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-batch-exact",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "batch-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_batch_exact" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    }
+  ]
+}

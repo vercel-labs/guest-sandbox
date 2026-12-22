@@ -43,8 +43,10 @@ invariants for contributors and coding agents working in `guest-sandbox`.
   `/capabilities`, `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants`.
 - `apps/docs`: Geistdocs documentation site (`guest-sandbox.labs.vercel.dev`).
 - `docs/rfcs/`: Architecture RFCs.
-- `docs/specs/`: Protocol/proxy specifications and declarative conformance
-  fixtures (including `sandbox-credential-binding-v0.1.md` and `conformance/v0.1/`).
+- `docs/specs/`: Pinned upstream SCB v0.1 JSON Schemas (`schema/v0.1/`) and
+  conformance suites (`conformance/v0.1/`) synchronized from
+  `vercel-labs/sandbox-credential-binding` and verified against
+  `scb-conformance.lock.json` via `cargo xtask sync-scb --check`.
 
 ## Formatting, Linting, and Testing
 

@@ -41,4 +41,5 @@ rustix.workspace = true
 guest-sandbox-win32 = { path = "../guest-sandbox-win32" }
 
 [dev-dependencies]
+jsonschema.workspace = true
 tempfile.workspace = true

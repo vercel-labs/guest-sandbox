@@ -1,0 +1,116 @@
+{
+  "repository": "vercel-labs/sandbox-credential-binding",
+  "spec_version": "0.1",
+  "commit": "1364b785cdc12a773b9a6e7b64ac881efb6fae28",
+  "target_dir": "docs/specs",
+  "files": [
+    {
+      "path": "conformance/v0.1/SCB-01.json",
+      "sha256": "f350b1d4225e6d983820e7118fa5de8560e4c41e61c1bd9955ac9f76b37bf9e3"
+    },
+    {
+      "path": "conformance/v0.1/SCB-02.json",
+      "sha256": "bb43f52eba8db61a24e97fd83c3067a2068b0938d92975abaf09487c165629a4"
+    },
+    {
+      "path": "conformance/v0.1/SCB-03.json",
+      "sha256": "617e9544e827a301fe464c6d36115327413c3c2665ff1967ea1808f127f23a48"
+    },
+    {
+      "path": "conformance/v0.1/SCB-04.json",
+      "sha256": "f332ba5d523769d5e4a9259ee16c3eff88a43e586cd648354195208e6f3e2d5e"
+    },
+    {
+      "path": "conformance/v0.1/SCB-05.json",
+      "sha256": "92de40d309b4ab71eff4fbb083b112ce3e592adf1bcb0eb0306a2e3ce428bc63"
+    },
+    {
+      "path": "conformance/v0.1/SCB-06.json",
+      "sha256": "d63fa3a1e5c1062f9bb97da3d4b49af55ff69ffae0bd01c33fae3da8605f3996"
+    },
+    {
+      "path": "conformance/v0.1/SCB-07.json",
+      "sha256": "d94626de8b5748776403c87cce4ac94056fefe0b1bdb72e1513be00245a9ec4b"
+    },
+    {
+      "path": "conformance/v0.1/SCB-08.json",
+      "sha256": "5cdcbd1a01f27de66f639b3f8bb77118eff373e0c807538d6acd1e6c17896841"
+    },
+    {
+      "path": "conformance/v0.1/SCB-09.json",
+      "sha256": "f795dccf8e5077fdc1ea9ef2d4b8a3c246ce80b17aa373c5874b4dddce9d5e22"
+    },
+    {
+      "path": "conformance/v0.1/SCB-10.json",
+      "sha256": "7042e2b98ac8d7db29feaa96798f735c440cdcf8194bc2eb5270cd5d366a2920"
+    },
+    {
+      "path": "conformance/v0.1/SCB-11.json",
+      "sha256": "2637e692bcb956db647cb06188bfa19c231e988cd56925b83af6c172074c0c54"
+    },
+    {
+      "path": "conformance/v0.1/SCB-12.json",
+      "sha256": "c380cf2251b0ff4aff21381639e4aeede185d5a3a8d84a5b99a6baeceeaedfad"
+    },
+    {
+      "path": "conformance/v0.1/SCB-13.json",
+      "sha256": "bef24f868f2f02f5c68465cbc640cade4c1b47164d797de5f8ea3f172a531210"
+    },
+    {
+      "path": "conformance/v0.1/SCB-14.json",
+      "sha256": "af318fe0a1360423b47876f92845c5fcd4b5e2ce46c5ea597ee1d335fe13965a"
+    },
+    {
+      "path": "conformance/v0.1/SCB-15.json",
+      "sha256": "212288b6157250482cda17f28d6d7b94fdbeb6051547dd37f30fb0ea073aa26a"
+    },
+    {
+      "path": "conformance/v0.1/SCB-16.json",
+      "sha256": "7296eb6190fccbf2f47108277c42519afd29196401776b57552a69d2b7e00590"
+    },
+    {
+      "path": "conformance/v0.1/SCB-17.json",
+      "sha256": "e524afe59637f86ada9ab5987531c96c8fc51e7d330144c39278583041333434"
+    },
+    {
+      "path": "conformance/v0.1/SCB-18.json",
+      "sha256": "6ead6d46c150d842eba855a3331d55cd9ce78cb5c5fa404d9e696fa1f96e90c2"
+    },
+    {
+      "path": "conformance/v0.1/SCB-19.json",
+      "sha256": "e7d0dfb3ea042320289f453cfbea4a9e684dbb2a5933a3c521bba3e2339ac394"
+    },
+    {
+      "path": "conformance/v0.1/SCB-20.json",
+      "sha256": "1006b81515227d759c826952730fcc832fc095fa5a21401e2465573fd12dafc4"
+    },
+    {
+      "path": "conformance/v0.1/SCB-21.json",
+      "sha256": "665da830e1fd9a0620467941ca121a7f259d2d6ae196babcf65b362a68dd981a"
+    },
+    {
+      "path": "conformance/v0.1/admission/cases.json",
+      "sha256": "abe098788e6fd6f1a153be859fc4f7cd12924c5a892fb2a7fb12abd09f1fcf47"
+    },
+    {
+      "path": "conformance/v0.1/lifecycle/cases.json",
+      "sha256": "f8a643ce88cbb8816d48109bfeeb15a265798cb08b290bc11e5c64bca738991d"
+    },
+    {
+      "path": "schema/v0.1/README.md",
+      "sha256": "dc14445a7e454276051db70a9b3fce332fb4e01366b3c222bd2c31b63daac2dc"
+    },
+    {
+      "path": "schema/v0.1/authoring-grant.schema.json",
+      "sha256": "655b81311ca91f8fdf148b6fb4f6f6e6ccac976e919d0db58f32d21b34f8d7ec"
+    },
+    {
+      "path": "schema/v0.1/profile.schema.json",
+      "sha256": "5ce612e3931c5da0befc6040458e7659af56003fcf97899cffe77067bf9727be"
+    },
+    {
+      "path": "schema/v0.1/resolved-grant.schema.json",
+      "sha256": "8a1ba22d36f9bf68af06c0da15c88586a865c2cf4d0a911623297459594f8e99"
+    }
+  ]
+}

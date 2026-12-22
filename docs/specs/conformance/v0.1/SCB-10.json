@@ -99,6 +99,55 @@
           "Authorization": "Bearer secret-v2-rotated"
         }
       }
+    },
+    {
+      "action": "set_grants",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-rotate",
+          "expires_at_offset_sec": 300,
+          "mode": "placeholder",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "rotate-check",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "*.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_jjjjjjjjjjjjjjjjjjjjjj",
+              "secret": { "kind": "inline", "value": "secret-v3-widened" }
+            }
+          }
+        }
+      ],
+      "expect_admission_error": {
+        "code": "scb_grant_conflict"
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/after-rejected-widen",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_jjjjjjjjjjjjjjjjjjjjjj"
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Bearer secret-v2-rotated"
+        }
+      }
     }
   ]
 }

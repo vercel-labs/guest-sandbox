@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sandbox-credential-binding.labs.vercel.dev/schema/v0.1/authoring-grant.schema.json",
+  "title": "SCB v0.1 Authoring Grant",
+  "description": "Sandbox-scoped Authoring Grant as defined in Sandbox Credential Binding (SCB) v0.1 §4.4.",
+  "type": "object",
+  "required": ["spec_version", "grant_id", "profile", "expires_at", "bindings"],
+  "properties": {
+    "spec_version": {
+      "const": "0.1"
+    },
+    "grant_id": {
+      "$ref": "profile.schema.json#/$defs/identifier"
+    },
+    "profile": {
+      "oneOf": [
+        { "$ref": "profile.schema.json#/$defs/profileId" },
+        { "$ref": "profile.schema.json" }
+      ]
+    },
+    "mode": {
+      "enum": ["placeholder", "inject"],
+      "default": "placeholder"
+    },
+    "expires_at": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "format": "date-time" }
+      ]
+    },
+    "bindings": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "profile.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/authoringBindingEntry"
+      }
+    }
+  },
+  "if": {
+    "properties": { "mode": { "const": "inject" } },
+    "required": ["mode"]
+  },
+  "then": {
+    "properties": {
+      "bindings": {
+        "additionalProperties": {
+          "not": { "required": ["placeholder"] }
+        }
+      }
+    }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "placeholderValue": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{23,160}$"
+    },
+    "inlineSecret": {
+      "type": "object",
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": { "const": "inline" },
+        "value": { "type": "string", "minLength": 1 }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    },
+    "refSecret": {
+      "type": "object",
+      "required": ["kind", "uri"],
+      "properties": {
+        "kind": { "const": "ref" },
+        "uri": { "type": "string", "minLength": 1 }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    },
+    "authoringBindingEntry": {
+      "type": "object",
+      "required": ["secret"],
+      "properties": {
+        "placeholder": { "$ref": "#/$defs/placeholderValue" },
+        "secret": {
+          "oneOf": [
+            { "$ref": "#/$defs/inlineSecret" },
+            { "$ref": "#/$defs/refSecret" }
+          ]
+        }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    }
+  }
+}
