@@ -40,6 +40,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_plaintext_refused",
+        "error_body": { "error": "scb_plaintext_refused" },
         "upstream_received": false
       }
     }

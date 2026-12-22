@@ -67,6 +67,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_grant_expired",
+        "error_body": { "error": "scb_grant_expired" },
         "upstream_received": false
       }
     }

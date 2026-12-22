@@ -96,6 +96,23 @@
       "expect_admission_error": {
         "code": "scb_grant_conflict"
       }
+    },
+    {
+      "action": "advance_clock",
+      "advance_sec": 301
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "POST",
+      "target": "/v1/infer",
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers_absent": ["Authorization"]
+      }
     }
   ]
 }

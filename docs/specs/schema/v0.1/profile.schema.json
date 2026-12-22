@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sandbox-credential-binding.labs.vercel.dev/schema/v0.1/profile.schema.json",
+  "title": "SCB v0.1 Credential Profile",
+  "description": "Zero-secret declarative Credential Profile as defined in Sandbox Credential Binding (SCB) v0.1 §4.2.",
+  "type": "object",
+  "required": ["spec_version", "id", "credentials", "endpoints"],
+  "properties": {
+    "spec_version": {
+      "const": "0.1"
+    },
+    "id": {
+      "$ref": "#/$defs/profileId"
+    },
+    "display_name": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "credentials": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/credentialDeclaration"
+      }
+    },
+    "endpoints": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/endpointDeclaration"
+      }
+    }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "profileId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "placeholderPrefix": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,32}$"
+    },
+    "envName": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "httpToken": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+    },
+    "httpMethod": {
+      "type": "string",
+      "pattern": "^[A-Z0-9_-]+$"
+    },
+    "hostPattern": {
+      "type": "string",
+      "maxLength": 253,
+      "oneOf": [
+        {
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+        },
+        {
+          "pattern": "^\\*\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+          "not": {
+            "pattern": "\\.[0-9]+$"
+          }
+        }
+      ]
+    },
+    "pathGlob": {
+      "type": "string",
+      "pattern": "^/(?:(?:\\*\\*|[A-Za-z0-9._~!*$&'()+,;=:@-]+)(?:/(?:\\*\\*|[A-Za-z0-9._~!*$&'()+,;=:@-]+))*/?)?$"
+    },
+    "fileTemplate": {
+      "type": "object",
+      "required": ["path", "content"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 511,
+          "default": 384
+        }
+      },
+      "patternProperties": {
+        "^x-": {}
+      },
+      "additionalProperties": false
+    },
+    "placement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "scheme"],
+          "properties": {
+            "kind": { "const": "authorization" },
+            "scheme": {
+              "allOf": [
+                { "$ref": "#/$defs/httpToken" },
+                { "not": { "pattern": "^(?:[Bb][Aa][Ss][Ii][Cc]|[Aa][Ww][Ss]4-[Hh][Mm][Aa][Cc]-[Ss][Hh][Aa]256)$" } }
+              ]
+            }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "authorization_basic_password" }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "authorization_basic_username" }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "header" },
+            "name": { "$ref": "#/$defs/httpToken" },
+            "prefix": {
+              "type": "string",
+              "default": ""
+            }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "param"],
+          "properties": {
+            "kind": { "const": "query" },
+            "param": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!$'()*+,\\-./0-9:;@A-Z\\[\\]\\^_`a-z{|}~]+$"
+            }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "pattern"],
+          "properties": {
+            "kind": { "const": "path_template" },
+            "pattern": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "service", "region"],
+          "properties": {
+            "kind": { "const": "aws_sigv4" },
+            "service": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+            },
+            "region": {
+              "type": "string",
+              "pattern": "^(?:\\*|[a-z0-9][a-z0-9-]{0,63})$"
+            }
+          },
+          "patternProperties": { "^x-": {} },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "credentialDeclaration": {
+      "type": "object",
+      "required": ["id", "placements"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "env": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/envName" }
+        },
+        "placeholder_prefix": { "$ref": "#/$defs/placeholderPrefix" },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fileTemplate" }
+        },
+        "placements": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/placement" }
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    },
+    "httpRule": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": ["allow", "deny"],
+          "default": "allow"
+        },
+        "methods": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/httpMethod" }
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/pathGlob" }
+        }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    },
+    "endpointDeclaration": {
+      "type": "object",
+      "required": ["host"],
+      "properties": {
+        "host": { "$ref": "#/$defs/hostPattern" },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 443
+        },
+        "credentials": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/httpRule" }
+        }
+      },
+      "patternProperties": { "^x-": {} },
+      "additionalProperties": false
+    }
+  }
+}

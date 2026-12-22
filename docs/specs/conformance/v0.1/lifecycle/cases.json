@@ -1,0 +1,1102 @@
+{
+  "spec_version": "0.1",
+  "description": "Language-neutral SCB v0.1 §7.2 lifecycle conformance corpus covering Automated In-Place Refresh vs. Explicit Authenticated Owner Replace and permanent revoked-placeholder tombstoning.",
+  "cases": [
+    {
+      "id": "LFC-01",
+      "name": "automated refresh rotates secret and narrows endpoints/L7 rules on an active placeholder grant (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-01",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-refresh.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc01placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-01-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-01",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-refresh.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [
+                {
+                  "host": "api.example.test",
+                  "port": 443,
+                  "rules": [
+                    { "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] },
+                    { "action": "deny", "methods": ["GET"], "paths": ["/v1/admin/**"] }
+                  ]
+                }
+              ]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc01placeholder00000001",
+                "secret": { "kind": "inline", "value": "secret-lfc-01-v2" }
+              }
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc01placeholder00000001"
+          },
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-01-v2"
+            }
+          }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/admin/secret",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc01placeholder00000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_endpoint_denied",
+            "error_body": { "error": "scb_endpoint_denied" },
+            "upstream_received": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-02",
+      "name": "automated refresh rejects widening host, removing deny rule, changing placeholder, or changing mode (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-02",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-monotonic.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [
+                  { "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] },
+                  { "action": "deny", "methods": ["GET"], "paths": ["/v1/admin/**"] }
+                ]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc02placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-02-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-02",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-monotonic.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [
+                {
+                  "host": "*.example.test",
+                  "port": 443,
+                  "rules": [
+                    { "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] },
+                    { "action": "deny", "methods": ["GET"], "paths": ["/v1/admin/**"] }
+                  ]
+                }
+              ]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc02placeholder00000001",
+                "secret": { "kind": "inline", "value": "secret-lfc-02-bad1" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-02",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-monotonic.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [
+                {
+                  "host": "api.example.test",
+                  "port": 443,
+                  "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] }]
+                }
+              ]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc02placeholder00000001",
+                "secret": { "kind": "inline", "value": "secret-lfc-02-bad2" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-02",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-monotonic.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [
+                {
+                  "host": "api.example.test",
+                  "port": 443,
+                  "rules": [
+                    { "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] },
+                    { "action": "deny", "methods": ["GET"], "paths": ["/v1/admin/**"] }
+                  ]
+                }
+              ]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc02placeholder00000002",
+                "secret": { "kind": "inline", "value": "secret-lfc-02-bad3" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-02",
+            "mode": "inject",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-monotonic.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [
+                {
+                  "host": "api.example.test",
+                  "port": 443,
+                  "rules": [
+                    { "action": "allow", "methods": ["GET"], "paths": ["/v1/**"] },
+                    { "action": "deny", "methods": ["GET"], "paths": ["/v1/admin/**"] }
+                  ]
+                }
+              ]
+            },
+            "bindings": {
+              "token": {
+                "secret": { "kind": "inline", "value": "secret-lfc-02-bad4" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc02placeholder00000001"
+          },
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-02-v1"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-03",
+      "name": "automated refresh cannot revive a previously revoked placeholder grant_id (even with a fresh placeholder) (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-03",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-revoked-ph.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc03placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-03-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "revoke_grant",
+          "grant_id": "gr-lfc-03"
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-03",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-revoked-ph.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc03placeholder00000001",
+                "secret": { "kind": "inline", "value": "secret-lfc-03-v2" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-03",
+            "mode": "placeholder",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-revoked-ph.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc03placeholder00000002",
+                "secret": { "kind": "inline", "value": "secret-lfc-03-v3" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc03placeholder00000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_grant_revoked",
+            "error_body": { "error": "scb_grant_revoked" },
+            "upstream_received": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-04",
+      "name": "automated refresh cannot revive a previously revoked mode inject grant_id (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-04",
+          "mode": "inject",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-revoked-inject.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "secret-lfc-04-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "revoke_grant",
+          "grant_id": "gr-lfc-04"
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-04",
+            "mode": "inject",
+            "expires_at": "2099-01-02T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-revoked-inject.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+              "token": {
+                "secret": { "kind": "inline", "value": "secret-lfc-04-v2" }
+              }
+            }
+          },
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers_absent": ["Authorization"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-05",
+      "name": "owner replace rejects reusing a permanently tombstoned placeholder under the same or a new grant_id (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-05",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-tombstone-perm.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc05placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-05-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "revoke_grant",
+          "grant_id": "gr-lfc-05"
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-05",
+              "mode": "placeholder",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-tombstone-perm.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc05placeholder00000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-05-v2" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-05-different",
+              "mode": "placeholder",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-tombstone-perm.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc05placeholder00000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-05-v3" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc05placeholder00000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_grant_revoked",
+            "error_body": { "error": "scb_grant_revoked" },
+            "upstream_received": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-06",
+      "name": "owner replace re-applies a previously revoked grant_id with a newly minted placeholder while keeping old placeholder tombstoned, and subsequent refresh succeeds (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-06",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-reapply.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc06placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-06-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "revoke_grant",
+          "grant_id": "gr-lfc-06"
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-06",
+              "mode": "placeholder",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-reapply.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc06placeholder00000002",
+                  "secret": { "kind": "inline", "value": "secret-lfc-06-v2" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": true }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/old-placeholder",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc06placeholder00000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_grant_revoked",
+            "error_body": { "error": "scb_grant_revoked" },
+            "upstream_received": false
+          }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/new-placeholder",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc06placeholder00000002"
+          },
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-06-v2"
+            }
+          }
+        },
+        {
+          "action": "refresh_grant",
+          "grant": {
+            "spec_version": "0.1",
+            "grant_id": "gr-lfc-06",
+            "mode": "placeholder",
+            "expires_at": "2099-01-03T00:00:00Z",
+            "profile": {
+              "spec_version": "0.1",
+              "id": "lfc-reapply.api",
+              "credentials": [
+                {
+                  "id": "token",
+                  "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                }
+              ],
+              "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+              "token": {
+                "placeholder": "scb_ph_v1_lfc06placeholder00000002",
+                "secret": { "kind": "inline", "value": "secret-lfc-06-v3" }
+              }
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/after-refresh",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc06placeholder00000002"
+          },
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-06-v3"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-07",
+      "name": "owner replace retaining an active placeholder rejects widening; replacing with a newly minted placeholder tombstones old placeholder and retires connections (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-07",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-active-replace.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc07placeholder00000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-07-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-07",
+              "mode": "placeholder",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-active-replace.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "*.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc07placeholder00000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-07-widened" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-07",
+              "mode": "placeholder",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-active-replace.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "*.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc07placeholder00000002",
+                  "secret": { "kind": "inline", "value": "secret-lfc-07-v2" }
+                }
+              }
+            }
+          ],
+          "expect": {
+            "ok": true,
+            "retire_grant_ids": ["gr-lfc-07"],
+            "tombstoned_placeholders": ["scb_ph_v1_lfc07placeholder00000001"]
+          }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/old",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc07placeholder00000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_grant_revoked",
+            "error_body": { "error": "scb_grant_revoked" },
+            "upstream_received": false
+          }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "sub.example.test",
+          "host": "sub.example.test",
+          "method": "GET",
+          "target": "/v1/new",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc07placeholder00000002"
+          },
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-07-v2"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-08",
+      "name": "owner replace may re-apply a previously revoked mode inject grant_id after revocation (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-08",
+          "mode": "inject",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-inject-reapply.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "secret-lfc-08-v1" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "revoke_grant",
+          "grant_id": "gr-lfc-08"
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-08",
+              "mode": "inject",
+              "expires_at": "2099-01-02T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-inject-reapply.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "secret": { "kind": "inline", "value": "secret-lfc-08-v2" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": true }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "api.example.test",
+          "host": "api.example.test",
+          "method": "GET",
+          "target": "/v1/items",
+          "expect": {
+            "client_status": 200,
+            "upstream_received": true,
+            "upstream_headers": {
+              "Authorization": "Bearer secret-lfc-08-v2"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "LFC-09",
+      "name": "owner replace rejects migrating or swapping an active placeholder onto a different grant_id (§7.2)",
+      "initial_grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-09-a",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-swap-a.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "a.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc09placeholderA0000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-09-a" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-lfc-09-b",
+          "mode": "placeholder",
+          "expires_at": "2099-01-01T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "lfc-swap-b.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "b.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_lfc09placeholderB0000001",
+              "secret": { "kind": "inline", "value": "secret-lfc-09-b" }
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-09-a",
+              "mode": "placeholder",
+              "expires_at": "2099-01-01T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-swap-a.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "*.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc09placeholderB0000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-09-wide-a" }
+                }
+              }
+            },
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-09-b",
+              "mode": "placeholder",
+              "expires_at": "2099-01-01T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-swap-b.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "*.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc09placeholderA0000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-09-wide-b" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "owner_replace_grants",
+          "grants": [
+            {
+              "spec_version": "0.1",
+              "grant_id": "gr-lfc-09-c",
+              "mode": "placeholder",
+              "expires_at": "2099-01-01T00:00:00Z",
+              "profile": {
+                "spec_version": "0.1",
+                "id": "lfc-migrate-c.api",
+                "credentials": [
+                  {
+                    "id": "token",
+                    "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                  }
+                ],
+                "endpoints": [{ "host": "*.example.test", "port": 443 }]
+              },
+              "bindings": {
+                "token": {
+                  "placeholder": "scb_ph_v1_lfc09placeholderA0000001",
+                  "secret": { "kind": "inline", "value": "secret-lfc-09-wide-c" }
+                }
+              }
+            }
+          ],
+          "expect": { "ok": false, "error": "scb_grant_conflict" }
+        },
+        {
+          "action": "request",
+          "scheme": "https",
+          "sni": "b.example.test",
+          "host": "b.example.test",
+          "method": "GET",
+          "target": "/v1/check",
+          "headers": {
+            "Authorization": "Bearer scb_ph_v1_lfc09placeholderA0000001"
+          },
+          "expect": {
+            "client_status": 403,
+            "error_code": "scb_placeholder_misbound",
+            "error_body": { "error": "scb_placeholder_misbound" },
+            "upstream_received": false
+          }
+        }
+      ]
+    }
+  ]
+}

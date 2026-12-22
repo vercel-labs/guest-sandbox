@@ -83,6 +83,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_endpoint_denied",
+        "error_body": { "error": "scb_endpoint_denied" },
         "upstream_received": false
       }
     },

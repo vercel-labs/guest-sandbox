@@ -64,6 +64,25 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_placeholder_misbound",
+        "error_body": { "error": "scb_placeholder_misbound" },
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/mixed-slot-probe",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_cccccccccccccccccccccc",
+        "X-API-Key": "scb_ph_v1_dddddddddddddddddddddd"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_placeholder_misbound",
+        "error_body": { "error": "scb_placeholder_misbound" },
         "upstream_received": false
       }
     }

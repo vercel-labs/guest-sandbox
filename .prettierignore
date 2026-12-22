@@ -11,3 +11,7 @@ vendor/
 Cargo.lock
 pnpm-lock.yaml
 **/Cargo.lock
+
+# Pinned byte-for-byte upstream SCB v0.1 artifacts verified via scb-conformance.lock.json
+docs/specs/schema/
+docs/specs/conformance/

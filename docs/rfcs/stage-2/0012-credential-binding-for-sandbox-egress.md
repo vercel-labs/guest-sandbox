@@ -3,7 +3,7 @@
 - **Status:** Stage 2 (Implemented)
 - **Date:** 2026-12-07
 - **Updated:** 2026-12-12
-- **Canonical Specification:** [Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev) ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding)); local snapshot and conformance vectors in [`docs/specs/sandbox-credential-binding-v0.1.md`](../../specs/sandbox-credential-binding-v0.1.md) and [`docs/specs/conformance/v0.1/`](../../specs/conformance/v0.1/)
+- **Canonical Specification:** [Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev) ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding), [`spec/sandbox-credential-binding-v0.1.md`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/spec/sandbox-credential-binding-v0.1.md)); pinned JSON Schemas and conformance vectors in [`docs/specs/schema/v0.1/`](../../specs/schema/v0.1/) and [`docs/specs/conformance/v0.1/`](../../specs/conformance/v0.1/) (verified by [`scb-conformance.lock.json`](../../../scb-conformance.lock.json))
 - **Supersedes:** [RFC 0010: Authenticating Egress Proxy for Sandbox Network Policy](../stage-0/0010-authenticating-egress-proxy-for-sandbox-network-policy.md) (for credential injection and L7 grant binding; preserves RFC 0010's Stage A/B `guest-sandbox-net` substrate)
 
 ## Summary
@@ -226,7 +226,7 @@ All normative schema definitions, capability definitions, proxy rules, and
 conformance vectors live in the canonical
 [Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev)
 specification ([`vercel-labs/sandbox-credential-binding`](https://github.com/vercel-labs/sandbox-credential-binding),
-local snapshot in [`docs/specs/sandbox-credential-binding-v0.1.md`](../../specs/sandbox-credential-binding-v0.1.md)).
+[`spec/sandbox-credential-binding-v0.1.md`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/spec/sandbox-credential-binding-v0.1.md)).
 This section specifies the shipped `guest-sandbox` implementation across
 `guest-sandbox-scb` (pure safe Rust SCB engine + HTTP/TLS proxy),
 `guest-sandbox-net` (in-process `smoltcp` integration), `guest-sandbox-core`,

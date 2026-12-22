@@ -1,0 +1,5 @@
+# Keep pinned SCB v0.1 schemas, conformance fixtures, and lockfile LF-only so
+# byte-exact SHA-256 verification succeeds on Windows checkouts with core.autocrlf=true.
+docs/specs/schema/** text eol=lf
+docs/specs/conformance/** text eol=lf
+scb-conformance.lock.json text eol=lf
