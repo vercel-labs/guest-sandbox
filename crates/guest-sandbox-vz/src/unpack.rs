@@ -203,28 +203,6 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
     validate_unpack_request(&request)?;
 
     let started = Instant::now();
-    let staging = tempfile::Builder::new()
-        .prefix("guest-sandbox-oci-unpack-")
-        .tempdir()
-        .map_err(|error| {
-            SandboxError::provider(format!("failed to create unpack staging dir: {error}"))
-        })?;
-    let layers_dir = staging.path().join("layers");
-    fs::create_dir(&layers_dir).map_err(|error| {
-        SandboxError::provider(format!(
-            "failed to create staged layers dir {}: {error}",
-            layers_dir.display()
-        ))
-    })?;
-
-    let plan = stage_layers_and_plan(&request, &layers_dir)?;
-    let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|error| {
-        SandboxError::provider(format!("failed to serialize unpack-plan.json: {error}"))
-    })?;
-    fs::write(layers_dir.join(UNPACK_PLAN_FILENAME), plan_bytes).map_err(|error| {
-        SandboxError::provider(format!("failed to write {UNPACK_PLAN_FILENAME}: {error}"))
-    })?;
-
     let output_parent = request
         .output_disk
         .parent()
@@ -235,6 +213,16 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
             "failed to create output directory {}: {error}",
             output_parent.display()
         ))
+    })?;
+
+    let (_staging, staging_dir, layers_dir) = prepare_unpack_staging_dir(output_parent)?;
+
+    let plan = stage_layers_and_plan(&request, &layers_dir)?;
+    let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|error| {
+        SandboxError::provider(format!("failed to serialize unpack-plan.json: {error}"))
+    })?;
+    fs::write(layers_dir.join(UNPACK_PLAN_FILENAME), plan_bytes).map_err(|error| {
+        SandboxError::provider(format!("failed to write {UNPACK_PLAN_FILENAME}: {error}"))
     })?;
 
     let output_name = request
@@ -270,8 +258,8 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
     })?;
     drop(disk_file);
 
-    let console_log = staging.path().join("unpack-console.log");
-    let runner_log = staging.path().join("unpack-runner.log");
+    let console_log = staging_dir.join("unpack-console.log");
+    let runner_log = staging_dir.join("unpack-runner.log");
     let guest_result = run_airgapped_unpack_vm(
         &request,
         &layers_dir,
@@ -308,6 +296,34 @@ pub fn unpack_oci_layers(request: UnpackOciRequest) -> SandboxResult<UnpackOciRe
         elapsed_ms,
         oci_config: request.oci_config,
     })
+}
+
+fn prepare_unpack_staging_dir(
+    output_parent: &Path,
+) -> SandboxResult<(tempfile::TempDir, PathBuf, PathBuf)> {
+    // Stage layers beside output_disk rather than in $TMPDIR (/var/folders/... on macOS):
+    // keeps hard-links on the same volume and avoids macOS /var -> /private/var symlink
+    // mismatches with VirtioFS canonical path checks.
+    let staging = tempfile::Builder::new()
+        .prefix(".guest-sandbox-oci-unpack-")
+        .tempdir_in(output_parent)
+        .map_err(|error| {
+            SandboxError::provider(format!("failed to create unpack staging dir: {error}"))
+        })?;
+    let staging_dir = fs::canonicalize(staging.path()).map_err(|error| {
+        SandboxError::provider(format!(
+            "failed to canonicalize unpack staging dir {}: {error}",
+            staging.path().display()
+        ))
+    })?;
+    let layers_dir = staging_dir.join("layers");
+    fs::create_dir(&layers_dir).map_err(|error| {
+        SandboxError::provider(format!(
+            "failed to create staged layers dir {}: {error}",
+            layers_dir.display()
+        ))
+    })?;
+    Ok((staging, staging_dir, layers_dir))
 }
 
 fn run_airgapped_unpack_vm(

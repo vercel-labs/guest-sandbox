@@ -8,14 +8,15 @@
 
 use crate::{
     auth::{
-        parse_bearer_challenge, resolve_registry_credential, token_ttl_from_response,
-        validate_token_realm_for_registry, validate_token_realm_url, CredentialLookupOptions,
-        RegistryCredential, TokenCache,
+        parse_basic_challenge, parse_bearer_challenge, resolve_registry_credential,
+        token_ttl_from_response, validate_token_realm_for_registry, validate_token_realm_url,
+        BasicCredentialCache, CredentialLookupOptions, RegistryCredential, TokenCache,
     },
     error::{OciError, OciResult},
     reference::{validate_sha256_digest, ImageReference},
     sparse::{hex_digest, normalize_sha256_hex, reject_if_symlink, sha256_bytes},
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_util::StreamExt;
 use reqwest::{
     header::{
@@ -293,6 +294,7 @@ pub struct OciClient {
     http: Client,
     config: OciClientConfig,
     tokens: TokenCache,
+    basic_creds: BasicCredentialCache,
 }
 
 impl OciClient {
@@ -313,6 +315,7 @@ impl OciClient {
             http,
             config,
             tokens: TokenCache::default(),
+            basic_creds: BasicCredentialCache::default(),
         })
     }
 
@@ -892,45 +895,114 @@ impl OciClient {
             });
         }
 
-        let www_auth = response
+        let www_auth_headers: Vec<String> = response
             .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let Some(challenge_raw) = www_auth else {
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        if www_auth_headers.is_empty() {
             return Ok(response);
-        };
-        let Some(challenge) = parse_bearer_challenge(&challenge_raw) else {
-            return Ok(response);
-        };
+        }
 
-        let cache_key = (
-            registry.to_ascii_lowercase(),
-            challenge.realm.clone(),
-            challenge.service.clone().unwrap_or_default(),
-            challenge.scope.clone().unwrap_or_default(),
-        );
-        let bearer = if let Some(cached) = self.tokens.get(&cache_key).await {
-            cached
-        } else {
-            let cred = resolve_registry_credential(registry, &self.config.credentials).await;
-            let fetched = self
-                .fetch_bearer_token(&challenge, &url, registry, cred.as_ref())
-                .await?;
-            self.tokens
-                .insert(cache_key, fetched.token.clone(), fetched.ttl)
+        if let Some(challenge) = www_auth_headers
+            .iter()
+            .find_map(|raw| parse_bearer_challenge(raw))
+        {
+            let cache_key = (
+                registry.to_ascii_lowercase(),
+                challenge.realm.clone(),
+                challenge.service.clone().unwrap_or_default(),
+                challenge.scope.clone().unwrap_or_default(),
+            );
+            let bearer = if let Some(cached) = self.tokens.get(&cache_key).await {
+                cached
+            } else {
+                let cred = resolve_registry_credential(registry, &self.config.credentials).await;
+                let fetched = self
+                    .fetch_bearer_token(&challenge, &url, registry, cred.as_ref())
+                    .await?;
+                self.tokens
+                    .insert(cache_key, fetched.token.clone(), fetched.ttl)
+                    .await;
+                fetched.token
+            };
+
+            let auth_val = HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|err| {
+                OciError::Unauthorized {
+                    registry: registry.to_string(),
+                    detail: format!("invalid bearer token characters: {err}"),
+                }
+            })?;
+            return self
+                .send_following_redirects(method, url, headers, Some(auth_val))
                 .await;
-            fetched.token
+        }
+
+        if www_auth_headers
+            .iter()
+            .any(|raw| parse_basic_challenge(raw))
+        {
+            return self
+                .retry_with_basic_auth(method, url, headers, registry, response)
+                .await;
+        }
+
+        Ok(response)
+    }
+
+    async fn retry_with_basic_auth(
+        &self,
+        method: Method,
+        url: Url,
+        headers: HeaderMap,
+        registry: &str,
+        initial_401: Response,
+    ) -> OciResult<Response> {
+        let registry_key = registry.to_ascii_lowercase();
+        let cached = self.basic_creds.get(&registry_key).await;
+        let (cred, from_cache) = if let Some(cred) = cached {
+            (cred, true)
+        } else {
+            let Some(cred) = resolve_registry_credential(registry, &self.config.credentials).await
+            else {
+                return Ok(initial_401);
+            };
+            (cred, false)
         };
 
-        let auth_val = HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|err| {
-            OciError::Unauthorized {
-                registry: registry.to_string(),
-                detail: format!("invalid bearer token characters: {err}"),
+        let auth_val = encode_basic_auth_header(&cred, registry)?;
+        let retried = self
+            .send_following_redirects(method.clone(), url.clone(), headers.clone(), Some(auth_val))
+            .await?;
+
+        if retried.status() != StatusCode::UNAUTHORIZED {
+            if !from_cache {
+                self.basic_creds.insert(registry_key, cred).await;
             }
-        })?;
-        self.send_following_redirects(method, url, headers, Some(auth_val))
-            .await
+            return Ok(retried);
+        }
+
+        if from_cache {
+            self.basic_creds.remove(&registry_key).await;
+            if let Some(fresh) =
+                resolve_registry_credential(registry, &self.config.credentials).await
+            {
+                if fresh != cred {
+                    let fresh_auth = encode_basic_auth_header(&fresh, registry)?;
+                    let second = self
+                        .send_following_redirects(method, url, headers, Some(fresh_auth))
+                        .await?;
+                    if second.status() != StatusCode::UNAUTHORIZED {
+                        self.basic_creds.insert(registry_key, fresh).await;
+                    }
+                    return Ok(second);
+                }
+            }
+        }
+
+        Ok(retried)
     }
 
     async fn fetch_bearer_token(
@@ -1072,6 +1144,23 @@ impl OciClient {
 struct IssuedToken {
     token: String,
     ttl: Duration,
+}
+
+fn encode_basic_auth_header(cred: &RegistryCredential, registry: &str) -> OciResult<HeaderValue> {
+    if cred.username.contains(':')
+        || cred.username.chars().any(char::is_control)
+        || cred.secret.chars().any(char::is_control)
+    {
+        return Err(OciError::Unauthorized {
+            registry: registry.to_string(),
+            detail: "registry credential contains invalid characters".to_string(),
+        });
+    }
+    let encoded = BASE64_STANDARD.encode(format!("{}:{}", cred.username, cred.secret));
+    HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|err| OciError::Unauthorized {
+        registry: registry.to_string(),
+        detail: format!("invalid basic auth header characters: {err}"),
+    })
 }
 
 fn manifest_accept_headers() -> OciResult<HeaderMap> {
@@ -1830,6 +1919,8 @@ mod tests {
             credentials: CredentialLookupOptions {
                 docker_config_dir: Some(PathBuf::from("/nonexistent-docker-cfg")),
                 allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
             },
             ..OciClientConfig::default()
         })
@@ -1879,6 +1970,8 @@ mod tests {
             credentials: CredentialLookupOptions {
                 docker_config_dir: Some(PathBuf::from("/nonexistent-docker-cfg")),
                 allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
             },
             ..OciClientConfig::default()
         })
@@ -1941,6 +2034,8 @@ mod tests {
             credentials: CredentialLookupOptions {
                 docker_config_dir: Some(docker_dir.path().to_path_buf()),
                 allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
             },
             ..OciClientConfig::default()
         })
@@ -2018,5 +2113,220 @@ mod tests {
                 .expect_err("link-local/metadata redirect must always fail");
             assert!(matches!(err, OciError::Network(_)), "{err}");
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn authenticates_against_basic_challenge_registry_and_strips_auth_on_cdn_redirect() {
+        let reg = build_mock_registry(true, false);
+        let expected_blob_digest = reg.blob_digest.clone();
+        let expected_blob = reg.blob_bytes.clone();
+        let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("vercel:vca_basic_test"));
+        let mirror_saw_auth = Arc::new(AtomicBool::new(false));
+        let mirror_state = (
+            reg.blob_digest.clone(),
+            reg.blob_bytes.clone(),
+            Arc::clone(&mirror_saw_auth),
+        );
+
+        let mirror_app = Router::new()
+            .route(
+                "/cdn/{digest}",
+                get(
+                    |State((blob_digest, blob_bytes, saw_auth)): State<(
+                        String,
+                        Vec<u8>,
+                        Arc<AtomicBool>,
+                    )>,
+                     headers: AxumHeaders,
+                     AxumPath(digest): AxumPath<String>| async move {
+                        if headers.contains_key("authorization") {
+                            saw_auth.store(true, Ordering::SeqCst);
+                            return AxumResponse::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::from("mirror must not receive Basic Authorization"))
+                                .unwrap();
+                        }
+                        if digest == blob_digest {
+                            AxumResponse::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(blob_bytes))
+                                .unwrap()
+                        } else {
+                            AxumResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    },
+                ),
+            )
+            .with_state(mirror_state);
+        let mirror_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let mirror_base = format!("http://{mirror_addr}");
+        let mirror_handle = tokio::spawn(async move {
+            axum::serve(mirror_listener, mirror_app).await.unwrap();
+        });
+
+        let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let reg_state = (reg, expected_auth, mirror_base);
+        let reg_app = Router::new()
+            .route(
+                "/v2/{org}/{repo}/manifests/{reference}",
+                get(
+                    |State((st, expected_auth, _mirror)): State<(MockRegistry, String, String)>,
+                     headers: AxumHeaders,
+                     AxumPath((_org, _repo, reference)): AxumPath<(String, String, String)>| async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some(expected_auth.as_str())
+                        {
+                            return AxumResponse::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    "www-authenticate",
+                                    r#"Basic realm="Vercel Container Registry""#,
+                                )
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if reference == "latest" {
+                            AxumResponse::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/vnd.oci.image.index.v1+json")
+                                .header("docker-content-digest", st.index_digest.as_str())
+                                .body(Body::from(st.index_json))
+                                .unwrap()
+                        } else if reference == st.arm64_manifest_digest {
+                            AxumResponse::builder()
+                                .status(StatusCode::OK)
+                                .header(
+                                    "content-type",
+                                    "application/vnd.oci.image.manifest.v1+json",
+                                )
+                                .header("docker-content-digest", st.arm64_manifest_digest.as_str())
+                                .body(Body::from(st.arm64_manifest_json))
+                                .unwrap()
+                        } else {
+                            AxumResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/{org}/{repo}/blobs/{digest}",
+                get(
+                    |State((st, expected_auth, mirror)): State<(MockRegistry, String, String)>,
+                     headers: AxumHeaders,
+                     AxumPath((_org, _repo, digest)): AxumPath<(String, String, String)>| async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some(expected_auth.as_str())
+                        {
+                            return AxumResponse::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header(
+                                    "www-authenticate",
+                                    r#"Basic realm="Vercel Container Registry""#,
+                                )
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if digest == st.arm64_config_digest {
+                            AxumResponse::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(st.arm64_config_json))
+                                .unwrap()
+                        } else if digest == st.blob_digest {
+                            AxumResponse::builder()
+                                .status(StatusCode::TEMPORARY_REDIRECT)
+                                .header("location", format!("{mirror}/cdn/{digest}"))
+                                .body(Body::empty())
+                                .unwrap()
+                        } else {
+                            AxumResponse::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    },
+                ),
+            )
+            .with_state(reg_state);
+        let reg_handle = tokio::spawn(async move {
+            axum::serve(reg_listener, reg_app).await.unwrap();
+        });
+
+        let docker_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            docker_dir.path().join("config.json"),
+            serde_json::json!({
+                "auths": {
+                    reg_addr.to_string(): {
+                        "auth": BASE64_STANDARD.encode("vercel:vca_basic_test")
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = OciClient::new(OciClientConfig {
+            allow_insecure_localhost: true,
+            credentials: CredentialLookupOptions {
+                docker_config_dir: Some(docker_dir.path().to_path_buf()),
+                allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
+            },
+            ..OciClientConfig::default()
+        })
+        .unwrap();
+
+        let img_ref =
+            ImageReference::parse(&format!("{reg_addr}/vercel/universal:latest")).unwrap();
+        let resolved = client
+            .resolve_image_manifest(&img_ref, PlatformArch::Arm64, false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.architecture, PlatformArch::Arm64);
+        assert_eq!(resolved.oci_config.user.as_deref(), Some("appuser"));
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let dest = out_dir.path().join("layer.tar.gz");
+        let n = client
+            .download_blob_to_file(&img_ref, &expected_blob_digest, &dest, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(n, u64::try_from(expected_blob.len()).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), expected_blob);
+        assert!(
+            !mirror_saw_auth.load(Ordering::SeqCst),
+            "CDN redirect must NOT receive Basic Authorization"
+        );
+
+        // Missing credentials still cleanly fail with Unauthorized.
+        let unauth_client = OciClient::new(OciClientConfig {
+            allow_insecure_localhost: true,
+            credentials: CredentialLookupOptions {
+                docker_config_dir: Some(out_dir.path().join("no-docker")),
+                allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
+            },
+            ..OciClientConfig::default()
+        })
+        .unwrap();
+        let err = unauth_client
+            .fetch_manifest(&img_ref)
+            .await
+            .expect_err("missing Basic credentials must return Unauthorized");
+        assert!(matches!(err, OciError::Unauthorized { .. }), "{err}");
+
+        reg_handle.abort();
+        mirror_handle.abort();
     }
 }

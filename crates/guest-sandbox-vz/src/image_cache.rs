@@ -437,6 +437,8 @@ mod tests {
             credentials: CredentialLookupOptions {
                 docker_config_dir: Some(images_dir.join("no-docker-config")),
                 allow_gh_cli_token: false,
+                allow_vercel_cli_token: false,
+                vercel_auth_file: None,
             },
             allow_insecure_localhost: true,
             ..OciClientConfig::default()

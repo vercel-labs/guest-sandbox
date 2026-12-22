@@ -4,6 +4,7 @@ use crate::error::{OciError, OciResult};
 use std::fmt;
 
 const DEFAULT_REGISTRY: &str = "registry-1.docker.io";
+const VERCEL_CONTAINER_REGISTRY: &str = "vcr.vercel.com";
 const DEFAULT_TAG: &str = "latest";
 
 /// Canonicalized OCI Distribution v2 image reference.
@@ -217,9 +218,15 @@ fn split_registry_and_repo(raw: &str) -> OciResult<(String, String)> {
             rest.to_string()
         };
         Ok((registry, repository))
+    } else if is_vercel_sandbox_repo(raw) {
+        Ok((VERCEL_CONTAINER_REGISTRY.to_string(), raw.to_string()))
     } else {
         Ok((DEFAULT_REGISTRY.to_string(), raw.to_string()))
     }
+}
+
+fn is_vercel_sandbox_repo(raw: &str) -> bool {
+    raw.starts_with("vercel/sandbox/") || raw.starts_with("vercel-labs/sandbox/")
 }
 
 fn normalize_registry(host: &str) -> OciResult<String> {
@@ -326,6 +333,28 @@ mod tests {
             pinned.api_reference(),
             &format!("sha256:{}", "a".repeat(64))
         );
+
+        let vcr_universal = ImageReference::parse("vercel/sandbox/universal").unwrap();
+        assert_eq!(vcr_universal.registry(), "vcr.vercel.com");
+        assert_eq!(vcr_universal.repository(), "vercel/sandbox/universal");
+        assert_eq!(vcr_universal.tag(), Some("latest"));
+        assert_eq!(
+            vcr_universal.to_string(),
+            "vcr.vercel.com/vercel/sandbox/universal:latest"
+        );
+
+        let vcr_labs = ImageReference::parse("vercel-labs/sandbox/custom:v1").unwrap();
+        assert_eq!(vcr_labs.registry(), "vcr.vercel.com");
+        assert_eq!(vcr_labs.repository(), "vercel-labs/sandbox/custom");
+        assert_eq!(vcr_labs.tag(), Some("v1"));
+
+        let vcr_explicit =
+            ImageReference::parse("vcr.vercel.com/vercel/sandbox/universal:latest").unwrap();
+        assert_eq!(vcr_explicit, vcr_universal);
+
+        let non_sandbox_vercel = ImageReference::parse("vercel/other:v1").unwrap();
+        assert_eq!(non_sandbox_vercel.registry(), "registry-1.docker.io");
+        assert_eq!(non_sandbox_vercel.repository(), "vercel/other");
     }
 
     #[test]

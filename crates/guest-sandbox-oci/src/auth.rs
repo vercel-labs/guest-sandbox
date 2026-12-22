@@ -1,12 +1,17 @@
-//! Registry credential discovery (`~/.docker/config.json`, `ghcr.io` CLI/env tokens)
-//! and OCI Distribution `WWW-Authenticate: Bearer` challenge handling.
+//! Registry credential discovery (`~/.docker/config.json`, `ghcr.io` and
+//! `vcr.vercel.com` CLI/env tokens) and OCI Distribution `WWW-Authenticate`
+//! (`Bearer` and `Basic`) challenge handling.
 
-use crate::error::{OciError, OciResult};
+use crate::{
+    error::{OciError, OciResult},
+    sparse::open_regular_nofollow,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     fmt, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -16,6 +21,8 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 const CREDENTIAL_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TOKEN_TTL: Duration = Duration::from_mins(1);
 const MAX_TOKEN_TTL: Duration = Duration::from_hours(1);
+const MAX_VERCEL_AUTH_FILE_BYTES: u64 = 64 * 1024;
+const VERCEL_CONTAINER_REGISTRY: &str = "vcr.vercel.com";
 
 /// Scoped registry username/secret pair. Never prints `secret` in `Debug`.
 #[derive(Clone, Eq, PartialEq)]
@@ -44,6 +51,17 @@ pub struct BearerChallenge {
     pub service: Option<String>,
     /// Optional `scope` parameter.
     pub scope: Option<String>,
+}
+
+/// Return `true` if a `WWW-Authenticate` header value uses the HTTP `Basic` scheme.
+#[must_use]
+pub fn parse_basic_challenge(header_value: &str) -> bool {
+    let trimmed = header_value.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let after = &trimmed[5..];
+    after.is_empty() || after.chars().next().is_some_and(char::is_whitespace)
 }
 
 /// Parse a `WWW-Authenticate` header value if it uses the `Bearer` scheme.
@@ -164,6 +182,65 @@ impl TokenCache {
     }
 }
 
+/// Short-lived cache of resolved HTTP Basic credentials within an [`crate::OciClient`].
+/// Keyed by lowercase registry host so credentials are never shared across registries.
+#[derive(Debug, Default)]
+pub(crate) struct BasicCredentialCache {
+    entries: Mutex<HashMap<String, CachedCredential>>,
+}
+
+#[derive(Clone)]
+struct CachedCredential {
+    credential: RegistryCredential,
+    expires_at: Instant,
+}
+
+impl fmt::Debug for CachedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedCredential")
+            .field("credential", &self.credential)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl BasicCredentialCache {
+    pub(crate) async fn get(&self, registry_key: &str) -> Option<RegistryCredential> {
+        let mut guard = self.entries.lock().await;
+        if let Some(entry) = guard.get(registry_key) {
+            if Instant::now() < entry.expires_at {
+                return Some(entry.credential.clone());
+            }
+            guard.remove(registry_key);
+        }
+        None
+    }
+
+    pub(crate) async fn insert(&self, registry_key: String, credential: RegistryCredential) {
+        let Some(expires_at) = Instant::now().checked_add(DEFAULT_TOKEN_TTL) else {
+            return;
+        };
+        let mut guard = self.entries.lock().await;
+        guard.insert(
+            registry_key,
+            CachedCredential {
+                credential,
+                expires_at,
+            },
+        );
+    }
+
+    pub(crate) async fn remove(&self, registry_key: &str) {
+        let mut guard = self.entries.lock().await;
+        guard.remove(registry_key);
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VercelCliAuthFile {
+    token: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DockerConfigFile {
@@ -194,6 +271,10 @@ pub struct CredentialLookupOptions {
     pub docker_config_dir: Option<PathBuf>,
     /// Allow invoking `gh auth token --hostname github.com` for `ghcr.io`.
     pub allow_gh_cli_token: bool,
+    /// Allow reading `VERCEL_TOKEN` or the Vercel CLI `auth.json` token for `vcr.vercel.com`.
+    pub allow_vercel_cli_token: bool,
+    /// Override path to the Vercel CLI `auth.json` file (used primarily in tests).
+    pub vercel_auth_file: Option<PathBuf>,
 }
 
 impl Default for CredentialLookupOptions {
@@ -201,6 +282,8 @@ impl Default for CredentialLookupOptions {
         Self {
             docker_config_dir: None,
             allow_gh_cli_token: true,
+            allow_vercel_cli_token: true,
+            vercel_auth_file: None,
         }
     }
 }
@@ -238,7 +321,119 @@ pub async fn resolve_registry_credential(
         }
     }
 
+    if registry.eq_ignore_ascii_case(VERCEL_CONTAINER_REGISTRY) && options.allow_vercel_cli_token {
+        if let Some(token) = resolve_vercel_token(options.vercel_auth_file.as_deref()) {
+            return Some(RegistryCredential {
+                username: "vercel".to_string(),
+                secret: token,
+            });
+        }
+    }
+
     None
+}
+
+fn resolve_vercel_token(override_auth_file: Option<&Path>) -> Option<String> {
+    if let Some(path) = override_auth_file {
+        return read_vercel_cli_auth_token(path);
+    }
+    if let Some(token) = std::env::var_os("VERCEL_TOKEN")
+        .map(|val| val.to_string_lossy().trim().to_string())
+        .filter(|val| !val.is_empty())
+    {
+        return Some(token);
+    }
+    for path in default_vercel_cli_auth_paths() {
+        if let Some(token) = read_vercel_cli_auth_token(&path) {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn read_vercel_cli_auth_token(path: &Path) -> Option<String> {
+    let file = open_regular_nofollow(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_VERCEL_AUTH_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_VERCEL_AUTH_FILE_BYTES {
+        return None;
+    }
+    let parsed: VercelCliAuthFile = serde_json::from_slice(&raw).ok()?;
+    parsed
+        .token
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn default_vercel_cli_auth_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            paths.push(PathBuf::from(xdg).join("com.vercel.cli").join("auth.json"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home = PathBuf::from(home);
+            paths.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("com.vercel.cli")
+                    .join("auth.json"),
+            );
+            paths.push(
+                home.join(".local")
+                    .join("share")
+                    .join("com.vercel.cli")
+                    .join("auth.json"),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            paths.push(
+                PathBuf::from(appdata)
+                    .join("com.vercel.cli")
+                    .join("Data")
+                    .join("auth.json"),
+            );
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            paths.push(
+                PathBuf::from(local_appdata)
+                    .join("com.vercel.cli")
+                    .join("Data")
+                    .join("auth.json"),
+            );
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            paths.push(
+                PathBuf::from(profile)
+                    .join(".local")
+                    .join("share")
+                    .join("com.vercel.cli")
+                    .join("auth.json"),
+            );
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            paths.push(PathBuf::from(xdg).join("com.vercel.cli").join("auth.json"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            paths.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("com.vercel.cli")
+                    .join("auth.json"),
+            );
+        }
+    }
+    paths
 }
 
 fn resolve_docker_config_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
@@ -506,6 +701,74 @@ mod tests {
         assert_eq!(unquoted.scope, None);
 
         assert!(parse_bearer_challenge("Basic realm=\"registry\"").is_none());
+
+        assert!(parse_basic_challenge(
+            r#"Basic realm="Vercel Container Registry""#
+        ));
+        assert!(parse_basic_challenge("basic"));
+        assert!(parse_basic_challenge("  BASIC realm=\"vcr\" "));
+        assert!(!parse_basic_challenge("BasicAuth realm=\"vcr\""));
+        assert!(!parse_basic_challenge(
+            r#"Bearer realm="https://ghcr.io/token""#
+        ));
+        assert!(!parse_basic_challenge(""));
+    }
+
+    #[tokio::test]
+    async fn vercel_cli_auth_json_lookup_scopes_to_vcr_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        fs::write(
+            &auth_path,
+            serde_json::json!({
+                "token": "  vca_test_secret_token  ",
+                "userId": "usr_123"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let opts = CredentialLookupOptions {
+            docker_config_dir: Some(dir.path().join("no-docker")),
+            allow_gh_cli_token: false,
+            allow_vercel_cli_token: true,
+            vercel_auth_file: Some(auth_path.clone()),
+        };
+
+        let vcr = resolve_registry_credential("vcr.vercel.com", &opts)
+            .await
+            .expect("should resolve vcr.vercel.com token");
+        assert_eq!(vcr.username, "vercel");
+        assert_eq!(vcr.secret, "vca_test_secret_token");
+        assert!(!format!("{vcr:?}").contains("vca_test_secret_token"));
+
+        // Must never leak Vercel token to unrelated registries.
+        assert!(resolve_registry_credential("registry-1.docker.io", &opts)
+            .await
+            .is_none());
+
+        // Disabled flag skips auth.json lookup.
+        let disabled = CredentialLookupOptions {
+            allow_vercel_cli_token: false,
+            ..opts.clone()
+        };
+        assert!(resolve_registry_credential("vcr.vercel.com", &disabled)
+            .await
+            .is_none());
+
+        // Symlink auth.json must be rejected.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("auth-link.json");
+            std::os::unix::fs::symlink(&auth_path, &link_path).unwrap();
+            let link_opts = CredentialLookupOptions {
+                vercel_auth_file: Some(link_path),
+                ..opts
+            };
+            assert!(resolve_registry_credential("vcr.vercel.com", &link_opts)
+                .await
+                .is_none());
+        }
     }
 
     #[tokio::test]
@@ -527,6 +790,8 @@ mod tests {
         let opts = CredentialLookupOptions {
             docker_config_dir: Some(dir.path().to_path_buf()),
             allow_gh_cli_token: false,
+            allow_vercel_cli_token: false,
+            vercel_auth_file: None,
         };
         let hub = resolve_registry_credential("registry-1.docker.io", &opts)
             .await

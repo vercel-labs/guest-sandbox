@@ -12,8 +12,8 @@ pub mod sparse;
 pub mod unpack;
 
 pub use auth::{
-    parse_bearer_challenge, resolve_registry_credential, BearerChallenge, CredentialLookupOptions,
-    RegistryCredential,
+    parse_basic_challenge, parse_bearer_challenge, resolve_registry_credential, BearerChallenge,
+    CredentialLookupOptions, RegistryCredential,
 };
 pub use client::{
     find_artifact_descriptor, Descriptor, FetchedManifest, ManifestHead, OciClient,
