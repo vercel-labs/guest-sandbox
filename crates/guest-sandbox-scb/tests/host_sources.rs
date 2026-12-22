@@ -392,7 +392,7 @@ fn authoring_grant_parser_handles_inline_ref_and_inject_conflicts() {
                 "credentials": [{ "id": "k", "placements": [{ "kind": "authorization", "scheme": "bearer" }] }],
                 "endpoints": [{ "host": "api.example.test", "port": 443 }]
             },
-            "bindings": { "k": { "secret": { "kind": "inline", "value": "s1" } } }
+            "bindings": { "k": { "secret": { "kind": "inline", "value": "inject-secret-1" } } }
         }),
         json!({
             "spec_version": "0.1",
@@ -524,8 +524,8 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
     let proxy = ScbProxy::new(store.clone(), ca, dialer);
 
     let op_runner = Arc::new(SequenceOpRunner::new(vec![
-        Ok("s1".to_owned()),
-        Ok("s2".to_owned()),
+        Ok("op-two-phase-secret-1".to_owned()),
+        Ok("op-two-phase-secret-2".to_owned()),
     ]));
     let mut registry = SecretResolverRegistry::new();
     registry.register(Arc::new(OnePasswordSecretSource::with_runner(op_runner)));
@@ -548,7 +548,7 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
                 }],
                 "endpoints": [{ "host": "a.example.test", "port": 443 }]
             },
-            "bindings": { "t": { "secret": { "kind": "inline", "value": "v1" } } }
+            "bindings": { "t": { "secret": { "kind": "inline", "value": "env-conflict-secret-1" } } }
         }),
         json!({
             "spec_version": "0.1",
@@ -565,7 +565,7 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
                 }],
                 "endpoints": [{ "host": "b.example.test", "port": 443 }]
             },
-            "bindings": { "t": { "secret": { "kind": "inline", "value": "v2" } } }
+            "bindings": { "t": { "secret": { "kind": "inline", "value": "env-conflict-secret-2" } } }
         }),
     ])
     .unwrap_err();

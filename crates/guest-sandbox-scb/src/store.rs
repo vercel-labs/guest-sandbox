@@ -872,6 +872,18 @@ fn validate_in_place_refresh(
                 ));
             }
         }
+    } else {
+        for cred_id in next.bindings.keys() {
+            if !existing.bindings.contains_key(cred_id) {
+                return Err(ScbError::new(
+                    ErrorCode::GrantConflict,
+                    format!(
+                        "in-place refresh cannot bind previously unbound credential '{cred_id}' on inject-mode grant '{}' (§7.2)",
+                        next.grant_id
+                    ),
+                ));
+            }
+        }
     }
 
     // Placements on any credential must not widen during refresh.
@@ -1627,5 +1639,77 @@ mod tests {
             .expired_tombstones
             .iter()
             .any(|t| t.placeholder.ct_eq(&newest_exp)));
+    }
+
+    #[test]
+    fn inject_mode_refresh_cannot_bind_previously_unbound_optional_credential() {
+        let clock = Arc::new(FakeClock::new(
+            OffsetDateTime::parse("2026-12-08T00:00:00Z", &Rfc3339)
+                .unwrap()
+                .unix_timestamp(),
+        ));
+        let store = GrantStore::with_clock(clock);
+
+        let initial = json!({
+            "spec_version": "0.1",
+            "grant_id": "gr-inject-opt",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "mode": "inject",
+            "profile": {
+                "spec_version": "0.1",
+                "id": "dual",
+                "credentials": [
+                    {
+                        "id": "primary",
+                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                    },
+                    {
+                        "id": "optional_extra",
+                        "required": false,
+                        "placements": [{ "kind": "header", "name": "X-Extra-Key" }]
+                    }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+                "primary": {
+                    "secret": { "kind": "inline", "value": "primary-secret-v1" }
+                }
+            }
+        });
+        store.set_grants_json(&[initial]).unwrap();
+
+        let widened_refresh = json!({
+            "spec_version": "0.1",
+            "grant_id": "gr-inject-opt",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "mode": "inject",
+            "profile": {
+                "spec_version": "0.1",
+                "id": "dual",
+                "credentials": [
+                    {
+                        "id": "primary",
+                        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+                    },
+                    {
+                        "id": "optional_extra",
+                        "required": false,
+                        "placements": [{ "kind": "header", "name": "X-Extra-Key" }]
+                    }
+                ],
+                "endpoints": [{ "host": "api.example.test", "port": 443 }]
+            },
+            "bindings": {
+                "primary": {
+                    "secret": { "kind": "inline", "value": "primary-secret-v2" }
+                },
+                "optional_extra": {
+                    "secret": { "kind": "inline", "value": "sneaky-extra-secret" }
+                }
+            }
+        });
+        let err = store.refresh_grant_json(&widened_refresh).unwrap_err();
+        assert_eq!(err.code, ErrorCode::GrantConflict);
     }
 }
