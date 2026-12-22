@@ -253,6 +253,7 @@ mod tests {
         assert_eq!(caps.architectures, vec![host_native_architecture()]);
         assert!(caps.features.contains(&SandboxFeature::Snapshots));
         assert!(caps.features.contains(&SandboxFeature::ServiceRegistration));
+        assert!(caps.features.contains(&SandboxFeature::CredentialBinding));
         assert!(
             !caps.features.contains(&SandboxFeature::ProcessPersistence),
             "WindowsProvider Phase 1 must omit ProcessPersistence"

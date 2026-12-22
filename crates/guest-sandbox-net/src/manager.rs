@@ -374,6 +374,10 @@ impl SmoltcpNetworkManager {
 }
 
 impl NetworkManager for SmoltcpNetworkManager {
+    fn supports_embedded_scb(&self) -> bool {
+        true
+    }
+
     fn start(
         &self,
         sandbox_id: SandboxId,

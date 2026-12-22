@@ -15,7 +15,6 @@ export interface ProviderCapabilities {
 
 export interface DaemonCapabilities {
   version?: string;
-  runtimeVersion?: string;
   imageDigest?: string | null;
   mode?: string;
   provider?: ProviderCapabilities | string;

@@ -257,6 +257,8 @@ pub enum SandboxFeature {
     UserlandSpawning,
     /// Register runtime-owned internal services reachable by a sandbox.
     ServiceRegistration,
+    /// Bind host-managed credentials through an embedded SCB egress proxy.
+    CredentialBinding,
     /// Persist live VM memory and processes across stop and resume (`persistent: "processes"`).
     ProcessPersistence,
     /// Open interactive PTY sessions inside a sandbox.

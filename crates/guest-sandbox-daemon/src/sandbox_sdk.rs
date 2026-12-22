@@ -1306,11 +1306,10 @@ async fn sdk_create_snapshot(
 ) -> Result<impl IntoResponse, DaemonError> {
     let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
     let request = read_optional_sdk_json::<SdkCreateSnapshotRequest>(body).await?;
-    let request = CreateSnapshotRequest {
-        label: request
-            .expiration
-            .map(|expiration| format!("sdk-expiration-{expiration}")),
-    };
+    if request.expiration.is_some_and(|expiration| expiration > 0) {
+        return Err(SandboxError::unsupported("snapshot_expiration").into());
+    }
+    let request = CreateSnapshotRequest { label: None };
     let lifecycle_state = state.clone();
     let (snapshot, sandbox) = observe_sdk_provider_result(
         "create_snapshot",

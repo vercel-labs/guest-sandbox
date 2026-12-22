@@ -206,6 +206,10 @@ impl ToggleHealthNetworkManager {
 }
 
 impl NetworkManager for ToggleHealthNetworkManager {
+    fn supports_embedded_scb(&self) -> bool {
+        true
+    }
+
     fn start(
         &self,
         sandbox_id: SandboxId,

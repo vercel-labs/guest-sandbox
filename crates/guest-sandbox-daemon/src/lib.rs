@@ -35,8 +35,9 @@ use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
 use guest_sandbox_core::SandboxArchitecture;
 use guest_sandbox_core::{
     normalize_sandbox_identity, CommandId, CommandInfo, CommandStatus, CommandWait,
-    CreateSandboxRequest, ResolvedSession, SandboxError, SandboxErrorCode, SandboxId, SandboxInfo,
-    SandboxProvider, SandboxResult, SandboxStatus, SessionId, SANDBOX_SERVICE_GUEST_PORT,
+    CreateSandboxRequest, ResolvedSession, SandboxError, SandboxErrorCode, SandboxFeature,
+    SandboxId, SandboxInfo, SandboxProvider, SandboxResult, SandboxStatus, SessionId,
+    SANDBOX_SERVICE_GUEST_PORT,
 };
 #[cfg(target_os = "linux")]
 use guest_sandbox_linux::{LinuxConfig, LinuxProvider};
@@ -1393,6 +1394,46 @@ async fn local_shutdown(State(state): State<DaemonState>) -> StatusCode {
 
 async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, DaemonError> {
     let provider = state.provider.capabilities().await?;
+    let mut credential_broker = serde_json::Map::from_iter([
+        (
+            "protocolVersion".to_string(),
+            json!(CREDENTIAL_BROKER_PROTOCOL_VERSION),
+        ),
+        ("authorizationHeader".to_string(), json!(true)),
+        ("boundedLeases".to_string(), json!(true)),
+        (
+            "leaseExpiryHeader".to_string(),
+            json!("X-Guest-Sandbox-Lease-Expires-At"),
+        ),
+    ]);
+    if provider
+        .features
+        .contains(&SandboxFeature::ServiceRegistration)
+    {
+        credential_broker.insert(
+            "serviceRegistration".to_string(),
+            json!({
+                "version": 1,
+                "sessionEndpoint": "/v2/sandboxes/sessions/{sessionId}/services",
+                "protocols": ["http"],
+                "guestPort": SANDBOX_SERVICE_GUEST_PORT,
+            }),
+        );
+    }
+    if provider
+        .features
+        .contains(&SandboxFeature::CredentialBinding)
+    {
+        credential_broker.insert(
+            "scb".to_string(),
+            json!({
+                "specVersion": guest_sandbox_scb::SPEC_VERSION,
+                "endpoint": "/v1/local/sandboxes/{id}/grants",
+                "sessionEndpoint": "/v1/local/sessions/{sessionId}/grants",
+                "capabilities": guest_sandbox_scb::SUPPORTED_CAPABILITIES,
+            }),
+        );
+    }
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "imageDigest": state.metadata.image_digest,
@@ -1401,24 +1442,7 @@ async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, D
             "vcpus": sandbox_sdk::SDK_DEFAULT_VCPUS,
             "memoryMiB": sandbox_sdk::SDK_DEFAULT_MEMORY_MIB,
         },
-        "credentialBroker": {
-            "protocolVersion": CREDENTIAL_BROKER_PROTOCOL_VERSION,
-            "authorizationHeader": true,
-            "boundedLeases": true,
-            "leaseExpiryHeader": "X-Guest-Sandbox-Lease-Expires-At",
-            "serviceRegistration": {
-                "version": 1,
-                "sessionEndpoint": "/v2/sandboxes/sessions/{sessionId}/services",
-                "protocols": ["http"],
-                "guestPort": SANDBOX_SERVICE_GUEST_PORT,
-            },
-            "scb": {
-                "specVersion": guest_sandbox_scb::SPEC_VERSION,
-                "endpoint": "/v1/local/sandboxes/{id}/grants",
-                "sessionEndpoint": "/v1/local/sessions/{sessionId}/grants",
-                "capabilities": guest_sandbox_scb::SUPPORTED_CAPABILITIES,
-            }
-        }
+        "credentialBroker": Value::Object(credential_broker),
     })))
 }
 
@@ -2492,6 +2516,76 @@ mod tests {
         assert_eq!(body["routes"].as_array().unwrap().len(), 2);
         assert_eq!(body["routes"][0]["port"], json!(3000));
         assert_eq!(body["routes"][1]["port"], json!(8080));
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_snapshot_expiration_contract() {
+        let provider = Arc::new(InMemorySandboxProvider::new());
+        let app = api_router(DaemonState::from_arc(provider.clone()));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        let omitted = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/snapshot"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(omitted.status(), StatusCode::CREATED);
+        let omitted_id = json_body::<Value>(omitted).await["snapshot"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(provider.get_snapshot(omitted_id).await.unwrap().label, None);
+
+        let zero_exp = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/snapshot"),
+                Some(json!({ "expiration": 0 })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(zero_exp.status(), StatusCode::CREATED);
+        let zero_exp_id = json_body::<Value>(zero_exp).await["snapshot"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            provider.get_snapshot(zero_exp_id).await.unwrap().label,
+            None
+        );
+
+        let nonzero_exp = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/snapshot"),
+                Some(json!({ "expiration": 60_000 })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(nonzero_exp.status(), StatusCode::NOT_IMPLEMENTED);
+        let nonzero_body = json_body::<Value>(nonzero_exp).await;
+        assert_eq!(nonzero_body["error"]["code"], json!("unsupported"));
+        assert!(nonzero_body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("snapshot_expiration"));
+        assert_eq!(
+            provider
+                .list_snapshots(guest_sandbox_core::ListSnapshotsRequest::default())
+                .await
+                .unwrap()
+                .snapshots
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

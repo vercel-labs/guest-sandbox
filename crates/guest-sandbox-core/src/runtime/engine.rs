@@ -2170,6 +2170,9 @@ impl SandboxProvider for ManagedSandboxProvider {
         if self.config.supports_service_registration {
             features.push(SandboxFeature::ServiceRegistration);
         }
+        if self.network.supports_embedded_scb() {
+            features.push(SandboxFeature::CredentialBinding);
+        }
         if self.config.process_persistence {
             features.push(SandboxFeature::ProcessPersistence);
         }

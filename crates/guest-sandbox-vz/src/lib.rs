@@ -159,5 +159,6 @@ mod tests {
         assert_eq!(caps.provider, "vz");
         assert_eq!(caps.architectures, vec![SandboxArchitecture::Arm64]);
         assert!(caps.features.contains(&SandboxFeature::ServiceRegistration));
+        assert!(caps.features.contains(&SandboxFeature::CredentialBinding));
     }
 }

@@ -695,6 +695,10 @@ impl NetworkSession for EmbeddedStubSession {
 struct EmbeddedStubNetworkManager;
 
 impl NetworkManager for EmbeddedStubNetworkManager {
+    fn supports_embedded_scb(&self) -> bool {
+        true
+    }
+
     fn start(
         &self,
         sandbox_id: SandboxId,
@@ -760,6 +764,43 @@ impl ProcessSpawner for DiskCloningProcessSpawner {
     }
 }
 
+async fn assert_broker_capabilities(
+    app: &axum::Router,
+    expect_scb: bool,
+    expect_service_registration: bool,
+) {
+    let caps_resp = send(app, "GET", "/capabilities", None).await;
+    assert_eq!(caps_resp.status(), StatusCode::OK);
+    let caps = json_body(caps_resp).await;
+    let features = caps["provider"]["features"].as_array().unwrap();
+    assert_eq!(
+        features
+            .iter()
+            .any(|feature| feature == "credential_binding"),
+        expect_scb,
+        "unexpected credential_binding feature in {caps}"
+    );
+    assert_eq!(
+        caps["credentialBroker"].get("scb").is_some(),
+        expect_scb,
+        "unexpected credentialBroker.scb in {caps}"
+    );
+    assert_eq!(
+        features
+            .iter()
+            .any(|feature| feature == "service_registration"),
+        expect_service_registration,
+        "unexpected service_registration feature in {caps}"
+    );
+    assert_eq!(
+        caps["credentialBroker"]
+            .get("serviceRegistration")
+            .is_some(),
+        expect_service_registration,
+        "unexpected credentialBroker.serviceRegistration in {caps}"
+    );
+}
+
 #[tokio::test]
 async fn put_grants_fails_closed_with_501_when_embedded_scb_proxy_is_absent() {
     let root = tempfile::tempdir().unwrap();
@@ -771,6 +812,7 @@ async fn put_grants_fails_closed_with_501_when_embedded_scb_proxy_is_absent() {
         root_dir: sandboxes_root.clone(),
         default_root_dir: sandboxes_root.clone(),
         base_image_path: base_image,
+        supports_service_registration: false,
         ..RuntimeConfig::default()
     };
     let components = RuntimeComponents {
@@ -788,6 +830,8 @@ async fn put_grants_fails_closed_with_501_when_embedded_scb_proxy_is_absent() {
     let app = api_router(DaemonState::new(ManagedSandboxProvider::with_components(
         config, components,
     )));
+
+    assert_broker_capabilities(&app, false, false).await;
 
     let created = send(
         &app,
@@ -1265,6 +1309,8 @@ async fn managed_provider_network_policy_updates_sync_scb_dial_policy() {
     let app = api_router(DaemonState::new(ManagedSandboxProvider::with_components(
         config, components,
     )));
+
+    assert_broker_capabilities(&app, true, true).await;
 
     let created = send(
         &app,

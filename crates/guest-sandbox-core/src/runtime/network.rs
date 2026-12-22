@@ -442,6 +442,11 @@ pub trait NetworkManager: Send + Sync {
     ) -> SandboxResult<()> {
         Err(SandboxError::unsupported("service_registration"))
     }
+
+    /// Whether network sessions started by this manager expose an embedded SCB egress proxy.
+    fn supports_embedded_scb(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, unix))]
