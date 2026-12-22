@@ -651,6 +651,7 @@ impl SandboxAgent for TrackingAgent {
             source_session_id: None,
             status: SnapshotStatus::Ready,
             created_at_unix_ms: now_unix_ms,
+            expires_at_unix_ms: None,
             label: request.label,
             architecture: None,
             image: None,

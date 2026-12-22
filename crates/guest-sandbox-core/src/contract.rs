@@ -571,6 +571,139 @@ impl PersistenceMode {
     }
 }
 
+const fn default_delete_evicted() -> bool {
+    true
+}
+
+/// Retention policy limiting how many snapshots a sandbox keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeepLastSnapshots {
+    /// Maximum number of snapshots to retain for the sandbox (must be at least 1).
+    pub count: usize,
+    /// Optional lifetime override in milliseconds applied to kept snapshots
+    /// (`0` = never expire; falls back to sandbox `snapshotExpiration` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<u64>,
+    /// When `true` (default), snapshots evicted beyond `count` are deleted from storage;
+    /// when `false`, evicted snapshots keep the sandbox's default `snapshotExpiration`.
+    #[serde(default = "default_delete_evicted")]
+    pub delete_evicted: bool,
+}
+
+impl KeepLastSnapshots {
+    /// Validate retention policy invariants.
+    pub fn validate(self) -> SandboxResult<()> {
+        if self.count == 0 {
+            return Err(SandboxError::invalid_request(
+                "keepLastSnapshots.count must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Update operation for a sandbox's `keep_last_snapshots` retention policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepLastSnapshotsUpdate {
+    /// Set or replace the retention policy.
+    Set(KeepLastSnapshots),
+    /// Clear the existing retention policy.
+    Clear,
+}
+
+impl KeepLastSnapshotsUpdate {
+    /// Convert this update into the resulting optional policy stored on `SandboxInfo`.
+    #[must_use]
+    pub const fn into_policy(self) -> Option<KeepLastSnapshots> {
+        match self {
+            Self::Set(rule) => Some(rule),
+            Self::Clear => None,
+        }
+    }
+}
+
+/// Resolve the effective snapshot lifetime in milliseconds for a newly created snapshot.
+///
+/// Precedence: explicit per-snapshot `expiration` -> `keepLastSnapshots.expiration` ->
+/// sandbox default `snapshotExpiration`.
+#[must_use]
+pub const fn effective_snapshot_expiration(
+    request_expiration_ms: Option<u64>,
+    keep_last: Option<KeepLastSnapshots>,
+    sandbox_expiration_ms: Option<u64>,
+) -> Option<u64> {
+    if request_expiration_ms.is_some() {
+        return request_expiration_ms;
+    }
+    if let Some(rule) = keep_last {
+        if rule.expiration.is_some() {
+            return rule.expiration;
+        }
+    }
+    sandbox_expiration_ms
+}
+
+/// Compute a snapshot expiration timestamp from its creation time and lifetime in ms.
+///
+/// `None` or `Some(0)` means the snapshot does not expire.
+#[must_use]
+pub const fn snapshot_expires_at(
+    created_at_unix_ms: u64,
+    expiration_ms: Option<u64>,
+) -> Option<u64> {
+    match expiration_ms {
+        Some(ms) if ms > 0 => Some(created_at_unix_ms.saturating_add(ms)),
+        _ => None,
+    }
+}
+
+/// Return whether `snapshot` has expired at `now_unix_ms`.
+#[must_use]
+pub const fn snapshot_is_expired(snapshot: &SnapshotInfo, now_unix_ms: u64) -> bool {
+    match snapshot.expires_at_unix_ms {
+        Some(expires_at) => now_unix_ms >= expires_at,
+        None => false,
+    }
+}
+
+/// Return snapshot IDs belonging to `sandbox_id` that fall outside the newest `count` snapshots,
+/// ordered by `(created_at_unix_ms, id)` descending.
+#[must_use]
+pub fn excess_snapshot_ids<'a>(
+    snapshots: impl IntoIterator<Item = &'a SnapshotInfo>,
+    sandbox_id: SandboxId,
+    count: usize,
+) -> Vec<SnapshotId> {
+    let mut owned: Vec<(u64, SnapshotId)> = snapshots
+        .into_iter()
+        .filter(|snapshot| snapshot.sandbox_id == sandbox_id)
+        .map(|snapshot| (snapshot.created_at_unix_ms, snapshot.id))
+        .collect();
+    if owned.len() <= count {
+        return Vec::new();
+    }
+    owned.sort_unstable_by(|left, right| right.cmp(left));
+    owned.into_iter().skip(count).map(|(_, id)| id).collect()
+}
+
+/// Return snapshot IDs belonging to `sandbox_id` that should be deleted to satisfy `rule`.
+///
+/// Retains the newest `rule.count` snapshots ordered by `(created_at_unix_ms, id)` descending.
+/// Returns an empty vector when `rule.delete_evicted` is `false`.
+#[must_use]
+pub fn evicted_snapshot_ids<'a>(
+    snapshots: impl IntoIterator<Item = &'a SnapshotInfo>,
+    sandbox_id: SandboxId,
+    rule: KeepLastSnapshots,
+) -> Vec<SnapshotId> {
+    if !rule.delete_evicted {
+        return Vec::new();
+    }
+    excess_snapshot_ids(snapshots, sandbox_id, rule.count)
+}
+
 /// Request to fork an existing sandbox into a new independent sandbox.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ForkSandboxRequest {
@@ -598,6 +731,12 @@ pub struct ForkSandboxRequest {
     /// Optional timeout override in milliseconds (`None` inherits the source's timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Optional snapshot lifetime override in milliseconds (`0` = never expire; `None` inherits source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expiration_ms: Option<u64>,
+    /// Optional snapshot retention policy override (`None` inherits source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last_snapshots: Option<KeepLastSnapshots>,
     /// Environment overrides merged onto the source sandbox's default environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -681,6 +820,12 @@ pub struct CreateSandboxRequest {
     pub userland_spawning: Option<bool>,
     /// Initial timeout in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Default lifetime in milliseconds for snapshots taken from this sandbox (`0` = never expire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expiration_ms: Option<u64>,
+    /// Optional retention policy limiting how many snapshots are kept for this sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last_snapshots: Option<KeepLastSnapshots>,
     /// Environment values to seed into the runtime.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -1055,6 +1200,12 @@ pub struct SandboxInfo {
     /// Duration in milliseconds set by the last create, timeout update, or extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Default lifetime in milliseconds for snapshots taken from this sandbox (`0` = never expire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expiration_ms: Option<u64>,
+    /// Optional retention policy limiting how many snapshots are kept for this sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last_snapshots: Option<KeepLastSnapshots>,
     /// Secret-redacted active network policy, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_policy: Option<crate::RedactedNetworkPolicy>,
@@ -1236,6 +1387,24 @@ pub struct UpdateSandboxRequest {
     /// Network policy to apply, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_policy: Option<SetNetworkPolicyRequest>,
+    /// Default lifetime in milliseconds for future snapshots (`0` = never expire), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_expiration_ms: Option<u64>,
+    /// Retention policy update for this sandbox (`Set` or `Clear`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last_snapshots: Option<KeepLastSnapshotsUpdate>,
+}
+
+impl UpdateSandboxRequest {
+    /// True when no field on the update request is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_none()
+            && self.timeout_ms.is_none()
+            && self.network_policy.is_none()
+            && self.snapshot_expiration_ms.is_none()
+            && self.keep_last_snapshots.is_none()
+    }
 }
 
 /// Network access mode requested for a sandbox.
@@ -1370,6 +1539,9 @@ impl SetNetworkPolicyRequest {
 pub struct CreateSnapshotRequest {
     /// Optional caller-provided snapshot label.
     pub label: Option<String>,
+    /// Optional lifetime override in milliseconds (`0` = never expire; `None` inherits sandbox default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_ms: Option<u64>,
 }
 
 /// Snapshot lifecycle status.
@@ -1403,6 +1575,9 @@ pub struct SnapshotInfo {
     pub status: SnapshotStatus,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_unix_ms: u64,
+    /// Expiration timestamp in Unix milliseconds, when the snapshot expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
     /// Optional caller-provided label.
     pub label: Option<String>,
     /// Sandbox architecture captured by this snapshot.
@@ -1980,6 +2155,8 @@ mod tests {
             }),
             userland_spawning: Some(true),
             timeout_ms: Some(60_000),
+            snapshot_expiration_ms: None,
+            keep_last_snapshots: None,
             env: BTreeMap::new(),
             labels: BTreeMap::new(),
             network_policy: None,

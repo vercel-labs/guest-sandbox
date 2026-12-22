@@ -1,19 +1,21 @@
 //! Provider trait and in-memory implementation.
 
 use crate::{
-    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity,
-    resolve_sandbox_reference, validate_default_env, validate_file_path, validate_host_mount_specs,
+    effective_snapshot_expiration, excess_snapshot_ids, list_sandboxes_page, list_snapshots_page,
+    normalize_sandbox_identity, resolve_sandbox_reference, snapshot_expires_at,
+    snapshot_is_expired, validate_default_env, validate_file_path, validate_host_mount_specs,
     validate_service_registration_specs, CommandId, CommandInfo, CommandOutput, CommandStatus,
     CommandWait, CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest,
     CreateSnapshotRequest, ExtendSandboxTimeoutRequest, FileWrite, ForkSandboxRequest,
-    GuestSandboxNetworkDiagnostics, HostMountSpec, ListSandboxesRequest, ListSandboxesResponse,
-    ListSnapshotsRequest, ListSnapshotsResponse, NetworkPolicy, NetworkPolicyMode, PersistenceMode,
-    ReadFileRequest, ReadFileResponse, RedactedNetworkPolicy, RedactedNetworkPolicyMode,
-    SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
-    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus,
-    SandboxTimeoutInfo, SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId,
-    SnapshotInfo, SnapshotStatus, StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest,
-    WriteFilesResponse, MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
+    GuestSandboxNetworkDiagnostics, HostMountSpec, KeepLastSnapshots, KeepLastSnapshotsUpdate,
+    ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    NetworkPolicy, NetworkPolicyMode, PersistenceMode, ReadFileRequest, ReadFileResponse,
+    RedactedNetworkPolicy, RedactedNetworkPolicyMode, SandboxArchitecture, SandboxCapabilities,
+    SandboxError, SandboxFeature, SandboxId, SandboxInfo, SandboxResult, SandboxRoute,
+    SandboxRouteProtocol, SandboxServiceBinding, SandboxStatus, SandboxTimeoutInfo,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
+    StartPtyRequest, UpdateSandboxRequest, WriteFilesRequest, WriteFilesResponse,
+    MAX_FILE_READ_BYTES, MAX_SANDBOX_TIMEOUT_MS, SANDBOX_SERVICE_GUEST_PORT,
 };
 use guest_sandbox_scb::{
     CertAuthority, DialPolicy, ErrorCode, GrantStore, IpCidr, PolicyAwareDialer, ScbError,
@@ -566,6 +568,7 @@ pub struct EmbeddedScbSession {
 #[derive(Clone, Default)]
 pub struct InMemorySandboxProvider {
     state: Arc<Mutex<InMemoryState>>,
+    clock: Option<Arc<dyn crate::runtime::Clock>>,
     scb_ca: Option<Arc<CertAuthority>>,
     scb_upstream_dialer: Option<Arc<dyn UpstreamDialer>>,
     scb_upstream_roots: Option<RootCertStore>,
@@ -600,6 +603,19 @@ impl InMemorySandboxProvider {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the clock used for timestamps and snapshot expiration checks (for tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn crate::runtime::Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn current_unix_ms(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or_else(now_unix_ms, |clock| clock.now_unix_ms())
     }
 
     /// Override the CA used when creating embedded [`ScbProxy`] instances for sandboxes (for tests).
@@ -683,6 +699,29 @@ impl InMemorySandboxProvider {
     }
 }
 
+fn validate_in_memory_create_request(
+    request: &CreateSandboxRequest,
+) -> SandboxResult<Vec<crate::HostMountSpec>> {
+    if request.image.is_some() {
+        return Err(SandboxError::unsupported("image"));
+    }
+    if request.persist_processes {
+        if !request.local_mounts.is_empty() {
+            return Err(SandboxError::unsupported(
+                "persistent_processes_with_mounts",
+            ));
+        }
+        return Err(SandboxError::unsupported("persistent_processes"));
+    }
+    let local_mounts = validate_host_mount_specs(&request.local_mounts)?;
+    check_create_network_policy(request.network_policy.as_ref())?;
+    validate_default_env(&request.env)?;
+    if let Some(rule) = request.keep_last_snapshots {
+        rule.validate()?;
+    }
+    Ok(local_mounts)
+}
+
 impl SandboxProvider for InMemorySandboxProvider {
     fn capabilities(&self) -> ProviderFuture<'_, SandboxCapabilities> {
         let mut caps = in_memory_capabilities();
@@ -693,28 +732,18 @@ impl SandboxProvider for InMemorySandboxProvider {
     }
 
     fn create_sandbox(&self, request: CreateSandboxRequest) -> ProviderFuture<'_, SandboxInfo> {
-        if request.image.is_some() {
-            return provider_future(Err(SandboxError::unsupported("image")));
-        }
-        if request.persist_processes {
-            if !request.local_mounts.is_empty() {
-                return provider_future(Err(SandboxError::unsupported(
-                    "persistent_processes_with_mounts",
-                )));
-            }
-            return provider_future(Err(SandboxError::unsupported("persistent_processes")));
-        }
-        let local_mounts = match validate_host_mount_specs(&request.local_mounts) {
+        let local_mounts = match validate_in_memory_create_request(&request) {
             Ok(mounts) => mounts,
             Err(error) => return provider_future(Err(error)),
         };
-        if let Err(error) = check_create_network_policy(request.network_policy.as_ref()) {
-            return provider_future(Err(error));
-        }
-        if let Err(error) = validate_default_env(&request.env) {
-            return provider_future(Err(error));
-        }
         let result = self.with_state(|state| {
+            let now = self.current_unix_ms();
+            purge_expired_snapshots(&mut state.snapshots, now);
+            if let Some(snapshot_id) = request.snapshot_id {
+                if !state.snapshots.contains_key(&snapshot_id) {
+                    return Err(SandboxError::snapshot_not_found(snapshot_id));
+                }
+            }
             let (requested_id, name) =
                 normalize_sandbox_identity(request.id, request.name.as_deref())?;
             let sandbox_id = requested_id.unwrap_or_default();
@@ -731,7 +760,6 @@ impl SandboxProvider for InMemorySandboxProvider {
                 }
             }
 
-            let now = now_unix_ms();
             let session_id = crate::SessionId::new();
             let mut info = SandboxInfo {
                 id: sandbox_id,
@@ -757,6 +785,8 @@ impl SandboxProvider for InMemorySandboxProvider {
                     .timeout_ms
                     .map(|timeout| now.saturating_add(timeout)),
                 timeout_ms: request.timeout_ms,
+                snapshot_expiration_ms: request.snapshot_expiration_ms,
+                keep_last_snapshots: request.keep_last_snapshots,
                 network_policy: request.network_policy.as_ref().map(NetworkPolicy::redacted),
             };
             let dial_policy = match request.network_policy.as_ref() {
@@ -806,6 +836,11 @@ impl SandboxProvider for InMemorySandboxProvider {
         if let Err(error) = validate_default_env(&request.env) {
             return provider_future(Err(error));
         }
+        if let Some(rule) = request.keep_last_snapshots {
+            if let Err(error) = rule.validate() {
+                return provider_future(Err(error));
+            }
+        }
         let result = self.with_state(|state| {
             let source = state
                 .sandboxes
@@ -846,7 +881,13 @@ impl SandboxProvider for InMemorySandboxProvider {
             }
 
             let timeout_ms = request.timeout_ms.or(source.info.timeout_ms);
-            let now = now_unix_ms();
+            let snapshot_expiration_ms = request
+                .snapshot_expiration_ms
+                .or(source.info.snapshot_expiration_ms);
+            let keep_last_snapshots = request
+                .keep_last_snapshots
+                .or(source.info.keep_last_snapshots);
+            let now = self.current_unix_ms();
             let routes = match request.routes {
                 Some(routes) => routes.into_iter().map(route_from_create_request).collect(),
                 None => source.info.routes.clone(),
@@ -880,6 +921,8 @@ impl SandboxProvider for InMemorySandboxProvider {
                 created_at_unix_ms: now,
                 expires_at_unix_ms: timeout_ms.map(|timeout| now.saturating_add(timeout)),
                 timeout_ms,
+                snapshot_expiration_ms,
+                keep_last_snapshots,
                 network_policy: Some(effective_policy.redacted()),
             };
             let (scb_proxy, scb_dialer) = self.build_scb_proxy(dial_policy)?;
@@ -1152,6 +1195,9 @@ impl SandboxProvider for InMemorySandboxProvider {
             if let Some(timeout_ms) = request.timeout_ms {
                 validate_sandbox_timeout(timeout_ms)?;
             }
+            if let Some(KeepLastSnapshotsUpdate::Set(rule)) = request.keep_last_snapshots {
+                rule.validate()?;
+            }
             if let Some(network_policy) = &request.network_policy {
                 validate_network_policy_request(network_policy)?;
             }
@@ -1164,6 +1210,7 @@ impl SandboxProvider for InMemorySandboxProvider {
             };
 
             let updated_routes = request.routes.is_some();
+            let updated_keep_last = request.keep_last_snapshots;
             let info = {
                 let record = state
                     .sandboxes
@@ -1177,12 +1224,30 @@ impl SandboxProvider for InMemorySandboxProvider {
                 if request.timeout_ms.is_some() {
                     check_timeout_update(record, sandbox_id)?;
                 }
+                if (request.snapshot_expiration_ms.is_some()
+                    || request.keep_last_snapshots.is_some())
+                    && !matches!(
+                        record.info.status,
+                        SandboxStatus::Running | SandboxStatus::Stopped
+                    )
+                {
+                    return Err(SandboxError::invalid_request(format!(
+                        "snapshot retention policy cannot be set while {:?}: {sandbox_id}",
+                        record.info.status
+                    )));
+                }
 
                 if let Some(routes) = request.routes {
                     apply_routes(record, routes);
                 }
                 if let Some(timeout_ms) = request.timeout_ms {
                     apply_timeout(record, timeout_ms);
+                }
+                if let Some(snapshot_expiration_ms) = request.snapshot_expiration_ms {
+                    record.info.snapshot_expiration_ms = Some(snapshot_expiration_ms);
+                }
+                if let Some(keep_last_snapshots) = request.keep_last_snapshots {
+                    record.info.keep_last_snapshots = keep_last_snapshots.into_policy();
                 }
                 if let (Some(network_policy), Some(dial_policy)) =
                     (&request.network_policy, next_dial_policy)
@@ -1194,6 +1259,9 @@ impl SandboxProvider for InMemorySandboxProvider {
                 }
                 record.info.clone()
             };
+            if let Some(KeepLastSnapshotsUpdate::Set(rule)) = updated_keep_last {
+                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
+            }
             if updated_routes {
                 let retained_http_ports: BTreeSet<u16> = info
                     .routes
@@ -1352,11 +1420,20 @@ impl SandboxProvider for InMemorySandboxProvider {
         request: CreateSnapshotRequest,
     ) -> ProviderFuture<'_, SnapshotInfo> {
         let result = self.with_state(|state| {
+            let now = self.current_unix_ms();
+            purge_expired_snapshots(&mut state.snapshots, now);
             let record = state
                 .sandboxes
                 .get(&sandbox_id)
                 .ok_or(SandboxError::SandboxNotFound { sandbox_id })?;
             ensure_running(record, sandbox_id)?;
+            let keep_last = record.info.keep_last_snapshots;
+            let sandbox_expiration_ms = record.info.snapshot_expiration_ms;
+            let effective_expiration = effective_snapshot_expiration(
+                request.expiration_ms,
+                keep_last,
+                sandbox_expiration_ms,
+            );
             let snapshot_id = SnapshotId::new();
             let snapshot = SnapshotInfo {
                 id: snapshot_id,
@@ -1364,13 +1441,17 @@ impl SandboxProvider for InMemorySandboxProvider {
                 source_session_id: Some(record.info.current_session_id),
                 source_sandbox_name: record.info.name.clone(),
                 status: SnapshotStatus::Ready,
-                created_at_unix_ms: now_unix_ms(),
+                created_at_unix_ms: now,
+                expires_at_unix_ms: snapshot_expires_at(now, effective_expiration),
                 label: request.label,
                 architecture: Some(record.info.architecture),
                 image: None,
                 default_cwd: None,
             };
             state.snapshots.insert(snapshot_id, snapshot.clone());
+            if let Some(rule) = keep_last {
+                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
+            }
             Ok(snapshot)
         });
         provider_future(result)
@@ -1499,6 +1580,7 @@ impl SandboxProvider for InMemorySandboxProvider {
 
     fn get_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, SnapshotInfo> {
         let result = self.with_state(|state| {
+            purge_expired_snapshots(&mut state.snapshots, self.current_unix_ms());
             state
                 .snapshots
                 .get(&snapshot_id)
@@ -1513,6 +1595,7 @@ impl SandboxProvider for InMemorySandboxProvider {
         request: ListSnapshotsRequest,
     ) -> ProviderFuture<'_, ListSnapshotsResponse> {
         let result = self.with_state(|state| {
+            purge_expired_snapshots(&mut state.snapshots, self.current_unix_ms());
             list_snapshots_page(
                 state.snapshots.values().cloned(),
                 &state.name_index,
@@ -1525,6 +1608,7 @@ impl SandboxProvider for InMemorySandboxProvider {
 
     fn delete_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, ()> {
         let result = self.with_state(|state| {
+            purge_expired_snapshots(&mut state.snapshots, self.current_unix_ms());
             state
                 .snapshots
                 .remove(&snapshot_id)
@@ -1651,6 +1735,24 @@ fn remove_sandbox(state: &mut InMemoryState, sandbox_id: SandboxId) -> Option<Sa
     state.services.remove(&sandbox_id);
     revoke_target_services_in_state(state, sandbox_id, None);
     Some(record.info)
+}
+
+fn purge_expired_snapshots(snapshots: &mut BTreeMap<SnapshotId, SnapshotInfo>, now_unix_ms: u64) {
+    snapshots.retain(|_, snapshot| !snapshot_is_expired(snapshot, now_unix_ms));
+}
+
+fn evict_excess_snapshots(
+    snapshots: &mut BTreeMap<SnapshotId, SnapshotInfo>,
+    sandbox_id: SandboxId,
+    rule: KeepLastSnapshots,
+) {
+    if !rule.delete_evicted {
+        return;
+    }
+    let excess = excess_snapshot_ids(snapshots.values(), sandbox_id, rule.count);
+    for id in excess {
+        snapshots.remove(&id);
+    }
 }
 
 fn ensure_running(record: &SandboxRecord, sandbox_id: SandboxId) -> SandboxResult<()> {
@@ -2293,6 +2395,7 @@ mod tests {
                 sandbox.id,
                 CreateSnapshotRequest {
                     label: Some("before-install".to_string()),
+                    ..CreateSnapshotRequest::default()
                 },
             )
             .await
@@ -2538,6 +2641,7 @@ mod tests {
             source_session_id: None,
             status: SnapshotStatus::Ready,
             created_at_unix_ms: 1,
+            expires_at_unix_ms: None,
             label: None,
             architecture: None,
             image: None,
@@ -2824,6 +2928,7 @@ mod tests {
                         demands: crate::NetworkPolicyDemands::default(),
                         policy: None,
                     }),
+                    ..UpdateSandboxRequest::default()
                 },
             )
             .await
@@ -2863,16 +2968,19 @@ mod tests {
                 routes: Some(vec![http_route("api", 4000)]),
                 timeout_ms: Some(1_000),
                 network_policy: Some(deny_all),
+                ..UpdateSandboxRequest::default()
             },
             UpdateSandboxRequest {
                 routes: Some(vec![http_route("api", 4000)]),
                 timeout_ms: Some(0),
                 network_policy: None,
+                ..UpdateSandboxRequest::default()
             },
             UpdateSandboxRequest {
                 routes: Some(vec![http_route("a", 4000), http_route("b", 4000)]),
                 timeout_ms: Some(1_000),
                 network_policy: None,
+                ..UpdateSandboxRequest::default()
             },
         ];
         for request in rejected {
@@ -2904,6 +3012,7 @@ mod tests {
                         routes: Some(vec![http_route("api", 4000)]),
                         timeout_ms: Some(1_000),
                         network_policy: None,
+                        ..UpdateSandboxRequest::default()
                     },
                 )
                 .await,
@@ -3001,6 +3110,7 @@ mod tests {
             routes: None,
             timeout_ms: Some(1_000),
             network_policy: Some(SetNetworkPolicyRequest::from_policy(bad_policy)),
+            ..UpdateSandboxRequest::default()
         };
         assert!(provider.update_sandbox(created.id, bad_req).await.is_err());
         assert_eq!(provider.get_sandbox(created.id).await.unwrap(), before);

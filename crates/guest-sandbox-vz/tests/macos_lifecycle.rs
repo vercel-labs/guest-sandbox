@@ -340,6 +340,7 @@ echo "DNS_HOST=$(nslookup host.containers.internal 192.168.64.254 2>&1 | grep -E
             sandbox.id,
             CreateSnapshotRequest {
                 label: Some("track4-live-snap".to_string()),
+                ..CreateSnapshotRequest::default()
             },
         )
         .await

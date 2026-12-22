@@ -23,10 +23,11 @@ use crate::runtime::{
     GuestAgentIdentity, ImageResolver, RuntimeComponents, RuntimeConfig,
 };
 use crate::{
-    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, validate_default_env,
-    validate_file_path, validate_host_mount_specs, CommandId, CommandInfo, CommandWait,
-    CreateCommandRequest, CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
-    ExtendSandboxTimeoutRequest, ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec,
+    list_sandboxes_page, list_snapshots_page, normalize_sandbox_identity, snapshot_expires_at,
+    snapshot_is_expired, validate_default_env, validate_file_path, validate_host_mount_specs,
+    CommandId, CommandInfo, CommandWait, CreateCommandRequest, CreateSandboxRequest,
+    CreateSandboxRouteRequest, CreateSnapshotRequest, ExtendSandboxTimeoutRequest,
+    ForkSandboxRequest, GuestSandboxNetworkDiagnostics, HostMountSpec, KeepLastSnapshots,
     ListSandboxesRequest, ListSandboxesResponse, ListSnapshotsRequest, ListSnapshotsResponse,
     NetworkPolicy, ProviderFuture, PtySessionStream, ReadFileRequest, ReadFileResponse,
     SandboxArchitecture, SandboxCapabilities, SandboxError, SandboxFeature, SandboxId, SandboxInfo,
@@ -213,11 +214,27 @@ impl ManagedSandboxProvider {
             records.push(recovered);
         }
         let mut state = self.lock_state()?;
+        let mut expired_snapshot_ids = Vec::new();
         for snapshot in snapshots {
-            state.snapshots.insert(snapshot.id, snapshot);
+            if snapshot_is_expired(&snapshot, now) {
+                expired_snapshot_ids.push(snapshot.id);
+            } else {
+                state.snapshots.insert(snapshot.id, snapshot);
+            }
         }
         for record in records {
             state.insert(record)?;
+        }
+        drop(state);
+        for snapshot_id in expired_snapshot_ids {
+            match self.disk.delete_snapshot(snapshot_id) {
+                Ok(()) | Err(SandboxError::SnapshotNotFound { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "guest-sandbox: failed pruning expired snapshot {snapshot_id} during recovery: {error}"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -254,6 +271,8 @@ impl ManagedSandboxProvider {
                 .timeout_ms
                 .map(|timeout| now.saturating_add(timeout)),
             timeout_ms: request.timeout_ms,
+            snapshot_expiration_ms: request.snapshot_expiration_ms,
+            keep_last_snapshots: request.keep_last_snapshots,
             network_policy: None,
         };
         let (incarnation, op) = self.reserve_sandbox(
@@ -396,6 +415,9 @@ impl ManagedSandboxProvider {
         if let Some(policy) = request.network_policy.as_ref() {
             policy.validate()?;
         }
+        if let Some(rule) = request.keep_last_snapshots {
+            rule.validate()?;
+        }
         validate_default_env(&request.env)?;
 
         // Phase 1: Acquire the source sandbox's op-lock directly so we can acquire the
@@ -465,6 +487,12 @@ impl ManagedSandboxProvider {
         let effective = VmResources::from_request(Some(requested_resources))?;
         let route_requests = request.routes.clone().unwrap_or(source_routes);
         let timeout_ms = request.timeout_ms.or(source_info.timeout_ms);
+        let snapshot_expiration_ms = request
+            .snapshot_expiration_ms
+            .or(source_info.snapshot_expiration_ms);
+        let keep_last_snapshots = request
+            .keep_last_snapshots
+            .or(source_info.keep_last_snapshots);
         let labels = request.labels.clone().unwrap_or(source_info.labels);
 
         let now = self.clock.now_unix_ms();
@@ -490,6 +518,8 @@ impl ManagedSandboxProvider {
             created_at_unix_ms: now,
             expires_at_unix_ms: timeout_ms.map(|timeout| now.saturating_add(timeout)),
             timeout_ms,
+            snapshot_expiration_ms,
+            keep_last_snapshots,
             network_policy: None,
         };
 
@@ -1657,7 +1687,66 @@ impl ManagedSandboxProvider {
         list_sandboxes_page(infos, request)
     }
 
+    /// Remove expired snapshots from in-memory state and delete their disk directories.
+    pub(crate) fn reap_expired_snapshots_sync(&self) -> SandboxResult<Vec<SnapshotId>> {
+        let now = self.clock.now_unix_ms();
+        let expired: Vec<SnapshotId> = {
+            let mut state = self.lock_state()?;
+            let ids: Vec<SnapshotId> = state
+                .snapshots
+                .iter()
+                .filter_map(|(&id, snapshot)| snapshot_is_expired(snapshot, now).then_some(id))
+                .collect();
+            for id in &ids {
+                state.snapshots.remove(id);
+            }
+            ids
+        };
+        for snapshot_id in &expired {
+            match self.disk.delete_snapshot(*snapshot_id) {
+                Ok(()) | Err(SandboxError::SnapshotNotFound { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "guest-sandbox: failed deleting expired snapshot {snapshot_id}: {error}"
+                    );
+                }
+            }
+        }
+        Ok(expired)
+    }
+
+    pub(crate) fn evict_excess_snapshots_sync(
+        &self,
+        sandbox_id: SandboxId,
+        rule: KeepLastSnapshots,
+    ) -> SandboxResult<()> {
+        if !rule.delete_evicted {
+            return Ok(());
+        }
+        let excess = {
+            let mut state = self.lock_state()?;
+            let excess =
+                crate::excess_snapshot_ids(state.snapshots.values(), sandbox_id, rule.count);
+            for id in &excess {
+                state.snapshots.remove(id);
+            }
+            excess
+        };
+        for snapshot_id in excess {
+            match self.disk.delete_snapshot(snapshot_id) {
+                Ok(()) | Err(SandboxError::SnapshotNotFound { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "guest-sandbox: failed deleting evicted snapshot {snapshot_id}: {error}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn get_snapshot_sync(&self, snapshot_id: SnapshotId) -> SandboxResult<SnapshotInfo> {
+        self.reap_expired_snapshots_sync()?;
         self.lock_state()?
             .snapshots
             .get(&snapshot_id)
@@ -1669,6 +1758,7 @@ impl ManagedSandboxProvider {
         &self,
         request: &ListSnapshotsRequest,
     ) -> SandboxResult<ListSnapshotsResponse> {
+        self.reap_expired_snapshots_sync()?;
         let state = self.lock_state()?;
         let snapshots: Vec<SnapshotInfo> = state.snapshots.values().cloned().collect();
         list_snapshots_page(
@@ -1680,6 +1770,7 @@ impl ManagedSandboxProvider {
     }
 
     fn delete_snapshot_sync(&self, snapshot_id: SnapshotId) -> SandboxResult<()> {
+        self.reap_expired_snapshots_sync()?;
         self.disk.delete_snapshot(snapshot_id)?;
         self.lock_state()?.snapshots.remove(&snapshot_id);
         Ok(())
@@ -1950,6 +2041,9 @@ impl ManagedSandboxProvider {
     ) -> SandboxResult<CreateSelection> {
         let _ = VmResources::from_request(request.resources)?;
         validate_default_env(&request.env)?;
+        if let Some(rule) = request.keep_last_snapshots {
+            rule.validate()?;
+        }
         if request.persist_processes && !request.persistent {
             return Err(SandboxError::invalid_request(
                 "persist_processes requires persistent = true",
@@ -2063,6 +2157,7 @@ impl ManagedSandboxProvider {
         requested_runtime: Option<&str>,
         requested_arch: Option<SandboxArchitecture>,
     ) -> SandboxResult<CreateSelection> {
+        self.reap_expired_snapshots_sync()?;
         let runtime = requested_runtime
             .map_or_else(|| self.config.default_runtime.clone(), ToString::to_string);
         if !self.config.supported_runtimes.contains(&runtime) {
@@ -2431,6 +2526,7 @@ impl SandboxProvider for ManagedSandboxProvider {
             provider.with_record_op(sandbox_id, || {
                 let fence = provider.ensure_running_held(sandbox_id)?;
                 let disk = provider.disk_handle(sandbox_id)?;
+                let request_expiration_ms = request.expiration_ms;
                 let mut snapshot = provider
                     .agent
                     .create_snapshot(sandbox_id, request, provider.clock.now_unix_ms())
@@ -2438,6 +2534,15 @@ impl SandboxProvider for ManagedSandboxProvider {
                         provider.fail_sandbox_after_control_error(fence, "guest snapshot", error)
                     })?;
                 let info = provider.info_of(sandbox_id)?;
+                let keep_last = info.keep_last_snapshots;
+                let sandbox_expiration_ms = info.snapshot_expiration_ms;
+                let effective_expiration = crate::effective_snapshot_expiration(
+                    request_expiration_ms,
+                    keep_last,
+                    sandbox_expiration_ms,
+                );
+                snapshot.expires_at_unix_ms =
+                    snapshot_expires_at(snapshot.created_at_unix_ms, effective_expiration);
                 snapshot.source_session_id = Some(info.current_session_id);
                 snapshot.source_sandbox_name = info.name;
                 snapshot.architecture = Some(info.architecture);
@@ -2454,6 +2559,9 @@ impl SandboxProvider for ManagedSandboxProvider {
                     .lock_state()?
                     .snapshots
                     .insert(snapshot.id, snapshot.clone());
+                if let Some(rule) = keep_last {
+                    provider.evict_excess_snapshots_sync(sandbox_id, rule)?;
+                }
                 Ok(snapshot)
             })
         })
@@ -2489,14 +2597,16 @@ impl SandboxProvider for ManagedSandboxProvider {
     }
 
     fn get_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, SnapshotInfo> {
-        provider_future(self.get_snapshot_sync(snapshot_id))
+        let provider = self.clone();
+        blocking_provider_future(move || provider.get_snapshot_sync(snapshot_id))
     }
 
     fn list_snapshots(
         &self,
         request: ListSnapshotsRequest,
     ) -> ProviderFuture<'_, ListSnapshotsResponse> {
-        provider_future(self.list_snapshots_sync(&request))
+        let provider = self.clone();
+        blocking_provider_future(move || provider.list_snapshots_sync(&request))
     }
 
     fn delete_snapshot(&self, snapshot_id: SnapshotId) -> ProviderFuture<'_, ()> {

@@ -125,6 +125,7 @@ async fn unsupported_policy_leaves_routes_and_timeout_unchanged() {
                 routes: Some(vec![route_request("b", 4000)]),
                 timeout_ms: Some(60_000),
                 network_policy: Some(demanding),
+                ..UpdateSandboxRequest::default()
             },
         )
         .await;
@@ -192,6 +193,7 @@ async fn proxy_start_failure_restores_previous_policy() {
                 ]),
                 timeout_ms: Some(60_000),
                 network_policy: Some(policy(NetworkPolicyMode::DenyAll, &[])),
+                ..UpdateSandboxRequest::default()
             },
         )
         .await;
