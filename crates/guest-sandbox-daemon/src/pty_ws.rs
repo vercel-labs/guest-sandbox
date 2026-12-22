@@ -1,7 +1,10 @@
 //! Interactive PTY WebSocket endpoints (`GET /v1/local/sessions/{session_id}/pty`
 //! and backward-compatible `GET /v1/local/sandboxes/{sandbox_id}/pty`).
 
-use crate::{DaemonError, DaemonState};
+use crate::{
+    sandbox_sdk::{ActiveSessionGuard, PinnedSession, SessionTarget},
+    DaemonError, DaemonState,
+};
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
@@ -13,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use guest_sandbox_core::{SandboxError, SandboxId, SandboxStatus, SessionId, StartPtyRequest};
+use guest_sandbox_core::{SandboxError, SandboxStatus, StartPtyRequest};
 use guest_sandbox_protocol::{read_pty_frame, validate_pty_dimensions, write_pty_frame, PtyFrame};
 use serde::Deserialize;
 use serde_json::json;
@@ -103,25 +106,24 @@ async fn upgrade_pty_ws(
         return Err(SandboxError::conflict("daemon is shutting down").into());
     }
 
-    let (sandbox_id, session_id) = if strict_session || target_ref.parse::<SessionId>().is_ok() {
-        crate::sandbox_sdk::resolve_active_sdk_session(&state, target_ref).await?
+    let target = if strict_session {
+        SessionTarget::resolve_pinned(&state, target_ref).await?
     } else {
-        let sandbox_id = crate::sandbox_sdk::resolve_sdk_sandbox_id(&state, target_ref).await?;
-        let sandbox = state.provider.get_sandbox(sandbox_id).await?;
-        (sandbox_id, sandbox.current_session_id)
+        SessionTarget::resolve_alias(&state, target_ref).await?
     };
-    let sandbox = state.provider.get_sandbox(sandbox_id).await?;
-    if sandbox.current_session_id != session_id {
-        return Err(SandboxError::sandbox_stopped(sandbox_id).into());
-    }
+    let sandbox = state.provider.get_sandbox(target.sandbox_id()).await?;
+    let pinned = target.verify_current(&sandbox)?;
     if sandbox.status != SandboxStatus::Running {
+        if target.is_pinned() && sandbox.status == SandboxStatus::Stopped {
+            return Err(SandboxError::sandbox_stopped(pinned.sandbox_id).into());
+        }
         return Err(SandboxError::conflict(format!(
-            "sandbox {sandbox_id} is not running (status: {:?})",
-            sandbox.status
+            "sandbox {} is not running (status: {:?})",
+            pinned.sandbox_id, sandbox.status
         ))
         .into());
     }
-    state.provider.check_pty_ready(sandbox_id).await?;
+    state.provider.check_pty_ready(pinned.sandbox_id).await?;
 
     let Ok(permit) = Arc::clone(&state.pty_sessions).try_acquire_owned() else {
         return Ok((
@@ -138,9 +140,9 @@ async fn upgrade_pty_ws(
             .into_response());
     };
 
-    Ok(ws.max_message_size(128 * 1024).on_upgrade(move |socket| {
-        handle_pty_ws_session(state, sandbox_id, session_id, permit, socket)
-    }))
+    Ok(ws
+        .max_message_size(128 * 1024)
+        .on_upgrade(move |socket| handle_pty_ws_session(state, pinned, permit, socket)))
 }
 
 /// Truncate a WebSocket close reason to at most 123 UTF-8 bytes (RFC 6455 control frame limit).
@@ -179,8 +181,7 @@ async fn send_close_reason(socket: &mut WebSocket, code: u16, reason: &str) {
 #[allow(clippy::too_many_lines)]
 async fn handle_pty_ws_session(
     state: DaemonState,
-    sandbox_id: SandboxId,
-    session_id: SessionId,
+    pinned: PinnedSession,
     _session_permit: OwnedSemaphorePermit,
     mut socket: WebSocket,
 ) {
@@ -270,15 +271,9 @@ async fn handle_pty_ws_session(
             return;
         }
         res = async {
-            let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
-            crate::sandbox_sdk::ensure_active_session(
-                state.provider.as_ref(),
-                sandbox_id,
-                session_id,
-            )
-            .await?;
+            let active = ActiveSessionGuard::acquire_pinned(&state, pinned).await?;
             // Inherit active SCB grant placeholders underneath explicit request env.
-            let grant_env = state.scb.merged_env(session_id).await;
+            let grant_env = state.scb.merged_env(active.session_id()).await;
             for (key, value) in grant_env {
                 start.env.entry(key).or_insert(value);
             }
@@ -291,7 +286,10 @@ async fn handle_pty_ws_session(
                 rows: start.rows,
                 term: start.term,
             };
-            state.provider.open_pty_stream(sandbox_id, request).await
+            state
+                .provider
+                .open_pty_stream(active.sandbox_id(), request)
+                .await
         } => res,
     };
     let pty_stream = match open_result {
