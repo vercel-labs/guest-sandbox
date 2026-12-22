@@ -633,7 +633,7 @@ async fn local_session_grants_and_pty_routes_enforce_strict_fencing_and_keep_san
         1
     );
 
-    // Stop and resume -> rotates to s2.
+    // Stop s1 and verify pinned PTY routes return 410 Gone even before s2 is resumed.
     assert_eq!(
         send(
             &api,
@@ -645,6 +645,30 @@ async fn local_session_grants_and_pty_routes_enforce_strict_fencing_and_keep_san
         .status(),
         StatusCode::OK
     );
+    let ws_base = format!("ws://{addr}");
+    for stopped_pty_path in [
+        format!("/v1/local/sessions/{s1}/pty"),
+        format!("/v1/local/sandboxes/{s1}/pty"),
+    ] {
+        let err = connect_async(ws_request(
+            &format!("{ws_base}{stopped_pty_path}"),
+            TEST_TOKEN,
+        ))
+        .await
+        .unwrap_err();
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(
+                    resp.status(),
+                    WsStatusCode::GONE,
+                    "expected 410 Gone on stopped current session PTY route {stopped_pty_path}"
+                );
+            }
+            other => panic!("expected HTTP 410 Gone for {stopped_pty_path}, got {other:?}"),
+        }
+    }
+
+    // Resume -> rotates to s2.
     let resumed = send(&api, "GET", "/v2/sandboxes/local-fenced?resume=true", None).await;
     assert_eq!(resumed.status(), StatusCode::OK);
     let s2 = json_body(resumed).await["session"]["id"]

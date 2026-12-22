@@ -19,7 +19,7 @@ use guest_sandbox_core::{
     CreateSandboxRequest, CreateSandboxRouteRequest, CreateSnapshotRequest,
     ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, ListSandboxesRequest,
     ListSnapshotsRequest, NetworkPolicy, NetworkPolicyMode, ReadFileRequest, ResolvedSession,
-    RetiredSessionInfo, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo,
+    RetiredSessionInfo, SandboxArchitecture, SandboxError, SandboxId, SandboxInfo, SandboxProvider,
     SandboxResources, SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
     SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SessionId,
     SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
@@ -27,7 +27,8 @@ use guest_sandbox_core::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{collections::BTreeMap, future::Future, io::Read, time::Duration};
+use tokio::sync::OwnedMutexGuard;
 
 pub(crate) const SDK_DEFAULT_CWD: &str = "/vercel/sandbox";
 const SDK_DEFAULT_REGION: &str = "local";
@@ -956,46 +957,53 @@ async fn sdk_create_command(
     if request.attach_stdin {
         return Err(SandboxError::unsupported("command_stdin").into());
     }
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let should_wait = request.wait.unwrap_or(false);
     let include_logs = request.logs;
     let explicit_timeout_ms = request.timeout;
     let mut request = sdk_create_command_request(request);
-    let lifecycle_state = state.clone();
     let command = observe_sdk_provider_result(
         "create_command",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("create command", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                let grant_env = lifecycle_state.scb.merged_env(session_id).await;
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "create command",
+            pinned,
+            move |state, _sandbox| async move {
+                let grant_env = state.scb.merged_env(pinned.session_id).await;
                 for (key, value) in grant_env {
                     request.env.entry(key).or_insert(value);
                 }
-                provider.create_command(sandbox_id, request).await
-            })
-            .await,
+                state
+                    .provider
+                    .create_command(pinned.sandbox_id, request)
+                    .await
+            },
+        )
+        .await,
     )?;
-    let default_cwd = command_response_default_cwd(&state, sandbox_id, &command).await?;
+    let default_cwd = command_response_default_cwd(&state, pinned.sandbox_id, &command).await?;
     if should_wait {
         let command = if command.exit_code.is_some() {
             command
         } else {
             wait_for_sdk_command(
                 &state,
-                sandbox_id,
-                session_id,
+                pinned,
                 command.id,
                 sdk_command_wait_duration(explicit_timeout_ms),
             )
             .await?
         };
-        sdk_command_stream_response(&command, session_id, include_logs, &default_cwd)
+        sdk_command_stream_response(&command, pinned.session_id, include_logs, &default_cwd)
     } else {
         Ok((
             StatusCode::CREATED,
-            Json(sdk_command_response(&command, session_id, &default_cwd)),
+            Json(sdk_command_response(
+                &command,
+                pinned.session_id,
+                &default_cwd,
+            )),
         )
             .into_response())
     }
@@ -1006,45 +1014,45 @@ async fn sdk_get_command(
     Path((session_id, command_id)): Path<(String, String)>,
     Query(query): Query<SdkCommandQuery>,
 ) -> Result<Response, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
     let command = if query.wait {
-        wait_for_sdk_command(
-            &state,
-            sandbox_id,
-            session_id,
-            command_id,
-            sdk_command_wait_duration(None),
-        )
-        .await?
+        wait_for_sdk_command(&state, pinned, command_id, sdk_command_wait_duration(None)).await?
     } else {
         // Command readback refreshes provider command state and health, so it
         // participates in shutdown quiescence even without long polling.
-        let lifecycle_state = state.clone();
         observe_sdk_provider_result(
             "get_command",
-            sandbox_id,
-            state
-                .run_admitted_provider_operation("get command", move |provider| async move {
-                    let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                    ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                    provider
-                        .get_command(sandbox_id, command_id, CommandWait::default())
+            pinned.sandbox_id,
+            run_admitted_pinned_session_operation(
+                &state,
+                "get command",
+                pinned,
+                move |state, _sandbox| async move {
+                    state
+                        .provider
+                        .get_command(pinned.sandbox_id, command_id, CommandWait::default())
                         .await
-                })
-                .await,
+                },
+            )
+            .await,
         )?
     };
-    let default_cwd = command_response_default_cwd(&state, sandbox_id, &command).await?;
+    let default_cwd = command_response_default_cwd(&state, pinned.sandbox_id, &command).await?;
     if query.wait {
         Ok(Json(sdk_command_finished_response(
             &command,
-            session_id,
+            pinned.session_id,
             &default_cwd,
         )?)
         .into_response())
     } else {
-        Ok(Json(sdk_command_response(&command, session_id, &default_cwd)).into_response())
+        Ok(Json(sdk_command_response(
+            &command,
+            pinned.session_id,
+            &default_cwd,
+        ))
+        .into_response())
     }
 }
 
@@ -1053,26 +1061,28 @@ async fn sdk_kill_command(
     Path((session_id, command_id)): Path<(String, String)>,
     Json(request): Json<SdkKillCommandRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
-    let lifecycle_state = state.clone();
     let command = observe_sdk_provider_result(
         "kill_command",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("cancel command", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                provider
-                    .signal_command(sandbox_id, command_id, request.signal.unwrap_or(15))
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "cancel command",
+            pinned,
+            move |state, _sandbox| async move {
+                state
+                    .provider
+                    .signal_command(pinned.sandbox_id, command_id, request.signal.unwrap_or(15))
                     .await
-            })
-            .await,
+            },
+        )
+        .await,
     )?;
-    let default_cwd = command_response_default_cwd(&state, sandbox_id, &command).await?;
+    let default_cwd = command_response_default_cwd(&state, pinned.sandbox_id, &command).await?;
     Ok(Json(sdk_command_response(
         &command,
-        session_id,
+        pinned.session_id,
         &default_cwd,
     )))
 }
@@ -1081,16 +1091,10 @@ async fn sdk_get_command_logs(
     State(state): State<DaemonState>,
     Path((session_id, command_id)): Path<(String, String)>,
 ) -> Result<Response, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let command_id = parse_sdk_command_id(&command_id)?;
-    let command = wait_for_sdk_command(
-        &state,
-        sandbox_id,
-        session_id,
-        command_id,
-        sdk_command_wait_duration(None),
-    )
-    .await?;
+    let command =
+        wait_for_sdk_command(&state, pinned, command_id, sdk_command_wait_duration(None)).await?;
     sdk_logs_response(&command)
 }
 
@@ -1104,22 +1108,22 @@ fn sdk_command_wait_duration(explicit_timeout_ms: Option<u64>) -> Duration {
 
 async fn wait_for_sdk_command(
     state: &DaemonState,
-    sandbox_id: SandboxId,
-    session_id: SessionId,
+    pinned: PinnedSession,
     command_id: CommandId,
     wait: Duration,
 ) -> Result<CommandInfo, DaemonError> {
     let deadline = tokio::time::Instant::now() + wait;
-    let result = poll_command_until_terminal(sandbox_id, command_id, deadline, |command_wait| {
-        state.run_admitted_provider_operation("get command", move |provider| async move {
-            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-            provider
-                .get_command(sandbox_id, command_id, command_wait)
-                .await
+    let result =
+        poll_command_until_terminal(pinned.sandbox_id, command_id, deadline, |command_wait| {
+            state.run_admitted_provider_operation("get command", move |provider| async move {
+                pinned.ensure_active(provider.as_ref()).await?;
+                provider
+                    .get_command(pinned.sandbox_id, command_id, command_wait)
+                    .await
+            })
         })
-    })
-    .await;
-    observe_sdk_provider_result("wait_for_command", sandbox_id, result)
+        .await;
+    observe_sdk_provider_result("wait_for_command", pinned.sandbox_id, result)
 }
 
 async fn sdk_read_file(
@@ -1127,28 +1131,30 @@ async fn sdk_read_file(
     Path(session_id): Path<String>,
     Json(request): Json<SdkReadFileRequest>,
 ) -> Result<Response, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let resolved_cwd = match request.cwd.as_deref() {
         Some(cwd) => Some(cwd.to_string()),
         None if !request.path.starts_with('/') => {
-            Some(resolve_sandbox_default_cwd(&state, sandbox_id).await?)
+            Some(resolve_sandbox_default_cwd(&state, pinned.sandbox_id).await?)
         }
         None => None,
     };
     let path = resolve_sdk_read_path(&request.path, resolved_cwd.as_deref())?;
-    let lifecycle_state = state.clone();
     let response = observe_sdk_provider_result(
         "read_file",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("read file", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                provider
-                    .read_file(sandbox_id, ReadFileRequest { path })
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "read file",
+            pinned,
+            move |state, _sandbox| async move {
+                state
+                    .provider
+                    .read_file(pinned.sandbox_id, ReadFileRequest { path })
                     .await
-            })
-            .await,
+            },
+        )
+        .await,
     )?;
     Ok((
         [(
@@ -1166,21 +1172,22 @@ async fn sdk_write_files(
     headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let cwd = sdk_write_cwd(&headers)?;
     let files = decode_sdk_file_write_body(body, &cwd).await?;
     let request = WriteFilesRequest { files };
-    let lifecycle_state = state.clone();
     observe_sdk_provider_result(
         "write_files",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("write files", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                provider.write_files(sandbox_id, request).await
-            })
-            .await,
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "write files",
+            pinned,
+            move |state, _sandbox| async move {
+                state.provider.write_files(pinned.sandbox_id, request).await
+            },
+        )
+        .await,
     )?;
     Ok(Json(json!({})))
 }
@@ -1190,11 +1197,11 @@ async fn sdk_mkdir(
     Path(session_id): Path<String>,
     Json(request): Json<SdkMkdirRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let resolved_cwd = match request.cwd.as_deref() {
         Some(cwd) => Some(cwd.to_string()),
         None if !request.path.starts_with('/') => {
-            Some(resolve_sandbox_default_cwd(&state, sandbox_id).await?)
+            Some(resolve_sandbox_default_cwd(&state, pinned.sandbox_id).await?)
         }
         None => None,
     };
@@ -1209,29 +1216,26 @@ async fn sdk_mkdir(
         detached: true,
         ..CreateCommandRequest::default()
     };
-    let lifecycle_state = state.clone();
     let command = observe_sdk_provider_result(
         "mkdir",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("mkdir", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                provider.create_command(sandbox_id, command_request).await
-            })
-            .await,
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "mkdir",
+            pinned,
+            move |state, _sandbox| async move {
+                state
+                    .provider
+                    .create_command(pinned.sandbox_id, command_request)
+                    .await
+            },
+        )
+        .await,
     )?;
     let command = if command.exit_code.is_some() {
         command
     } else {
-        wait_for_sdk_command(
-            &state,
-            sandbox_id,
-            session_id,
-            command.id,
-            sdk_command_wait_duration(None),
-        )
-        .await?
+        wait_for_sdk_command(&state, pinned, command.id, sdk_command_wait_duration(None)).await?
     };
     if command.exit_code != Some(0) {
         let stderr = BASE64_STANDARD
@@ -1251,19 +1255,23 @@ async fn sdk_extend_timeout(
     Path(session_id): Path<String>,
     Json(request): Json<SdkExtendTimeoutRequest>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let request = ExtendSandboxTimeoutRequest {
         additional_ms: request.duration,
     };
-    let lifecycle_state = state.clone();
-    let sandbox = state
-        .run_admitted_provider_operation("extend timeout", move |provider| async move {
-            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-            provider.extend_timeout(sandbox_id, request).await?;
-            provider.get_sandbox(sandbox_id).await
-        })
-        .await?;
+    let sandbox = run_admitted_pinned_session_operation(
+        &state,
+        "extend timeout",
+        pinned,
+        move |state, _sandbox| async move {
+            state
+                .provider
+                .extend_timeout(pinned.sandbox_id, request)
+                .await?;
+            state.provider.get_sandbox(pinned.sandbox_id).await
+        },
+    )
+    .await?;
     Ok(Json(
         json!({ "session": sdk_session_value(&sandbox, None) }),
     ))
@@ -1301,25 +1309,29 @@ async fn sdk_create_snapshot(
     Path(session_id): Path<String>,
     body: Body,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let request = read_optional_sdk_json::<SdkCreateSnapshotRequest>(body).await?;
     if request.expiration.is_some_and(|expiration| expiration > 0) {
         return Err(SandboxError::unsupported("snapshot_expiration").into());
     }
     let request = CreateSnapshotRequest { label: None };
-    let lifecycle_state = state.clone();
     let (snapshot, sandbox) = observe_sdk_provider_result(
         "create_snapshot",
-        sandbox_id,
-        state
-            .run_admitted_provider_operation("create snapshot", move |provider| async move {
-                let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-                ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-                let snapshot = provider.create_snapshot(sandbox_id, request).await?;
-                let sandbox = provider.get_sandbox(sandbox_id).await?;
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            &state,
+            "create snapshot",
+            pinned,
+            move |state, _sandbox| async move {
+                let snapshot = state
+                    .provider
+                    .create_snapshot(pinned.sandbox_id, request)
+                    .await?;
+                let sandbox = state.provider.get_sandbox(pinned.sandbox_id).await?;
                 Ok((snapshot, sandbox))
-            })
-            .await,
+            },
+        )
+        .await,
     )?;
     Ok((
         StatusCode::CREATED,
@@ -1336,18 +1348,22 @@ async fn sdk_update_network_policy(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let mut request = sdk_network_policy_request(&request)?;
     request.expires_at_unix_ms = sdk_policy_lease_expiry(&headers)?;
-    let lifecycle_state = state.clone();
-    let sandbox = state
-        .run_admitted_provider_operation("set network policy", move |provider| async move {
-            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-            provider.set_network_policy(sandbox_id, request).await?;
-            provider.get_sandbox(sandbox_id).await
-        })
-        .await?;
+    let sandbox = run_admitted_pinned_session_operation(
+        &state,
+        "set network policy",
+        pinned,
+        move |state, _sandbox| async move {
+            state
+                .provider
+                .set_network_policy(pinned.sandbox_id, request)
+                .await?;
+            state.provider.get_sandbox(pinned.sandbox_id).await
+        },
+    )
+    .await?;
     Ok(Json(json!({
         "session": sdk_session_value(&sandbox, None),
     })))
@@ -1357,11 +1373,13 @@ async fn sdk_get_services(
     State(state): State<DaemonState>,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, DaemonError> {
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
-    let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
-    ensure_active_session(state.provider.as_ref(), sandbox_id, session_id).await?;
-    let bindings = state.provider.get_sandbox_services(sandbox_id).await?;
-    Ok(Json(sdk_services_response(session_id, &bindings)))
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
+    let active = ActiveSessionGuard::acquire_pinned(&state, pinned).await?;
+    let bindings = state
+        .provider
+        .get_sandbox_services(active.sandbox_id())
+        .await?;
+    Ok(Json(sdk_services_response(active.session_id(), &bindings)))
 }
 
 async fn sdk_set_services(
@@ -1407,17 +1425,21 @@ async fn sdk_set_services(
             protocol,
         });
     }
-    let (sandbox_id, session_id) = resolve_active_sdk_session(&state, &session_id).await?;
+    let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let request = SetSandboxServicesRequest { services: specs };
-    let lifecycle_state = state.clone();
-    let bindings = state
-        .run_admitted_provider_operation("set services", move |provider| async move {
-            let _lifecycle = lifecycle_state.sandbox_lifecycle.lock(sandbox_id).await;
-            ensure_active_session(provider.as_ref(), sandbox_id, session_id).await?;
-            provider.set_sandbox_services(sandbox_id, request).await
-        })
-        .await?;
-    Ok(Json(sdk_services_response(session_id, &bindings)).into_response())
+    let bindings = run_admitted_pinned_session_operation(
+        &state,
+        "set services",
+        pinned,
+        move |state, _sandbox| async move {
+            state
+                .provider
+                .set_sandbox_services(pinned.sandbox_id, request)
+                .await
+        },
+    )
+    .await?;
+    Ok(Json(sdk_services_response(pinned.session_id, &bindings)).into_response())
 }
 
 fn sdk_services_response(session_id: SessionId, bindings: &[SandboxServiceBinding]) -> Value {
@@ -2044,27 +2066,193 @@ pub(crate) async fn resolve_sdk_session(
     state.provider.resolve_session(session_id).await
 }
 
-pub(crate) async fn resolve_active_sdk_session(
-    state: &DaemonState,
-    raw_session_id: &str,
-) -> Result<(SandboxId, SessionId), SandboxError> {
-    match resolve_sdk_session(state, raw_session_id).await? {
-        ResolvedSession::Current(sandbox) => Ok((sandbox.id, sandbox.current_session_id)),
-        ResolvedSession::Retired { sandbox, .. } => Err(SandboxError::sandbox_stopped(sandbox.id)),
+/// Active runtime session pinned to its owning sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PinnedSession {
+    pub(crate) sandbox_id: SandboxId,
+    pub(crate) session_id: SessionId,
+}
+
+impl PinnedSession {
+    /// Resolve a `se_...` session reference and require that it is still the sandbox's
+    /// current session (returning `410 sandbox_stopped` if retired).
+    pub(crate) async fn resolve_active(
+        state: &DaemonState,
+        raw_session_id: &str,
+    ) -> Result<Self, SandboxError> {
+        match resolve_sdk_session(state, raw_session_id).await? {
+            ResolvedSession::Current(sandbox) => Ok(Self {
+                sandbox_id: sandbox.id,
+                session_id: sandbox.current_session_id,
+            }),
+            ResolvedSession::Retired { sandbox, .. } => {
+                Err(SandboxError::sandbox_stopped(sandbox.id))
+            }
+        }
+    }
+
+    /// Re-verify under the provider that this pinned session is still the sandbox's
+    /// active session, returning the latest [`SandboxInfo`] or `410 sandbox_stopped`.
+    pub(crate) async fn ensure_active(
+        self,
+        provider: &dyn SandboxProvider,
+    ) -> Result<SandboxInfo, SandboxError> {
+        match provider.resolve_session(self.session_id).await? {
+            ResolvedSession::Current(sandbox) if sandbox.id == self.sandbox_id => Ok(sandbox),
+            ResolvedSession::Current(_) | ResolvedSession::Retired { .. } => {
+                Err(SandboxError::sandbox_stopped(self.sandbox_id))
+            }
+        }
     }
 }
 
-pub(crate) async fn ensure_active_session(
-    provider: &dyn guest_sandbox_core::SandboxProvider,
-    sandbox_id: SandboxId,
-    session_id: SessionId,
-) -> Result<(), SandboxError> {
-    match provider.resolve_session(session_id).await? {
-        ResolvedSession::Current(sandbox) if sandbox.id == sandbox_id => Ok(()),
-        ResolvedSession::Current(_) | ResolvedSession::Retired { .. } => {
-            Err(SandboxError::sandbox_stopped(sandbox_id))
+/// Target for local endpoints that accept either a strict `SessionId` or a legacy
+/// sandbox name/UUID alias pointing at the sandbox's current session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionTarget {
+    /// Targets whatever session is currently active for `sandbox_id`.
+    CurrentByName(SandboxId),
+    /// Strictly pinned to one session; fails with `410 sandbox_stopped` if retired.
+    PinnedSession(PinnedSession),
+}
+
+impl SessionTarget {
+    /// Resolve a strict `SessionId` reference into [`SessionTarget::PinnedSession`].
+    pub(crate) async fn resolve_pinned(
+        state: &DaemonState,
+        raw_session_id: &str,
+    ) -> Result<Self, SandboxError> {
+        Ok(Self::PinnedSession(
+            PinnedSession::resolve_active(state, raw_session_id).await?,
+        ))
+    }
+
+    /// Resolve a `/v1/local/sandboxes/{id}/*` alias target.
+    ///
+    /// A `se_...` session ID resolves with strict pinning; a sandbox UUID or name
+    /// resolves to [`SessionTarget::CurrentByName`].
+    pub(crate) async fn resolve_alias(
+        state: &DaemonState,
+        raw_id: &str,
+    ) -> Result<Self, SandboxError> {
+        if raw_id.parse::<SessionId>().is_ok() {
+            Self::resolve_pinned(state, raw_id).await
+        } else {
+            Ok(Self::CurrentByName(
+                resolve_sdk_sandbox_id(state, raw_id).await?,
+            ))
         }
     }
+
+    #[must_use]
+    pub(crate) const fn sandbox_id(self) -> SandboxId {
+        match self {
+            Self::CurrentByName(sandbox_id) => sandbox_id,
+            Self::PinnedSession(pinned) => pinned.sandbox_id,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_pinned(self) -> bool {
+        matches!(self, Self::PinnedSession(_))
+    }
+
+    /// Verify that `sandbox` still satisfies this target's session fence and return the
+    /// resolved [`PinnedSession`].
+    pub(crate) fn verify_current(
+        self,
+        sandbox: &SandboxInfo,
+    ) -> Result<PinnedSession, SandboxError> {
+        match self {
+            Self::CurrentByName(_) => Ok(PinnedSession {
+                sandbox_id: sandbox.id,
+                session_id: sandbox.current_session_id,
+            }),
+            Self::PinnedSession(pinned) => {
+                if sandbox.id != pinned.sandbox_id
+                    || sandbox.current_session_id != pinned.session_id
+                {
+                    return Err(SandboxError::sandbox_stopped(pinned.sandbox_id));
+                }
+                Ok(pinned)
+            }
+        }
+    }
+}
+
+/// RAII guard holding a sandbox's lifecycle lock after proving its targeted session
+/// is still active.
+pub(crate) struct ActiveSessionGuard {
+    _lifecycle: OwnedMutexGuard<()>,
+    sandbox: SandboxInfo,
+}
+
+impl ActiveSessionGuard {
+    /// Acquire the sandbox lifecycle lock and verify `pinned` is still active.
+    pub(crate) async fn acquire_pinned(
+        state: &DaemonState,
+        pinned: PinnedSession,
+    ) -> Result<Self, SandboxError> {
+        let lifecycle = state.sandbox_lifecycle.lock(pinned.sandbox_id).await;
+        let sandbox = pinned.ensure_active(state.provider.as_ref()).await?;
+        Ok(Self {
+            _lifecycle: lifecycle,
+            sandbox,
+        })
+    }
+
+    /// Wrap an already-held lifecycle lock after verifying `target` against `sandbox`.
+    pub(crate) fn from_locked(
+        lifecycle: OwnedMutexGuard<()>,
+        target: SessionTarget,
+        sandbox: SandboxInfo,
+    ) -> Result<Self, SandboxError> {
+        target.verify_current(&sandbox)?;
+        Ok(Self {
+            _lifecycle: lifecycle,
+            sandbox,
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn sandbox(&self) -> &SandboxInfo {
+        &self.sandbox
+    }
+
+    #[must_use]
+    pub(crate) const fn sandbox_id(&self) -> SandboxId {
+        self.sandbox.id
+    }
+
+    #[must_use]
+    pub(crate) const fn session_id(&self) -> SessionId {
+        self.sandbox.current_session_id
+    }
+}
+
+/// Run an admitted provider operation serialized under the sandbox lifecycle lock after
+/// proving `pinned` is still the sandbox's active session.
+async fn run_admitted_pinned_session_operation<T, F, Fut>(
+    state: &DaemonState,
+    operation: &'static str,
+    pinned: PinnedSession,
+    f: F,
+) -> Result<T, SandboxError>
+where
+    F: FnOnce(DaemonState, SandboxInfo) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, SandboxError>> + Send,
+    T: Send + 'static,
+{
+    let lifecycle_state = state.clone();
+    state
+        .run_admitted_provider_operation(operation, move |_provider| async move {
+            let active = ActiveSessionGuard::acquire_pinned(&lifecycle_state, pinned).await?;
+            let sandbox = active.sandbox().clone();
+            let result = f(lifecycle_state.clone(), sandbox).await;
+            drop(active);
+            result
+        })
+        .await
 }
 
 fn parse_sdk_command_id(value: &str) -> Result<CommandId, SandboxError> {
