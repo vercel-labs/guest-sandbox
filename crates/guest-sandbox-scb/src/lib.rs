@@ -38,7 +38,8 @@ pub mod store;
 pub mod types;
 
 pub use authoring::{
-    mint_placeholder, parse_authoring_grant, parse_authoring_grants, render_guest_artifacts,
+    mint_placeholder, parse_authoring_grant, parse_authoring_grant_with_options,
+    parse_authoring_grants, parse_authoring_grants_with_options, render_guest_artifacts,
     AuthoringBinding, AuthoringGrant, GrantRefreshConfig, GrantRefreshManager, PreparedGrants,
     RefreshReport, RenderedGuestEnv, RenderedGuestFile, ResolvedSecretMaterial, SecretRef,
     SecretResolverRegistry, SecretSource,
@@ -49,12 +50,17 @@ pub use ca::{
 pub use connect::ConnectServer;
 pub use dial::{is_non_public_reserved, DialPolicy, IpCidr, PolicyAwareDialer};
 pub use error::{ErrorBody, ErrorCode, ScbError};
-pub use eval::{evaluate_request, EvalOutcome, ProxyRequest, RequestHeader, UpstreamRewrite};
+pub use eval::{
+    evaluate_request, EvalOutcome, PassthroughRequest, ProxyRequest, RequestHeader, UpstreamRewrite,
+};
 pub use handoff::{
     read_handoff_header, write_handoff_header, HandoffHeader, HANDOFF_HEADER_MAX_BYTES,
     HANDOFF_PROTOCOL_VERSION,
 };
-pub use parse::{parse_resolved_grant, parse_resolved_grants};
+pub use parse::{
+    canonicalize_guest_file_path, parse_resolved_grant, parse_resolved_grant_with_options,
+    parse_resolved_grants, parse_resolved_grants_with_options, AdmissionOptions, GrantSet,
+};
 pub use path::{canonicalize_path, segment_glob_match};
 #[doc(hidden)]
 pub use proxy::TcpUpstreamDialer;
@@ -63,10 +69,14 @@ pub use sources::{
     EnvSecretSource, OnePasswordSecretSource, OpCommandOutput, OpCommandRunner,
     SystemOpCommandRunner, DEFAULT_OP_TIMEOUT,
 };
-pub use store::{redact_known_secrets, Clock, GrantStore, GrantSummary, SystemClock};
+pub use store::{
+    redact_known_secrets, Clock, GrantStore, GrantSummary, StoreDiff, SystemClock,
+    MIN_TOMBSTONE_RETENTION,
+};
 pub use types::{
-    normalize_host, Capability, CredentialDef, Endpoint, EnvTemplate, FileTemplate, GrantMode,
-    Placeholder, Placement, PlacementKind, Profile, ResolvedBinding, ResolvedGrant, ResolvedSecret,
-    Rule, RuleAction, SecretValue, DEFAULT_PLACEHOLDER_PREFIX, HEADER_NAME_MAX_LEN,
-    HEADER_VALUE_MAX_LEN, PLACEHOLDER_MAX_LEN, SPEC_VERSION, SUPPORTED_CAPABILITIES,
+    host_pattern_covers, host_patterns_overlap, is_valid_host_pattern, normalize_host, Capability,
+    CredentialDef, Endpoint, FileTemplate, GrantMode, Placeholder, Placement, PlacementKind,
+    Profile, ResolvedBinding, ResolvedGrant, ResolvedSecret, Rule, RuleAction, SecretValue,
+    DEFAULT_PLACEHOLDER_PREFIX, HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_LEN, PLACEHOLDER_MAX_LEN,
+    SPEC_VERSION, SUPPORTED_CAPABILITIES,
 };

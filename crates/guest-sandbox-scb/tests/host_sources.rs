@@ -384,7 +384,7 @@ fn authoring_grant_parser_handles_inline_ref_and_inject_conflicts() {
         json!({
             "spec_version": "0.1",
             "grant_id": "inj-a",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "inject",
             "profile": {
                 "spec_version": "0.1",
@@ -397,7 +397,7 @@ fn authoring_grant_parser_handles_inline_ref_and_inject_conflicts() {
         json!({
             "spec_version": "0.1",
             "grant_id": "inj-b",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "inject",
             "profile": {
                 "spec_version": "0.1",
@@ -417,8 +417,8 @@ fn authoring_grant_parser_handles_inline_ref_and_inject_conflicts() {
         "spec_version": "0.1",
         "grant_id": "gr-ref-1",
         "mode": "placeholder",
-        "expires_at": null,
-        "x_custom_meta": "ok",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "x-custom-meta": "ok",
         "profile": {
             "spec_version": "0.1",
             "id": "api",
@@ -531,12 +531,12 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
     registry.register(Arc::new(OnePasswordSecretSource::with_runner(op_runner)));
     let manager = GrantRefreshManager::new(proxy.clone(), Arc::new(registry));
 
-    // Cross-grant credential env collision must fail with GrantConflict.
-    let colliding = parse_authoring_grants(&[
+    // Cross-grant credential env collision must fail with GrantConflict at admission.
+    let colliding_err = parse_authoring_grants(&[
         json!({
             "spec_version": "0.1",
             "grant_id": "g-env-1",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -553,7 +553,7 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
         json!({
             "spec_version": "0.1",
             "grant_id": "g-env-2",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -568,17 +568,14 @@ async fn prepare_and_commit_and_env_conflict_and_unrevoked_guard() {
             "bindings": { "t": { "secret": { "kind": "inline", "value": "v2" } } }
         }),
     ])
-    .unwrap();
-    assert_eq!(
-        manager.prepare_grants(colliding).await.unwrap_err().code,
-        ErrorCode::GrantConflict
-    );
+    .unwrap_err();
+    assert_eq!(colliding_err.code, ErrorCode::GrantConflict);
 
     // Two-phase prepare -> commit + stale revoke_generation race protection.
     let valid = parse_authoring_grants(&[json!({
         "spec_version": "0.1",
         "grant_id": "g-two-phase",
-        "expires_at": null,
+        "expires_at": "2099-01-01T00:00:00Z",
         "mode": "placeholder",
         "profile": {
             "spec_version": "0.1",
@@ -746,7 +743,7 @@ async fn external_narrowing_through_proxy_is_not_overwritten_by_background_refre
             json!({
                 "spec_version": "0.1",
                 "grant_id": "gr-ext",
-                "expires_at": null,
+                "expires_at": "2099-01-01T00:00:00Z",
                 "mode": "placeholder",
                 "profile": {
                     "spec_version": "0.1",

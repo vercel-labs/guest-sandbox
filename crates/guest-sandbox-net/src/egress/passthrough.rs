@@ -221,7 +221,7 @@ where
                     let _ = write_scb_error_response(&mut guest, scb_proxy, &refused).await;
                     return Ok(());
                 }
-                Ok(EvalOutcome::Passthrough) => {
+                Ok(EvalOutcome::Passthrough(_)) => {
                     return passthrough_http_direct(proxy, guest, req, plan).await;
                 }
             }
@@ -1237,7 +1237,7 @@ mod tests {
             .set_grants_json(&[serde_json::json!({
                 "spec_version": "0.1",
                 "grant_id": "g-plain",
-                "expires_at": null,
+                "expires_at": "2099-01-01T00:00:00Z",
                 "mode": "inject",
                 "profile": {
                     "spec_version": "0.1",

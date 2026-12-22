@@ -748,7 +748,7 @@ async fn in_process_smoltcp_daemon_scb_substitution_and_revocation_e2e() {
         Some(json!([{
             "spec_version": "0.1",
             "grant_id": "gr-smoltcp-e2e",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",

@@ -92,14 +92,14 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// JSON-serializable HTTP error payload emitted by the proxy on rejection.
+/// JSON-serializable HTTP error payload emitted by the proxy on rejection (SCB §8.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// Machine-readable SCB error code.
-    pub error_code: ErrorCode,
+    /// Machine-readable SCB error code (`"error": "scb_..."`).
+    pub error: ErrorCode,
     /// Human-readable, secret-redacted diagnostic message.
     pub message: String,
-    /// Missing capabilities when `error_code` is [`ErrorCode::Unsupported`].
+    /// Missing capabilities when `error` is [`ErrorCode::Unsupported`].
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub missing_capabilities: Vec<String>,
 }
@@ -140,7 +140,7 @@ impl ScbError {
     #[must_use]
     pub fn to_body(&self) -> ErrorBody {
         ErrorBody {
-            error_code: self.code,
+            error: self.code,
             message: self.message.clone(),
             missing_capabilities: self.missing_capabilities.clone(),
         }

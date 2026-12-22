@@ -15,9 +15,9 @@ const MAX_GRANTS_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 use clap::{Args, Parser, Subcommand};
 use guest_sandbox_scb::{
-    parse_authoring_grants, render_guest_artifacts, CertAuthority, ConnectServer, DialPolicy,
-    EnvSecretSource, GrantRefreshManager, GrantStore, GrantSummary, OnePasswordSecretSource,
-    PolicyAwareDialer, ScbProxy, SecretResolverRegistry,
+    parse_authoring_grants_with_options, render_guest_artifacts, AdmissionOptions, CertAuthority,
+    ConnectServer, DialPolicy, EnvSecretSource, GrantRefreshManager, GrantStore, GrantSummary,
+    OnePasswordSecretSource, PolicyAwareDialer, ScbProxy, SecretResolverRegistry,
 };
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::CertificateDer;
@@ -48,6 +48,7 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServeArgs {
     /// TCP socket address to bind (for example `127.0.0.1:0` or `127.0.0.1:8080`).
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -73,6 +74,10 @@ struct ServeArgs {
     /// Intercept all `CONNECT` tunnels even for hosts/ports without an active grant.
     #[arg(long)]
     inspect_all: bool,
+
+    /// Allow grants with `"expires_at": null` (non-expiring grants; rejected by default per SCB §4.1).
+    #[arg(long)]
+    allow_non_expiring: bool,
 
     /// Additional PEM CA bundle file(s) trusted when dialing upstream TLS servers.
     #[arg(long = "upstream-ca", value_name = "PATH")]
@@ -119,7 +124,10 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         ));
     }
 
-    let authoring_grants = load_and_parse_authoring_grants(&args.grants)?;
+    let admission_options = AdmissionOptions {
+        allow_non_expiring: args.allow_non_expiring,
+    };
+    let authoring_grants = load_and_parse_authoring_grants(&args.grants, admission_options)?;
 
     let ca = Arc::new(CertAuthority::generate().map_err(|err| err.to_string())?);
     write_public_ca_pem(&args.ca_out, ca.ca_cert_pem())?;
@@ -135,7 +143,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     registry.register(Arc::new(EnvSecretSource::new()));
     registry.register(Arc::new(OnePasswordSecretSource::new()));
 
-    let store = GrantStore::new();
+    let store = GrantStore::new().with_admission_options(admission_options);
     let proxy = ScbProxy::new(store.clone(), ca, dialer);
     let refresh_manager = GrantRefreshManager::new(proxy.clone(), Arc::new(registry));
     let merged_env = {
@@ -179,9 +187,11 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
 fn load_and_parse_authoring_grants(
     path: &Path,
+    options: AdmissionOptions,
 ) -> Result<Vec<guest_sandbox_scb::AuthoringGrant>, String> {
     let mut raw_grants = load_grants_json(path)?;
-    let parsed = parse_authoring_grants(&raw_grants).map_err(|err| err.to_string());
+    let parsed =
+        parse_authoring_grants_with_options(&raw_grants, options).map_err(|err| err.to_string());
     for val in &mut raw_grants {
         scrub_json_value(val);
     }

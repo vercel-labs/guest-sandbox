@@ -93,7 +93,7 @@ fn sample_grant(
         Some(path) => json!([{
             "path": path,
             "content": format!("machine {host}\npassword {{{{placeholder}}}}\n"),
-            "mode": "0600"
+            "mode": 384
         }]),
         None => json!([]),
     };
@@ -1548,7 +1548,7 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
         {
             "spec_version": "0.1",
             "grant_id": "gr-env",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -1573,7 +1573,7 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
         {
             "spec_version": "0.1",
             "grant_id": "gr-op",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -1584,7 +1584,7 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
                     "files": [{
                         "path": "/root/.op-token",
                         "content": "token={{placeholder}}\n",
-                        "mode": "0600"
+                        "mode": 384
                     }],
                     "placements": [{ "kind": "authorization", "scheme": "bearer" }]
                 }],
@@ -1603,7 +1603,7 @@ async fn authoring_grants_resolve_env_op_inline_mint_placeholders_and_refresh_ke
         {
             "spec_version": "0.1",
             "grant_id": "gr-inline",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",

@@ -103,7 +103,7 @@ fn run_lifecycle_contract(mgr: &dyn NetworkManager, runtime_dir: &std::path::Pat
         .set_grants_json(&[json!({
             "spec_version": "0.1",
             "grant_id": "g-contract-1",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",

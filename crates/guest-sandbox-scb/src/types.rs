@@ -204,15 +204,6 @@ pub struct Placement {
     pub region: Option<String>,
 }
 
-/// Guest environment template declared on a credential definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvTemplate {
-    /// Environment variable name.
-    pub name: String,
-    /// Optional value template (`{{placeholder}}`).
-    pub template: Option<String>,
-}
-
 /// Guest file template declared on a credential definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTemplate {
@@ -220,8 +211,8 @@ pub struct FileTemplate {
     pub path: String,
     /// File template content referencing `{{placeholder}}` or env vars.
     pub content: String,
-    /// Optional POSIX octal mode string (e.g. `"0600"`).
-    pub mode: Option<String>,
+    /// Optional POSIX integer mode (`0..=511`, e.g. `384` for `0o600`).
+    pub mode: Option<u16>,
 }
 
 /// Logical credential slot declared in a [`Profile`].
@@ -231,12 +222,12 @@ pub struct CredentialDef {
     pub id: String,
     /// Whether this credential must be bound on every grant (SCB §4.2.2; defaults to `true`).
     pub required: bool,
-    /// Optional custom placeholder prefix overriding profile default.
+    /// Optional custom placeholder prefix overriding [`DEFAULT_PLACEHOLDER_PREFIX`].
     pub placeholder_prefix: Option<String>,
     /// Declared HTTP/URL/SigV4 placements.
     pub placements: Vec<Placement>,
-    /// Optional environment variable mappings rendered on the host.
-    pub env: Vec<EnvTemplate>,
+    /// Optional POSIX environment variable names rendered on the host (SCB §4.2.2).
+    pub env: Vec<String>,
     /// Optional guest file templates rendered on the host.
     pub files: Vec<FileTemplate>,
 }
@@ -294,7 +285,9 @@ impl Endpoint {
     }
 }
 
-fn host_patterns_overlap(a: &str, b: &str) -> bool {
+/// Returns whether two host patterns can both match some common hostname.
+#[must_use]
+pub fn host_patterns_overlap(a: &str, b: &str) -> bool {
     if a == b || host_pattern_matches(a, b) || host_pattern_matches(b, a) {
         return true;
     }
@@ -302,6 +295,76 @@ fn host_patterns_overlap(a: &str, b: &str) -> bool {
         return sa == sb || sa.ends_with(&format!(".{sb}")) || sb.ends_with(&format!(".{sa}"));
     }
     false
+}
+
+/// Returns whether every host matched by `inner` is also matched by `outer`.
+#[must_use]
+pub fn host_pattern_covers(outer: &str, inner: &str) -> bool {
+    if outer == inner {
+        return true;
+    }
+    if let Some(outer_suffix) = outer.strip_prefix("*.") {
+        if let Some(inner_suffix) = inner.strip_prefix("*.") {
+            return inner_suffix == outer_suffix
+                || inner_suffix.ends_with(&format!(".{outer_suffix}"));
+        }
+        return host_pattern_matches(outer, inner);
+    }
+    false
+}
+
+/// Validates a strict SCB v0.1 `endpoint.host` pattern (§4.2.3).
+///
+/// Rejects uppercase characters, trailing or leading dots, whitespace/control bytes,
+/// colons, invalid wildcard positions, single-label wildcards (`*.com`), and numeric-TLD
+/// wildcards (`*.1.2.3`).
+#[must_use]
+pub fn is_valid_host_pattern(pattern: &str) -> bool {
+    if pattern.is_empty()
+        || pattern.len() > 253
+        || pattern.contains(':')
+        || pattern.starts_with('.')
+        || pattern.ends_with('.')
+        || pattern.bytes().any(|b| {
+            b.is_ascii_uppercase() || b.is_ascii_whitespace() || !(0x20..0x7f).contains(&b)
+        })
+    {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.contains('*') || suffix.is_empty() {
+            return false;
+        }
+        let labels: Vec<&str> = suffix.split('.').collect();
+        if labels.len() < 2 {
+            return false;
+        }
+        if !labels.iter().all(|l| is_strict_lowercase_dns_label(l)) {
+            return false;
+        }
+        let last = labels[labels.len() - 1];
+        if last.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        return true;
+    }
+    if pattern.contains('*') {
+        return false;
+    }
+    pattern.split('.').all(is_strict_lowercase_dns_label)
+}
+
+fn is_strict_lowercase_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// Checks whether `pattern` (exact host or wildcard `*.domain`) matches `host` per SCB §6.2.
@@ -331,10 +394,6 @@ pub struct Profile {
     pub spec_version: String,
     /// Profile identifier.
     pub id: String,
-    /// Optional custom placeholder prefix (defaults to [`DEFAULT_PLACEHOLDER_PREFIX`]).
-    pub placeholder_prefix: Option<String>,
-    /// Optional capabilities explicitly declared by the profile.
-    pub required_capabilities: Vec<Capability>,
     /// Logical credentials declared by the profile.
     pub credentials: Vec<CredentialDef>,
     /// Destination endpoints bound to this profile.

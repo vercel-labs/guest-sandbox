@@ -984,7 +984,7 @@ async fn spontaneous_vm_crash_revokes_scb_grants_and_halts_refresh_without_stop_
         Some(json!([{
             "spec_version": "0.1",
             "grant_id": "gr-crash-op",
-            "expires_at": null,
+            "expires_at": "2099-01-01T00:00:00Z",
             "mode": "placeholder",
             "profile": {
                 "spec_version": "0.1",
@@ -1174,7 +1174,7 @@ async fn crash_during_grant_secret_resolution_does_not_reinstall_grants() {
             Some(json!([{
                 "spec_version": "0.1",
                 "grant_id": "gr-race",
-                "expires_at": null,
+                "expires_at": "2099-01-01T00:00:00Z",
                 "mode": "placeholder",
                 "profile": {
                     "spec_version": "0.1",

@@ -44,7 +44,8 @@ pub fn canonicalize_path(raw_target: &str) -> Result<String, ScbError> {
         }
     }
 
-    // Validate percent-escapes and reject encoded '/', '\', and NUL before segment splitting.
+    // Validate percent-escapes and reject encoded '/', '\', '?', '#', and control bytes before
+    // segment splitting (SCB §6.3).
     let bytes = raw_path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -61,10 +62,10 @@ pub fn canonicalize_path(raw_target: &str) -> Result<String, ScbError> {
                     "invalid hex digit in percent escape",
                 )
             })?;
-            if matches!(decoded, b'/' | b'\\' | 0) {
+            if matches!(decoded, b'/' | b'\\' | b'?' | b'#' | 0x7f) || decoded < 0x20 {
                 return Err(ScbError::new(
                     ErrorCode::MalformedPath,
-                    "percent-encoded slash, backslash, or NUL is forbidden in path",
+                    "percent-encoded slash, backslash, query/fragment delimiter, or control byte is forbidden in path",
                 ));
             }
             i += 3;
@@ -81,6 +82,12 @@ pub fn canonicalize_path(raw_target: &str) -> Result<String, ScbError> {
 
     for raw_seg in raw_path[1..].split('/').filter(|seg| !seg.is_empty()) {
         let decoded_seg = decode_unreserved_segment(raw_seg)?;
+        if is_matrix_dot_segment(&decoded_seg) {
+            return Err(ScbError::new(
+                ErrorCode::MalformedPath,
+                "matrix path-parameter dot segment is forbidden in path",
+            ));
+        }
         match decoded_seg.as_str() {
             "." => {
                 last_was_dot_action = true;
@@ -117,6 +124,16 @@ pub fn canonicalize_path(raw_target: &str) -> Result<String, ScbError> {
         out.push('/');
     }
     Ok(out)
+}
+
+fn is_matrix_dot_segment(decoded_seg: &str) -> bool {
+    if let Some((base, _)) = decoded_seg.split_once(';') {
+        if matches!(base, "." | "..") {
+            return true;
+        }
+    }
+    let lower = decoded_seg.to_ascii_lowercase();
+    lower.starts_with(".%3b") || lower.starts_with("..%3b")
 }
 
 /// Decodes RFC 3986 unreserved percent-encodings (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
@@ -306,6 +323,15 @@ mod tests {
             "/v1/ok%5Cadmin",
             "/v1/ok\\admin",
             "/v1/ok%00admin",
+            "/v1/ok%3fadmin=1",
+            "/v1/ok%3Fadmin=1",
+            "/v1/ok%23frag",
+            "/v1/ok%0aheader",
+            "/v1/ok%7fdel",
+            "/v1/ok/..;foo=bar/admin",
+            "/v1/ok/.;foo=bar/admin",
+            "/v1/ok/%2e%2e;foo=bar/admin",
+            "/v1/ok/%2e%2e%3bfoo=bar/admin",
             "/v1/%2",
             "/v1/public#../../admin",
             "/v1/caf\u{00e9}",
