@@ -478,7 +478,7 @@ impl ManagedSandboxProvider {
             }
         };
         if let Some(KeepLastSnapshotsUpdate::Set(rule)) = keep_last_snapshots {
-            self.evict_excess_snapshots_sync(sandbox_id, rule, info.snapshot_expiration_ms)?;
+            self.evict_excess_snapshots_sync(sandbox_id, rule)?;
         }
         if !removed.is_empty() {
             let removed_ports: BTreeSet<u16> =

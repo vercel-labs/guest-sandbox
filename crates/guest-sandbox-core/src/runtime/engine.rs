@@ -1719,49 +1719,20 @@ impl ManagedSandboxProvider {
         &self,
         sandbox_id: SandboxId,
         rule: KeepLastSnapshots,
-        sandbox_expiration_ms: Option<u64>,
     ) -> SandboxResult<()> {
-        let now = self.clock.now_unix_ms();
-        let (to_delete, to_update): (Vec<SnapshotId>, Vec<SnapshotInfo>) = {
+        if !rule.delete_evicted {
+            return Ok(());
+        }
+        let excess = {
             let mut state = self.lock_state()?;
             let excess =
                 crate::excess_snapshot_ids(state.snapshots.values(), sandbox_id, rule.count);
-            if rule.delete_evicted {
-                for id in &excess {
-                    state.snapshots.remove(id);
-                }
-                (excess, Vec::new())
-            } else if rule.expiration.is_some() {
-                let mut delete = Vec::new();
-                let mut update = Vec::new();
-                for id in excess {
-                    if let Some(snapshot) = state.snapshots.get_mut(&id) {
-                        snapshot.expires_at_unix_ms =
-                            snapshot_expires_at(snapshot.created_at_unix_ms, sandbox_expiration_ms);
-                        if snapshot_is_expired(snapshot, now) {
-                            delete.push(id);
-                        } else {
-                            update.push(snapshot.clone());
-                        }
-                    }
-                }
-                for id in &delete {
-                    state.snapshots.remove(id);
-                }
-                (delete, update)
-            } else {
-                (Vec::new(), Vec::new())
+            for id in &excess {
+                state.snapshots.remove(id);
             }
+            excess
         };
-        for snapshot in to_update {
-            if let Err(error) = self.disk.save_snapshot_record(&snapshot) {
-                eprintln!(
-                    "guest-sandbox: failed updating evicted snapshot {} expiry: {error}",
-                    snapshot.id
-                );
-            }
-        }
-        for snapshot_id in to_delete {
+        for snapshot_id in excess {
             match self.disk.delete_snapshot(snapshot_id) {
                 Ok(()) | Err(SandboxError::SnapshotNotFound { .. }) => {}
                 Err(error) => {
@@ -2589,11 +2560,7 @@ impl SandboxProvider for ManagedSandboxProvider {
                     .snapshots
                     .insert(snapshot.id, snapshot.clone());
                 if let Some(rule) = keep_last {
-                    provider.evict_excess_snapshots_sync(
-                        sandbox_id,
-                        rule,
-                        sandbox_expiration_ms,
-                    )?;
+                    provider.evict_excess_snapshots_sync(sandbox_id, rule)?;
                 }
                 Ok(snapshot)
             })

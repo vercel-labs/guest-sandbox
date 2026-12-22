@@ -2048,7 +2048,8 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
         StatusCode::NOT_FOUND
     );
 
-    // Switching deleteEvicted to false keeps evicted snapshots under default snapshotExpiration (5_000).
+    // Switching deleteEvicted to false preserves evicted snapshots with their existing expiration
+    // even if the clock has already passed created_at + sandbox.snapshotExpiration (21_000 + 5_000).
     let patched_non_delete = json_body(
         send(
             &app,
@@ -2066,7 +2067,7 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
         json!({ "count": 1, "expiration": 60_000, "deleteEvicted": false })
     );
 
-    clock.set(22_000);
+    clock.set(30_000);
     let resumed2 = json_body(
         send(
             &app,
@@ -2089,9 +2090,9 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
     )
     .await;
     let snap3_id = snap3["snapshot"]["id"].as_str().unwrap().to_string();
-    assert_eq!(snap3["snapshot"]["expiresAt"], json!(82_000));
+    assert_eq!(snap3["snapshot"]["expiresAt"], json!(90_000));
 
-    // snap2 was evicted with deleteEvicted=false: still exists, reverted to default 21_000 + 5_000 = 26_000.
+    // snap2 was evicted with deleteEvicted=false: not deleted and retains its promised expiresAt (81_000).
     let snap2_after = json_body(
         send(
             &app,
@@ -2102,7 +2103,7 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
         .await,
     )
     .await;
-    assert_eq!(snap2_after["snapshot"]["expiresAt"], json!(26_000));
+    assert_eq!(snap2_after["snapshot"]["expiresAt"], json!(81_000));
 
     // PATCH with keepLastSnapshots: null clears the policy completely.
     let cleared = json_body(
@@ -2118,7 +2119,7 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
     assert!(cleared["sandbox"].get("keepLastSnapshots").is_none());
 
     // Subsequent snapshot after clearing uses sandbox snapshotExpiration (5_000) and does not evict snap3.
-    clock.set(23_000);
+    clock.set(31_000);
     let resumed3 = json_body(
         send(
             &app,
@@ -2140,7 +2141,7 @@ async fn keep_last_snapshots_defaults_delete_evicted_honors_expiration_and_clear
         .await,
     )
     .await;
-    assert_eq!(snap4["snapshot"]["expiresAt"], json!(28_000));
+    assert_eq!(snap4["snapshot"]["expiresAt"], json!(36_000));
     assert_eq!(
         send(
             &app,

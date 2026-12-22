@@ -466,11 +466,6 @@ pub trait DiskManager: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Persist updated metadata for an existing snapshot on disk.
-    fn save_snapshot_record(&self, _info: &SnapshotInfo) -> SandboxResult<()> {
-        Ok(())
-    }
-
     /// Delete a persisted snapshot directory.
     fn delete_snapshot(&self, _snapshot_id: SnapshotId) -> SandboxResult<()> {
         Err(records_unsupported())
@@ -830,17 +825,6 @@ impl DiskManager for FilesystemDiskManager {
             }
         }
         Ok(snapshots)
-    }
-
-    fn save_snapshot_record(&self, info: &SnapshotInfo) -> SandboxResult<()> {
-        self.ready()?;
-        let dir = self.snapshot_dir(info.id)?;
-        if !dir.as_path().is_dir() {
-            return Err(SandboxError::SnapshotNotFound {
-                snapshot_id: info.id,
-            });
-        }
-        write_json_atomic(&dir.as_path().join(SNAPSHOT_RECORD_FILE), info)
     }
 
     fn delete_snapshot(&self, snapshot_id: SnapshotId) -> SandboxResult<()> {

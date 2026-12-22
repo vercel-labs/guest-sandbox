@@ -1260,14 +1260,7 @@ impl SandboxProvider for InMemorySandboxProvider {
                 record.info.clone()
             };
             if let Some(KeepLastSnapshotsUpdate::Set(rule)) = updated_keep_last {
-                let now = self.current_unix_ms();
-                evict_excess_snapshots(
-                    &mut state.snapshots,
-                    sandbox_id,
-                    rule,
-                    info.snapshot_expiration_ms,
-                    now,
-                );
+                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
             }
             if updated_routes {
                 let retained_http_ports: BTreeSet<u16> = info
@@ -1457,13 +1450,7 @@ impl SandboxProvider for InMemorySandboxProvider {
             };
             state.snapshots.insert(snapshot_id, snapshot.clone());
             if let Some(rule) = keep_last {
-                evict_excess_snapshots(
-                    &mut state.snapshots,
-                    sandbox_id,
-                    rule,
-                    sandbox_expiration_ms,
-                    now,
-                );
+                evict_excess_snapshots(&mut state.snapshots, sandbox_id, rule);
             }
             Ok(snapshot)
         });
@@ -1758,27 +1745,13 @@ fn evict_excess_snapshots(
     snapshots: &mut BTreeMap<SnapshotId, SnapshotInfo>,
     sandbox_id: SandboxId,
     rule: KeepLastSnapshots,
-    sandbox_expiration_ms: Option<u64>,
-    now_unix_ms: u64,
 ) {
+    if !rule.delete_evicted {
+        return;
+    }
     let excess = excess_snapshot_ids(snapshots.values(), sandbox_id, rule.count);
-    if rule.delete_evicted {
-        for id in excess {
-            snapshots.remove(&id);
-        }
-    } else if rule.expiration.is_some() {
-        for id in excess {
-            let expired = if let Some(snapshot) = snapshots.get_mut(&id) {
-                snapshot.expires_at_unix_ms =
-                    snapshot_expires_at(snapshot.created_at_unix_ms, sandbox_expiration_ms);
-                snapshot_is_expired(snapshot, now_unix_ms)
-            } else {
-                false
-            };
-            if expired {
-                snapshots.remove(&id);
-            }
-        }
+    for id in excess {
+        snapshots.remove(&id);
     }
 }
 
