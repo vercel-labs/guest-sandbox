@@ -653,6 +653,31 @@ test("createLocalScbBinder enforces L7 rule non-widening, replaceGrants tombston
       daemon.sessionGrants.get("se_race_2")?.map((g) => g.grant_id),
       ["gr-linear"],
     );
+
+    // 4. Failed unbindSession preserves tracked grants so a subsequent refreshGrant does not drop siblings.
+    const unbindSessionKey = { sessionId: "se_unbind_err" };
+    assert.deepEqual(await binder.replaceGrants(unbindSessionKey, [gh, lin]), {
+      ok: true,
+    });
+    daemon.forcedPutStatus = {
+      status: 500,
+      code: "internal_error",
+      message: "transient daemon failure",
+    };
+    await assert.rejects(() => binder.unbindSession(unbindSessionKey));
+    daemon.forcedPutStatus = undefined;
+
+    assert.deepEqual(
+      await binder.refreshGrant(
+        unbindSessionKey,
+        makeLinearGrant({ secretValue: "lin_after_failed_unbind" }),
+      ),
+      { ok: true },
+    );
+    assert.deepEqual(
+      daemon.sessionGrants.get("se_unbind_err")?.map((g) => g.grant_id),
+      ["gr-github", "gr-linear"],
+    );
   } finally {
     await daemon.close();
   }

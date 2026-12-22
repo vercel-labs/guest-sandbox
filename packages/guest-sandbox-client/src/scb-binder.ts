@@ -1144,7 +1144,6 @@ export function createLocalScbBinder(
       }
 
       return withSessionLock(resolved.sessionId, async () => {
-        const hadTracked = sessions.delete(resolved.sessionId);
         let hadRemoteGrants = false;
 
         try {
@@ -1161,11 +1160,12 @@ export function createLocalScbBinder(
             error instanceof DaemonApiError &&
             (error.status === 404 || error.status === 410)
           ) {
-            return hadTracked;
+            return sessions.delete(resolved.sessionId);
           }
           throw error;
         }
 
+        const hadTracked = sessions.delete(resolved.sessionId);
         return hadTracked || hadRemoteGrants;
       });
     },
