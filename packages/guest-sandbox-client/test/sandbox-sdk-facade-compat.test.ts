@@ -5,16 +5,17 @@ import path from "node:path";
 import { test } from "node:test";
 import { Sandbox, Snapshot } from "@vercel/sandbox";
 import {
+  createLocalScbBinder,
+  getCapabilities,
+  localSandboxOptions,
+  sessionGrants,
+  sessionServices,
+  type ScbGrant,
+} from "../src/index.ts";
+import {
   daemonCompatSkipReason,
   startDaemonWithFreePorts,
-} from "./helpers/daemon.mjs";
-
-// @vercel/sandbox@5.4.1 still requires placeholder teamId/projectId alongside
-// token on custom baseUrl endpoints (until upstream makes them optional).
-const SDK_PLACEHOLDER_SCOPE = {
-  teamId: "team_sandbox_api_override",
-  projectId: "prj_sandbox_api_override",
-};
+} from "./helpers/daemon.ts";
 
 const VERCEL_ENV_KEYS = [
   "VERCEL_SANDBOX_API_URL",
@@ -23,10 +24,10 @@ const VERCEL_ENV_KEYS = [
   "VERCEL_TEAM_ID",
   "VERCEL_ORG_ID",
   "VERCEL_PROJECT_ID",
-];
+] as const;
 
-function snapshotVercelEnv() {
-  const saved = new Map();
+function snapshotVercelEnv(): () => void {
+  const saved = new Map<string, string | undefined>();
   for (const key of VERCEL_ENV_KEYS) {
     saved.set(key, process.env[key]);
   }
@@ -42,7 +43,7 @@ function snapshotVercelEnv() {
 }
 
 test(
-  "real @vercel/sandbox 5.4.x client drives the daemon /v3 and /v2 sandboxes API via native baseUrl",
+  "localSandboxOptions() + official @vercel/sandbox 5.4.x + local extension helpers drive the daemon",
   {
     timeout: 90_000,
     skip: await daemonCompatSkipReason("GUEST_SANDBOX_RUN_SDK_FACADE_COMPAT"),
@@ -57,13 +58,12 @@ test(
       path.join(os.tmpdir(), "guest-sandbox-sdk-facade-"),
     );
     const { daemon } = await startDaemonWithFreePorts({ tempRoot });
-    const sdkOptions = {
-      baseUrl: daemon.url,
-      token: daemon.token ?? "sandbox-api-override-token",
-      ...SDK_PLACEHOLDER_SCOPE,
-    };
+    const sdkOptions = localSandboxOptions({
+      runtimeConfigPath: daemon.runtimeConfigPath,
+      env: {},
+    });
 
-    const cleanupSandboxes = [];
+    const cleanupSandboxes: Sandbox[] = [];
     const cleanup = async () => {
       for (const sbx of cleanupSandboxes) {
         await sbx.delete().catch(() => {});
@@ -74,6 +74,15 @@ test(
     };
 
     try {
+      // Local extension helper: GET /capabilities using the same localSandboxOptions().
+      const caps = await getCapabilities(sdkOptions);
+      assert.ok(caps.provider);
+      assert.equal(caps.credentialBroker?.protocolVersion, 4);
+      assert.equal(
+        caps.credentialBroker?.scb?.sessionEndpoint,
+        "/v1/local/sessions/{sessionId}/grants",
+      );
+
       const sandbox = await Sandbox.create({
         ...sdkOptions,
         name: "sdk5-primary",
@@ -93,8 +102,78 @@ test(
       assert.equal(sandbox.architecture, "arm64");
       assert.equal(sandbox.networkPolicy, "deny-all");
       assert.equal(sandbox.routes.length, 1);
-      assert.equal(sandbox.routes[0].port, 3000);
-      assert.match(sandbox.routes[0].url, /^http:\/\/127\.0\.0\.1:\d+$/);
+      assert.equal(sandbox.routes[0]?.port, 3000);
+      assert.match(sandbox.routes[0]?.url ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const sessionId = sandbox.currentSession().sessionId;
+
+      // Local extension helper: sessionServices.list against /v2/sandboxes/sessions/{sessionId}/services.
+      const initialServices = await sessionServices.list(sessionId, sdkOptions);
+      assert.deepEqual(initialServices, []);
+
+      // Local extension helper: sessionGrants.list + createLocalScbBinder against
+      // /v1/local/sessions/{sessionId}/grants on the live --in-memory daemon.
+      const initialGrants = await sessionGrants.list(sessionId, sdkOptions);
+      assert.deepEqual(initialGrants, []);
+
+      const binder = createLocalScbBinder(sdkOptions);
+      const demoGrant: ScbGrant = {
+        spec_version: "0.1",
+        grant_id: "compat-github",
+        mode: "placeholder",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+        profile: {
+          spec_version: "0.1",
+          id: "github-compat",
+          endpoints: [
+            {
+              host: "api.github.com",
+              port: 443,
+              credentials: ["gh_token"],
+            },
+          ],
+          credentials: [
+            {
+              id: "gh_token",
+              env: ["GH_TOKEN"],
+              placements: [{ kind: "authorization", scheme: "Bearer" }],
+            },
+          ],
+        },
+        bindings: {
+          gh_token: {
+            placeholder: "scb_ph_v1_compat_github_0000000001",
+            secret: {
+              kind: "inline",
+              value: "ghp_compat_secret_value_01",
+            },
+          },
+        },
+      };
+
+      const prepared = await binder.prepare([demoGrant]);
+      assert.equal(prepared.ok, true);
+      if (prepared.ok) {
+        assert.equal(
+          prepared.guestEnv.GH_TOKEN,
+          "scb_ph_v1_compat_github_0000000001",
+        );
+      }
+
+      const installed = await binder.replaceGrants({ sessionId }, [demoGrant]);
+      assert.deepEqual(installed, { ok: true });
+
+      const activeGrants = await sessionGrants.list(sessionId, sdkOptions);
+      assert.deepEqual(
+        activeGrants.map((item) => item.grant_id),
+        ["compat-github"],
+      );
+
+      assert.equal(
+        await binder.revokeGrant({ sessionId }, "compat-github"),
+        true,
+      );
+      assert.deepEqual(await sessionGrants.list(sessionId, sdkOptions), []);
 
       // Sandbox.getOrCreate retrieves an existing named sandbox without firing onCreate.
       let onCreateCalled = false;
@@ -175,7 +254,7 @@ test(
       assert.equal(finished.exitCode, 0);
       assert.equal(command.exitCode, null);
 
-      const logs = [];
+      const logs: unknown[] = [];
       for await (const chunk of command.logs()) {
         logs.push(chunk);
       }
@@ -195,7 +274,7 @@ test(
       assert.equal(appliedPolicy, "allow-all");
       await assert.rejects(
         () => loaded.updateNetworkPolicy("deny-all"),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error &&
           error.message.includes("Status code 501") &&
           error.message.includes("unsupported operation: network_policy"),
@@ -204,7 +283,7 @@ test(
       // Sessions listing.
       const sessions = await loaded.listSessions();
       assert.equal(sessions.pagination.count, 1);
-      assert.equal(sessions.sessions[0].id, loaded.currentSession().sessionId);
+      assert.equal(sessions.sessions[0]?.id, loaded.currentSession().sessionId);
 
       // Snapshot create, Snapshot.get, Snapshot.list, sandbox.listSnapshots, and snapshot.delete.
       const snapshot = await loaded.snapshot();
@@ -223,7 +302,7 @@ test(
         sortOrder: "desc",
       });
       assert.equal(listedSnapshots.pagination.count, 1);
-      assert.equal(listedSnapshots.snapshots[0].id, snapshot.snapshotId);
+      assert.equal(listedSnapshots.snapshots[0]?.id, snapshot.snapshotId);
 
       const sandboxSnapshots = await loaded.listSnapshots();
       assert.equal(sandboxSnapshots.pagination.count, 1);
@@ -258,16 +337,17 @@ test(
             ...sdkOptions,
             image: "my-team/custom-image:v1",
           }),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
       await assert.rejects(
         () =>
           Sandbox.create({
             ...sdkOptions,
-            persistent: "processes",
+            // Exercise daemon 501 fail-closed handling for `"processes"` persistence mode.
+            persistent: "processes" as unknown as boolean,
           }),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
 
@@ -298,7 +378,7 @@ test(
             sourceSandbox: loaded.name,
             image: "my-team/custom-image:v1",
           }),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
       await forked.delete();
@@ -306,7 +386,7 @@ test(
 
       await assert.rejects(
         () => stoppedHandle.openInteractive(),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
       await assert.rejects(
@@ -316,7 +396,7 @@ test(
             detached: true,
             stdin: true,
           }),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
       await assert.rejects(
@@ -325,7 +405,7 @@ test(
             ...sdkOptions,
             snapshotId: snapshot.snapshotId,
           }),
-        (error) =>
+        (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
 
@@ -355,17 +435,13 @@ test(
     );
     const { daemon } = await startDaemonWithFreePorts({ tempRoot });
 
-    // @vercel/sandbox@5.4.1's getCustomEndpointCredentials() checks VERCEL_OIDC_TOKEN
-    // before VERCEL_TOKEN on custom baseUrl endpoints and requires VERCEL_TEAM_ID +
-    // VERCEL_PROJECT_ID alongside VERCEL_TOKEN. Unset VERCEL_OIDC_TOKEN so ambient
-    // developer environments do not interfere until upstream fixes custom-endpoint auth.
     delete process.env.VERCEL_OIDC_TOKEN;
     process.env.VERCEL_SANDBOX_API_URL = daemon.url;
     process.env.VERCEL_TOKEN = daemon.token ?? "sandbox-api-override-token";
-    process.env.VERCEL_TEAM_ID = SDK_PLACEHOLDER_SCOPE.teamId;
-    process.env.VERCEL_PROJECT_ID = SDK_PLACEHOLDER_SCOPE.projectId;
+    process.env.VERCEL_TEAM_ID = "local";
+    process.env.VERCEL_PROJECT_ID = "local";
 
-    let sandbox;
+    let sandbox: Sandbox | undefined;
     try {
       sandbox = await Sandbox.create({
         name: "sdk5-env-url",

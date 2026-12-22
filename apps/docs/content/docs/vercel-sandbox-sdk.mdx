@@ -7,27 +7,16 @@ You can drive real Linux microVMs directly from `@vercel/sandbox` (`5.4.1+`) wit
 
 ## Pointing `@vercel/sandbox` at a local daemon
 
-Start the default per-user daemon (`guest-sandbox daemon start`), read its loopback `endpoint` and bearer `token` from `~/.cache/guest-sandbox/daemon/runtime.json` (`%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows, or `<instance-dir>/runtime.json` for a standalone `guest-sandbox-daemon --instance-dir ...`), and pass `baseUrl` directly to `@vercel/sandbox`:
+Start the default per-user daemon (`guest-sandbox daemon start`) and spread `localSandboxOptions()` from `@vercel-labs/guest-sandbox-client` into any `@vercel/sandbox` call. `localSandboxOptions()` automatically discovers `GUEST_SANDBOX_ENDPOINT` + `GUEST_SANDBOX_TOKEN` or your daemon's `runtime.json` (`$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows):
 
 ```ts
-import fs from "node:fs";
-import path from "node:path";
-import os from "node:os";
 import { Sandbox } from "@vercel/sandbox";
+import { localSandboxOptions } from "@vercel-labs/guest-sandbox-client";
 
-const runtimePath =
-  process.platform === "win32" && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, "guest-sandbox/daemon/runtime.json")
-    : path.join(os.homedir(), ".cache/guest-sandbox/daemon/runtime.json");
-
-const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
+const local = localSandboxOptions();
 
 const sandbox = await Sandbox.create({
-  baseUrl: runtime.endpoint,
-  token: runtime.token,
-  // Placeholder scope required by @vercel/sandbox@5.4.1 for custom baseUrl endpoints.
-  teamId: "team_local",
-  projectId: "prj_local",
+  ...local,
   image: "vercel/sandbox/node:24",
   ports: [3000],
 });
@@ -45,20 +34,63 @@ console.log("Dev server URL:", route?.url);
 await sandbox.stop();
 ```
 
-### Zero-code configuration with `VERCEL_SANDBOX_API_URL`
+### Zero-code configuration with `guest-sandbox env --vercel`
 
-`@vercel/sandbox@5.4.1+` also honors `VERCEL_SANDBOX_API_URL` automatically when `baseUrl` is omitted, so existing app code can switch between local and hosted sandboxes through environment variables alone:
+Use `guest-sandbox env --vercel` to export `VERCEL_SANDBOX_API_URL` and `VERCEL_SANDBOX_API_TOKEN` directly from your running daemon's `runtime.json`:
 
 ```bash
-eval "$(guest-sandbox env --start)"
-unset VERCEL_OIDC_TOKEN
-export VERCEL_SANDBOX_API_URL="$GUEST_SANDBOX_ENDPOINT"
-export VERCEL_TOKEN="$GUEST_SANDBOX_TOKEN"
-export VERCEL_TEAM_ID="team_local"
-export VERCEL_PROJECT_ID="prj_local"
+eval "$(guest-sandbox env --vercel --start)"
 ```
 
-Unsetting `VERCEL_OIDC_TOKEN` avoids `@vercel/sandbox@5.4.1` sending an ambient Vercel OIDC token instead of `VERCEL_TOKEN` to the local daemon.
+On Fish or PowerShell:
+
+```bash
+guest-sandbox env --vercel --shell fish | source
+# PowerShell: guest-sandbox env --vercel --shell powershell | Invoke-Expression
+```
+
+When using `@vercel/sandbox@5.4.1` via environment variables (before upstream `VERCEL_SANDBOX_API_TOKEN` support ships), also export `VERCEL_TOKEN="$VERCEL_SANDBOX_API_TOKEN"`, `VERCEL_TEAM_ID="local"`, and `VERCEL_PROJECT_ID="local"`, and unset `VERCEL_OIDC_TOKEN` so an ambient OIDC token is not sent to the local daemon.
+
+## Local daemon extensions and SCB v0.1 binder
+
+`@vercel-labs/guest-sandbox-client` also exports typed, session-ID-addressed helpers for local daemon extensions and a native SCB v0.1 `ScbSessionBinder` (`createLocalScbBinder()`) structurally compatible with `@scb/core`:
+
+```ts
+import { Sandbox } from "@vercel/sandbox";
+import {
+  connectPty,
+  createLocalScbBinder,
+  getCapabilities,
+  localSandboxOptions,
+  sessionServices,
+} from "@vercel-labs/guest-sandbox-client";
+
+const local = localSandboxOptions();
+const caps = await getCapabilities(local);
+const binder = createLocalScbBinder(local);
+
+// Validate grants and render secret-free placeholder env/files before creating the VM.
+const prepared = await binder.prepare(grants);
+if (!prepared.ok) throw new Error(prepared.reasons.join("; "));
+
+const sandbox = await Sandbox.create({
+  ...local,
+  image: "vercel/sandbox/node:24",
+});
+const sessionId = sandbox.currentSession().sessionId;
+
+await binder.replaceGrants({ sessionId }, grants);
+await binder.refreshGrant({ sessionId }, refreshedGrant);
+await sessionServices.list(sessionId, local);
+
+// Interactive PTY over WebSocket (/v1/local/sessions/{sessionId}/pty):
+const pty = await connectPty(sessionId, { ...local, cols: 120, rows: 40 });
+pty.write("echo hello\n");
+pty.close();
+
+await binder.unbindSession({ sessionId });
+await sandbox.stop();
+```
 
 ## Supported API surface
 
@@ -102,16 +134,21 @@ Unsetting `VERCEL_OIDC_TOKEN` avoids `@vercel/sandbox@5.4.1` sending an ambient 
         "Allow-list, deny-all, and allow-all egress rules enforced inside the host smoltcp userspace stack.",
     },
     {
-      title: "/v1/local/sandboxes/{id}/grants",
+      title: "/v1/local/sessions/{sessionId}/grants",
       meta: "Credential-binding grants",
       description:
-        "SCB v0.1 host-side placeholder substitution, authority reconciliation, and live token rotation.",
+        "SCB v0.1 host-side placeholder substitution, authority reconciliation, and live token rotation via sessionGrants and createLocalScbBinder().",
     },
     {
-      title: "/v2/sandboxes/sessions/{id}/services",
+      title: "/v1/local/sessions/{sessionId}/pty",
+      meta: "Interactive PTY",
+      description: "Session-fenced WebSocket PTY streaming via connectPty().",
+    },
+    {
+      title: "/v2/sandboxes/sessions/{sessionId}/services",
       meta: "Sandbox-to-sandbox services",
       description:
-        "Host-brokered HTTP services shared explicitly between local sandboxes.",
+        "Host-brokered HTTP services shared explicitly between local sandboxes via sessionServices.",
     },
   ]}
 />
@@ -126,7 +163,7 @@ guest-sandbox-daemon --instance-dir /tmp/gs-mem --in-memory
 
 ## Discovering daemon capabilities
 
-Query `GET /capabilities` to inspect the active host provider (`vz`, `kvm-firecracker`, or `whp-openvmm`), whether live process persistence is supported, and which SCB v0.1 capabilities are advertised:
+Query `GET /capabilities` (or call `getCapabilities(localSandboxOptions())`) to inspect the active host provider (`vz`, `kvm-firecracker`, or `whp-openvmm`), whether live process persistence is supported, and which SCB v0.1 capabilities are advertised:
 
 ```bash
 curl -sS -H "Authorization: Bearer $GUEST_SANDBOX_TOKEN" \

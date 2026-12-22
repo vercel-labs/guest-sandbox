@@ -39,8 +39,11 @@ invariants for contributors and coding agents working in `guest-sandbox`.
   directory shares, and save/restore.
 - `packages/npm/guest-sandbox`: Cross-platform npm binary wrapper
   (`optionalDependencies`).
-- `packages/guest-sandbox-client`: TypeScript client targeting `/health`,
-  `/capabilities`, `/v2/sandboxes`, and `/v1/local/sandboxes/{id}/grants`.
+- `packages/guest-sandbox-client`: Thin `@vercel/sandbox` connector
+  (`localSandboxOptions()`), session-ID-addressed local daemon helpers
+  (`/capabilities`, `/v1/local/sessions/{sessionId}/grants`,
+  `/v1/local/sessions/{sessionId}/pty`, `/v2/sandboxes/sessions/{sessionId}/services`),
+  and native SCB v0.1 `createLocalScbBinder()`.
 - `apps/docs`: Geistdocs documentation site (`guest-sandbox.labs.vercel.dev`).
 - `docs/rfcs/`: Architecture RFCs.
 - `docs/specs/`: Pinned upstream SCB v0.1 JSON Schemas (`schema/v0.1/`) and

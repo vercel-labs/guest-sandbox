@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
 
 const ANSI_PATTERN = /\u001b\[[0-9;]*m/g;
 const DAEMON_READY_PATTERN =
@@ -14,15 +15,32 @@ const DAEMON_BINARY_NAME =
     ? "guest-sandbox-daemon.exe"
     : "guest-sandbox-daemon";
 
-let cachedBuiltDaemonBinary;
-let daemonBuildPromise;
+export interface RunningDaemon {
+  url: string;
+  endpoint: string;
+  token: string | undefined;
+  runtimeConfigPath: string;
+  stop(): Promise<void>;
+}
+
+interface ReadyInfo {
+  url: string;
+  token: string | undefined;
+}
+
+let cachedBuiltDaemonBinary: string | undefined;
+let daemonBuildPromise: Promise<string> | undefined;
 
 export async function startDaemonWithFreePorts({
   tempRoot,
   env = {},
   attempts = 5,
-}) {
-  let lastError;
+}: {
+  tempRoot: string;
+  env?: Record<string, string | undefined>;
+  attempts?: number;
+}): Promise<{ daemon: RunningDaemon }> {
+  let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       const daemon = await startDaemon({ tempRoot, env });
@@ -32,12 +50,12 @@ export async function startDaemonWithFreePorts({
       if (!isAddressInUseError(error)) throw error;
     }
   }
-  throw new Error(
-    `daemon did not start after retries: ${lastError?.message ?? "unknown error"}`,
-  );
+  const message =
+    lastError instanceof Error ? lastError.message : "unknown error";
+  throw new Error(`daemon did not start after retries: ${message}`);
 }
 
-export function isCompatExplicitlyRequested(envName) {
+export function isCompatExplicitlyRequested(envName: string): boolean {
   return (
     Boolean(process.env.GUEST_SANDBOX_DAEMON_BINARY) ||
     process.env[envName] === "1" ||
@@ -45,7 +63,9 @@ export function isCompatExplicitlyRequested(envName) {
   );
 }
 
-export async function daemonCompatSkipReason(envName) {
+export async function daemonCompatSkipReason(
+  envName: string,
+): Promise<string | false> {
   // Never silently skip when compat tests are explicitly requested (e.g. CI or `pnpm test:compat`)
   // or when an explicit daemon binary path is configured.
   if (isCompatExplicitlyRequested(envName)) {
@@ -60,7 +80,13 @@ export async function daemonCompatSkipReason(envName) {
   return "guest-sandbox-daemon not built; run 'cargo build -p guest-sandbox-daemon' or 'pnpm test:compat'";
 }
 
-export async function startDaemon({ tempRoot, env = {} }) {
+export async function startDaemon({
+  tempRoot,
+  env = {},
+}: {
+  tempRoot: string;
+  env?: Record<string, string | undefined>;
+}): Promise<RunningDaemon> {
   const daemonBinary = await daemonBinaryPath();
   const instanceDir = path.join(tempRoot, "instance");
   const child = spawn(
@@ -80,7 +106,7 @@ export async function startDaemon({ tempRoot, env = {} }) {
   let output = "";
   let settled = false;
 
-  const ready = new Promise((resolve, reject) => {
+  const ready = new Promise<ReadyInfo>((resolve, reject) => {
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
@@ -88,7 +114,7 @@ export async function startDaemon({ tempRoot, env = {} }) {
       }
     }, 60_000);
 
-    const onData = (chunk) => {
+    const onData = (chunk: Buffer | string) => {
       output += stripAnsi(String(chunk));
       const readyInfo = parseReadyEvent(output);
       if (readyInfo && !settled) {
@@ -120,7 +146,7 @@ export async function startDaemon({ tempRoot, env = {} }) {
     });
   });
 
-  let readyInfo;
+  let readyInfo: ReadyInfo;
   try {
     readyInfo = await ready;
     await waitForHealth(readyInfo.url, readyInfo.token);
@@ -140,6 +166,7 @@ export async function startDaemon({ tempRoot, env = {} }) {
     url: readyInfo.url,
     endpoint: readyInfo.url,
     token: readyInfo.token,
+    runtimeConfigPath: path.join(instanceDir, "runtime.json"),
     async stop() {
       await stopChild(
         child,
@@ -153,16 +180,18 @@ export async function startDaemon({ tempRoot, env = {} }) {
   };
 }
 
-function parseReadyEvent(output) {
+function parseReadyEvent(output: string): ReadyInfo | undefined {
   for (const line of output.split(/\r?\n/)) {
     try {
-      const event = JSON.parse(line);
+      const event = JSON.parse(line) as Record<string, unknown>;
       if (event?.event === "guest-sandbox-daemon-ready") {
         const url = event.endpoint ?? event.http_base_url;
         if (typeof url === "string") {
           let token = typeof event.token === "string" ? event.token : undefined;
           if (!token && typeof event.config === "string") {
-            const config = JSON.parse(readFileSync(event.config, "utf8"));
+            const config = JSON.parse(
+              readFileSync(event.config, "utf8"),
+            ) as Record<string, unknown>;
             if (typeof config?.token === "string") {
               token = config.token;
             }
@@ -179,17 +208,23 @@ function parseReadyEvent(output) {
   }
 
   const match = output.match(DAEMON_READY_PATTERN);
-  if (match) return { url: `http://${match[1]}`, token: undefined };
+  if (match?.[1]) return { url: `http://${match[1]}`, token: undefined };
 
   return undefined;
 }
 
-async function waitForHealth(endpoint, token) {
+async function waitForHealth(
+  endpoint: string,
+  token: string | undefined,
+): Promise<void> {
   const started = Date.now();
   const headers = token ? { authorization: `Bearer ${token}` } : undefined;
   while (Date.now() - started < 30_000) {
     try {
-      const response = await fetch(`${endpoint}/health`, { headers });
+      const response = await fetch(
+        `${endpoint}/health`,
+        headers ? { headers } : undefined,
+      );
       if (response.ok) return;
     } catch {
       // Keep polling until the daemon begins serving `/health`.
@@ -199,17 +234,28 @@ async function waitForHealth(endpoint, token) {
   throw new Error("daemon health endpoint did not become ready");
 }
 
-async function stopChild(child, output, isStopping, setStopping) {
+async function stopChild(
+  child: ChildProcessByStdio<null, Readable, Readable>,
+  output: () => string,
+  isStopping: () => boolean,
+  setStopping: (value: boolean) => void,
+): Promise<void> {
   if (child.exitCode !== null || isStopping()) return;
   setStopping(true);
   child.kill("SIGINT");
-  let code;
-  let signal;
+  let code: number | null;
+  let signal: NodeJS.Signals | null;
   try {
-    [code, signal] = await onceWithTimeout(child, "exit", 10_000);
+    [code, signal] = (await onceWithTimeout(child, "exit", 10_000)) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
   } catch {
     child.kill("SIGKILL");
-    [code, signal] = await onceWithTimeout(child, "exit", 10_000);
+    [code, signal] = (await onceWithTimeout(child, "exit", 10_000)) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
   }
   assert.equal(
     signal,
@@ -219,12 +265,16 @@ async function stopChild(child, output, isStopping, setStopping) {
   assert.equal(code, 0, `daemon should exit cleanly, output=${output()}`);
 }
 
-async function onceWithTimeout(emitter, event, timeoutMs) {
-  let timeout;
+async function onceWithTimeout(
+  emitter: ChildProcessByStdio<null, Readable, Readable>,
+  event: string,
+  timeoutMs: number,
+): Promise<unknown[]> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       once(emitter, event),
-      new Promise((_, reject) => {
+      new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () => reject(new Error(`${event} timed out`)),
           timeoutMs,
@@ -236,7 +286,7 @@ async function onceWithTimeout(emitter, event, timeoutMs) {
   }
 }
 
-async function daemonBinaryPath() {
+async function daemonBinaryPath(): Promise<string> {
   if (process.env.GUEST_SANDBOX_DAEMON_BINARY) {
     const explicit = process.env.GUEST_SANDBOX_DAEMON_BINARY;
     if (!existsSync(explicit)) {
@@ -263,7 +313,7 @@ async function daemonBinaryPath() {
   return buildDaemonBinary();
 }
 
-function findPrebuiltDaemonBinary() {
+function findPrebuiltDaemonBinary(): string | undefined {
   for (const targetDir of candidateCargoTargetDirs()) {
     const candidate = path.join(targetDir, "debug", DAEMON_BINARY_NAME);
     if (existsSync(candidate)) {
@@ -273,8 +323,8 @@ function findPrebuiltDaemonBinary() {
   return undefined;
 }
 
-function candidateCargoTargetDirs() {
-  const dirs = [];
+function candidateCargoTargetDirs(): string[] {
+  const dirs: string[] = [];
   if (process.env.CARGO_TARGET_DIR) {
     dirs.push(path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR));
   }
@@ -288,7 +338,7 @@ function candidateCargoTargetDirs() {
   return [...new Set(dirs)];
 }
 
-function candidateCargoConfigPaths() {
+function candidateCargoConfigPaths(): string[] {
   const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo");
   return [
     path.join(REPO_ROOT, ".cargo", "config.toml"),
@@ -298,17 +348,17 @@ function candidateCargoConfigPaths() {
   ];
 }
 
-function readCargoTargetDir(configPath) {
+function readCargoTargetDir(configPath: string): string | undefined {
   if (!existsSync(configPath)) return undefined;
   try {
     const contents = readFileSync(configPath, "utf8");
     let section = "";
-    let raw;
+    let raw: string | undefined;
     for (const line of contents.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       const headerMatch = trimmed.match(/^\[([^\]]+)\]$/);
-      if (headerMatch) {
+      if (headerMatch?.[1]) {
         section = headerMatch[1].trim();
         continue;
       }
@@ -336,10 +386,10 @@ function readCargoTargetDir(configPath) {
   }
 }
 
-async function buildDaemonBinary() {
+async function buildDaemonBinary(): Promise<string> {
   if (cachedBuiltDaemonBinary) return cachedBuiltDaemonBinary;
   if (!daemonBuildPromise) {
-    daemonBuildPromise = new Promise((resolve, reject) => {
+    daemonBuildPromise = new Promise<string>((resolve, reject) => {
       const child = spawn(
         "cargo",
         [
@@ -354,7 +404,7 @@ async function buildDaemonBinary() {
         },
       );
       let stdout = "";
-      child.stdout.on("data", (chunk) => {
+      child.stdout.on("data", (chunk: Buffer | string) => {
         stdout += String(chunk);
       });
       child.on("error", reject);
@@ -370,7 +420,11 @@ async function buildDaemonBinary() {
         for (const line of stdout.split(/\r?\n/)) {
           if (!line.trim()) continue;
           try {
-            const message = JSON.parse(line);
+            const message = JSON.parse(line) as {
+              reason?: string;
+              target?: { name?: string; kind?: string[] };
+              executable?: string;
+            };
             if (
               message?.reason === "compiler-artifact" &&
               message?.target?.name === "guest-sandbox-daemon" &&
@@ -405,7 +459,7 @@ async function buildDaemonBinary() {
   return daemonBuildPromise;
 }
 
-function isAddressInUseError(error) {
+function isAddressInUseError(error: unknown): boolean {
   return (
     error instanceof Error &&
     /address already in use|addrinuse|os error 48|os error 98/i.test(
@@ -414,6 +468,6 @@ function isAddressInUseError(error) {
   );
 }
 
-function stripAnsi(value) {
+function stripAnsi(value: string): string {
   return value.replace(ANSI_PATTERN, "");
 }
