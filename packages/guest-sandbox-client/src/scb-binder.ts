@@ -321,6 +321,43 @@ function validateGrantBatch(
       }
     }
 
+    if (Array.isArray(profile.endpoints)) {
+      for (const ep of profile.endpoints) {
+        if (!ep || typeof ep !== "object") {
+          invalidReasons.push(`${label}: endpoint entry must be an object`);
+          continue;
+        }
+        if (typeof ep.host !== "string" || ep.host.trim().length === 0) {
+          invalidReasons.push(
+            `${label}: endpoint.host must be a non-empty string`,
+          );
+        }
+        if (ep.credentials !== undefined) {
+          if (
+            !Array.isArray(ep.credentials) ||
+            ep.credentials.some(
+              (cid: unknown) =>
+                typeof cid !== "string" || cid.trim().length === 0,
+            )
+          ) {
+            invalidReasons.push(
+              `${label}: endpoint "${String(ep.host)}" credentials must be an array of non-empty strings`,
+            );
+          }
+        }
+        if (ep.rules !== undefined) {
+          if (
+            !Array.isArray(ep.rules) ||
+            ep.rules.some((rule: unknown) => !rule || typeof rule !== "object")
+          ) {
+            invalidReasons.push(
+              `${label}: endpoint "${String(ep.host)}" rules must be an array of rule objects`,
+            );
+          }
+        }
+      }
+    }
+
     if (
       Array.isArray(profile.credentials) &&
       Array.isArray(profile.endpoints)
@@ -412,7 +449,7 @@ function endpointAuthorizedCredentialIds(
   ep: ScbEndpointDeclaration,
   grant: ScbGrant,
 ): Set<string> {
-  if (ep.credentials !== undefined) {
+  if (Array.isArray(ep.credentials)) {
     return new Set(ep.credentials);
   }
   return new Set(grant.profile.credentials.map((c) => c.id));

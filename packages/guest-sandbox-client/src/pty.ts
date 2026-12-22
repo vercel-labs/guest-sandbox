@@ -268,6 +268,9 @@ export async function connectPty(
   });
 
   function emitData(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) {
+      return;
+    }
     for (const listener of dataListeners) {
       listener(chunk);
     }

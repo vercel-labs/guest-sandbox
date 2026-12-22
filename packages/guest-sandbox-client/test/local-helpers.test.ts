@@ -553,6 +553,8 @@ test("connectPty bounds unread output buffer and skips iterator buffering when o
     createWebSocket: () => fake2.ws,
   });
   fake2.emitData("1111"); // 4 bytes
+  fake2.emitData(""); // zero-payload Data frame must not queue empty chunks
+  fake2.emitData("");
   fake2.emitData("2222"); // 8 bytes
   fake2.emitData("3333"); // evicts "1111", keeps 8 bytes ("2222", "3333")
   fake2.emitClose();
@@ -560,7 +562,7 @@ test("connectPty bounds unread output buffer and skips iterator buffering when o
   for await (const chunk of pty2) {
     iterChunks2.push(Buffer.from(chunk).toString("utf8"));
   }
-  assert.equal(iterChunks2.join(""), "22223333");
+  assert.deepEqual(iterChunks2, ["2222", "3333"]);
 });
 
 function tryReadClientWsFrame(

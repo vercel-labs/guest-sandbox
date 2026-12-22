@@ -513,6 +513,20 @@ test("createLocalScbBinder enforces L7 rule non-widening, replaceGrants tombston
     assert.equal(noRulesRes.ok, false);
     assert.equal(noRulesRes.error, "scb_grant_conflict");
 
+    // Malformed endpoint.credentials = null must fail closed rather than bypassing host checks.
+    const nullCredsRefresh = structuredClone(restrictedGrant) as unknown as {
+      profile: { endpoints: Array<Record<string, unknown>> };
+    };
+    nullCredsRefresh.profile.endpoints = [
+      { host: "evil.example.test", credentials: null },
+    ];
+    const nullCredsRes = await binder.refreshGrant(
+      session,
+      nullCredsRefresh as unknown as ScbGrant,
+    );
+    assert.equal(nullCredsRes.ok, false);
+    assert.equal(nullCredsRes.error, "scb_invalid_grant");
+
     // 2. Removing a grant via replaceGrants tombstones its grant_id so refreshGrant cannot restore it.
     const injectGrant: ScbGrant = {
       spec_version: "0.1",
