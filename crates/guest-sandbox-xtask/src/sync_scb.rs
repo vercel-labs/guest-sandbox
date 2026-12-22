@@ -115,9 +115,13 @@ fn read_git_head_commit(source_dir: &Path) -> Result<String> {
 
 fn ensure_clean_source_artifacts(source_dir: &Path) -> Result<()> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(source_dir)
-        .args(["status", "--porcelain", "--untracked-files=all", "--"]);
+    cmd.arg("-C").arg(source_dir).args([
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--",
+    ]);
     for subdir in SYNCED_SUBDIRS {
         cmd.arg(subdir);
     }
