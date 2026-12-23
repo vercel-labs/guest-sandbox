@@ -20,11 +20,11 @@ use guest_sandbox_core::{
     ExtendSandboxTimeoutRequest, FileWrite, HostMountSpec, KeepLastSnapshots,
     KeepLastSnapshotsUpdate, ListSandboxesRequest, ListSnapshotsRequest, NetworkPolicy,
     NetworkPolicyMode, ReadFileRequest, ResolvedSession, RetiredSessionInfo, SandboxArchitecture,
-    SandboxError, SandboxId, SandboxInfo, SandboxProvider, SandboxResources, SandboxResult,
-    SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding, SandboxServiceProtocol,
-    SandboxStatus, ServiceRegistrationSpec, SessionId, SetNetworkPolicyRequest,
-    SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus, UpdateSandboxRequest,
-    WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
+    SandboxError, SandboxErrorCode, SandboxId, SandboxInfo, SandboxProvider, SandboxResources,
+    SandboxResult, SandboxRoute, SandboxRouteProtocol, SandboxServiceBinding,
+    SandboxServiceProtocol, SandboxStatus, ServiceRegistrationSpec, SessionId,
+    SetNetworkPolicyRequest, SetSandboxServicesRequest, SnapshotId, SnapshotInfo, SnapshotStatus,
+    UpdateSandboxRequest, WriteFilesRequest, MAX_SANDBOX_SERVICES, MAX_SANDBOX_TIMEOUT_MS,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -45,6 +45,9 @@ const SDK_WRITE_DEFAULT_CWD: &str = "/";
 const SDK_COMMAND_WAIT_GRACE: Duration = Duration::from_secs(5);
 const SDK_COMMAND_WAIT_CEILING: Duration =
     Duration::from_millis(MAX_SANDBOX_TIMEOUT_MS).saturating_add(SDK_COMMAND_WAIT_GRACE);
+const SDK_COMMAND_TIMEOUT_EXIT_CODE: i32 = 124;
+const SDK_COMMAND_TIMEOUT_TERM_GRACE: Duration = Duration::from_millis(500);
+const SDK_COMMAND_TIMEOUT_KILL_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn add_routes(router: Router<DaemonState>) -> Router<DaemonState> {
     router
@@ -982,6 +985,9 @@ async fn sdk_create_command(
     if request.attach_stdin {
         return Err(SandboxError::unsupported("command_stdin").into());
     }
+    if let Some(timeout_ms) = request.timeout {
+        validate_sdk_command_timeout(timeout_ms)?;
+    }
     let pinned = PinnedSession::resolve_active(&state, &session_id).await?;
     let should_wait = request.wait.unwrap_or(false);
     let include_logs = request.logs;
@@ -1012,16 +1018,36 @@ async fn sdk_create_command(
         let command = if command.exit_code.is_some() {
             command
         } else {
-            wait_for_sdk_command(
+            match wait_for_sdk_command(
                 &state,
                 pinned,
                 command.id,
                 sdk_command_wait_duration(explicit_timeout_ms),
             )
-            .await?
+            .await
+            {
+                Ok(finished) => finished,
+                Err(DaemonError::Sandbox(error))
+                    if explicit_timeout_ms.is_some()
+                        && error.code() == SandboxErrorCode::Timeout =>
+                {
+                    terminate_timed_out_sdk_command(&state, pinned, command.id).await?
+                }
+                Err(error) => return Err(error),
+            }
         };
         sdk_command_stream_response(&command, pinned.session_id, include_logs, &default_cwd)
     } else {
+        if let Some(timeout_ms) = explicit_timeout_ms {
+            if command.exit_code.is_none() {
+                spawn_detached_sdk_command_timeout(
+                    state.clone(),
+                    pinned,
+                    command.id,
+                    Duration::from_millis(timeout_ms),
+                );
+            }
+        }
         Ok((
             StatusCode::CREATED,
             Json(sdk_command_response(
@@ -1125,10 +1151,102 @@ async fn sdk_get_command_logs(
 
 fn sdk_command_wait_duration(explicit_timeout_ms: Option<u64>) -> Duration {
     explicit_timeout_ms
-        .map_or(COMMAND_READBACK_DEFAULT_TIMEOUT, |timeout_ms| {
-            Duration::from_millis(timeout_ms).saturating_add(SDK_COMMAND_WAIT_GRACE)
-        })
+        .map_or(COMMAND_READBACK_DEFAULT_TIMEOUT, Duration::from_millis)
         .min(SDK_COMMAND_WAIT_CEILING)
+}
+
+fn validate_sdk_command_timeout(timeout_ms: u64) -> Result<(), SandboxError> {
+    if timeout_ms == 0 || timeout_ms > MAX_SANDBOX_TIMEOUT_MS {
+        return Err(SandboxError::invalid_request(format!(
+            "timeout must be between 1 and {MAX_SANDBOX_TIMEOUT_MS}"
+        )));
+    }
+    Ok(())
+}
+
+async fn signal_sdk_command(
+    state: &DaemonState,
+    pinned: PinnedSession,
+    command_id: CommandId,
+    signal: i32,
+) -> Result<CommandInfo, DaemonError> {
+    observe_sdk_provider_result(
+        "cancel command",
+        pinned.sandbox_id,
+        run_admitted_pinned_session_operation(
+            state,
+            "cancel command",
+            pinned,
+            move |state, _sandbox| async move {
+                state
+                    .provider
+                    .signal_command(pinned.sandbox_id, command_id, signal)
+                    .await
+            },
+        )
+        .await,
+    )
+}
+
+async fn terminate_timed_out_sdk_command(
+    state: &DaemonState,
+    pinned: PinnedSession,
+    command_id: CommandId,
+) -> Result<CommandInfo, DaemonError> {
+    let signaled = signal_sdk_command(state, pinned, command_id, 15).await?;
+    if signaled.exit_code.is_some() {
+        let mut finished = signaled;
+        if finished.exit_code == Some(128 + 15) {
+            finished.exit_code = Some(SDK_COMMAND_TIMEOUT_EXIT_CODE);
+        }
+        return Ok(finished);
+    }
+
+    let mut finished =
+        match wait_for_sdk_command(state, pinned, command_id, SDK_COMMAND_TIMEOUT_TERM_GRACE).await
+        {
+            Ok(finished) => finished,
+            Err(DaemonError::Sandbox(error)) if error.code() == SandboxErrorCode::Timeout => {
+                let killed = signal_sdk_command(state, pinned, command_id, 9).await?;
+                if killed.exit_code.is_some() {
+                    killed
+                } else {
+                    wait_for_sdk_command(state, pinned, command_id, SDK_COMMAND_TIMEOUT_KILL_WAIT)
+                        .await?
+                }
+            }
+            Err(error) => return Err(error),
+        };
+    finished.exit_code = Some(SDK_COMMAND_TIMEOUT_EXIT_CODE);
+    Ok(finished)
+}
+
+fn spawn_detached_sdk_command_timeout(
+    state: DaemonState,
+    pinned: PinnedSession,
+    command_id: CommandId,
+    timeout: Duration,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        let current = run_admitted_pinned_session_operation(
+            &state,
+            "get command",
+            pinned,
+            move |state, _sandbox| async move {
+                state
+                    .provider
+                    .get_command(pinned.sandbox_id, command_id, CommandWait::default())
+                    .await
+            },
+        )
+        .await;
+        if let Ok(command) = current {
+            if command.exit_code.is_none() {
+                let _ = terminate_timed_out_sdk_command(&state, pinned, command_id).await;
+            }
+        }
+    });
 }
 
 async fn wait_for_sdk_command(
@@ -1708,7 +1826,14 @@ pub(crate) fn sdk_create_command_request(request: SdkCreateCommandRequest) -> Cr
         detached: true,
         cwd: request.cwd,
         env: request.env,
-        timeout_ms: request.timeout,
+        // Do not forward the SDK `timeout` field to the guest agent's hermetic
+        // `timeout_ms`: the guest agent enforces `timeout_ms` across the entire
+        // process group and leaf cgroup even after the command leader exits and
+        // closes stdout/stderr, which would wait for and kill background daemons
+        // intentionally launched by the command (e.g. `nohup server &`, `tmux -d`).
+        // `sdk_create_command` enforces `request.timeout` on the daemon side only
+        // while the command itself has not yet reached a terminal state.
+        timeout_ms: None,
         ..CreateCommandRequest::default()
     }
 }
@@ -2737,11 +2862,11 @@ mod tests {
     }
 
     #[test]
-    fn sdk_explicit_long_wait_includes_the_requested_timeout_and_grace() {
+    fn sdk_explicit_long_wait_honors_the_requested_timeout() {
         let timeout = Duration::from_hours(48);
         assert_eq!(
             sdk_command_wait_duration(Some(u64::try_from(timeout.as_millis()).unwrap())),
-            timeout + SDK_COMMAND_WAIT_GRACE
+            timeout
         );
     }
 

@@ -3069,7 +3069,89 @@ mod tests {
             ]
         );
         assert_eq!(command.cwd.as_deref(), Some("/vercel/sandbox/app"));
-        assert_eq!(command.timeout_ms, Some(120_000));
+        assert_eq!(command.timeout_ms, None);
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_rejects_invalid_command_timeout() {
+        let app = api_router(DaemonState::new(InMemorySandboxProvider::new()));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        for invalid in [0, guest_sandbox_core::MAX_SANDBOX_TIMEOUT_MS + 1] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                    Some(json!({
+                        "command": "echo",
+                        "args": ["hi"],
+                        "wait": true,
+                        "timeout": invalid
+                    })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_waited_command_timeout_signals_term_then_kill_and_returns_124() {
+        let provider = TimeoutSignalProvider::new(9);
+        let signals = provider.signals();
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                Some(json!({
+                    "command": "sleep",
+                    "args": ["30"],
+                    "wait": true,
+                    "logs": true,
+                    "timeout": 40
+                })),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let lines = response_text(response)
+            .await
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.last().unwrap()["command"]["exitCode"], json!(124));
+        assert_eq!(*signals.lock().unwrap(), vec![15, 9]);
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_detached_command_timeout_signals_still_running_command() {
+        let provider = TimeoutSignalProvider::new(15);
+        let signals = provider.signals();
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                Some(json!({
+                    "command": "sleep",
+                    "args": ["30"],
+                    "wait": false,
+                    "timeout": 40
+                })),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*signals.lock().unwrap(), vec![15]);
     }
 
     #[tokio::test]
@@ -3495,6 +3577,122 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct TimeoutSignalProvider {
+        inner: InMemorySandboxProvider,
+        signals: Arc<Mutex<Vec<i32>>>,
+        terminate_on_signal: i32,
+        terminated: Arc<Mutex<bool>>,
+    }
+
+    impl TimeoutSignalProvider {
+        fn new(terminate_on_signal: i32) -> Self {
+            Self {
+                inner: InMemorySandboxProvider::new(),
+                signals: Arc::new(Mutex::new(Vec::new())),
+                terminate_on_signal,
+                terminated: Arc::new(Mutex::new(false)),
+            }
+        }
+
+        fn signals(&self) -> Arc<Mutex<Vec<i32>>> {
+            Arc::clone(&self.signals)
+        }
+    }
+
+    impl SandboxProvider for TimeoutSignalProvider {
+        forward_to_inner! {
+            capabilities() -> SandboxCapabilities;
+            create_sandbox(request: CreateSandboxRequest) -> SandboxInfo;
+            get_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
+            resolve_session(session_id: SessionId) -> ResolvedSession;
+            delete_sandbox(sandbox_id: SandboxId) -> SandboxInfo;
+            write_files(sandbox_id: SandboxId, request: WriteFilesRequest) -> WriteFilesResponse;
+            extend_timeout(sandbox_id: SandboxId, request: ExtendSandboxTimeoutRequest) -> SandboxTimeoutInfo;
+            set_network_policy(sandbox_id: SandboxId, request: SetNetworkPolicyRequest) -> ();
+            create_snapshot(sandbox_id: SandboxId, request: CreateSnapshotRequest) -> SnapshotInfo;
+        }
+
+        fn create_command(
+            &self,
+            sandbox_id: SandboxId,
+            request: CreateCommandRequest,
+        ) -> ProviderFuture<'_, CommandInfo> {
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let mut command = inner.create_command(sandbox_id, request).await?;
+                command.status = CommandStatus::Running;
+                command.finished_at_unix_ms = None;
+                command.exit_code = None;
+                Ok(command)
+            })
+        }
+
+        fn get_command(
+            &self,
+            sandbox_id: SandboxId,
+            command_id: CommandId,
+            wait: CommandWait,
+        ) -> ProviderFuture<'_, CommandInfo> {
+            let inner = self.inner.clone();
+            let terminated = Arc::clone(&self.terminated);
+            Box::pin(async move {
+                let mut command = inner.get_command(sandbox_id, command_id, wait).await?;
+                if *terminated.lock().unwrap() {
+                    command.status = CommandStatus::Exited;
+                    command.finished_at_unix_ms = command
+                        .finished_at_unix_ms
+                        .or(command.started_at_unix_ms)
+                        .or(Some(0));
+                    command.exit_code = Some(137);
+                } else {
+                    if wait.wait {
+                        let delay = wait
+                            .timeout_ms
+                            .map_or(Duration::from_millis(20), Duration::from_millis)
+                            .min(Duration::from_millis(20));
+                        tokio::time::sleep(delay).await;
+                    }
+                    command.status = CommandStatus::Running;
+                    command.finished_at_unix_ms = None;
+                    command.exit_code = None;
+                }
+                Ok(command)
+            })
+        }
+
+        fn signal_command(
+            &self,
+            sandbox_id: SandboxId,
+            command_id: CommandId,
+            signal: i32,
+        ) -> ProviderFuture<'_, CommandInfo> {
+            let inner = self.inner.clone();
+            let signals = Arc::clone(&self.signals);
+            let terminated = Arc::clone(&self.terminated);
+            let terminate_on_signal = self.terminate_on_signal;
+            Box::pin(async move {
+                signals.lock().unwrap().push(signal);
+                let mut command = inner
+                    .get_command(sandbox_id, command_id, CommandWait::default())
+                    .await?;
+                if signal == terminate_on_signal {
+                    *terminated.lock().unwrap() = true;
+                    command.status = CommandStatus::Exited;
+                    command.finished_at_unix_ms = command
+                        .finished_at_unix_ms
+                        .or(command.started_at_unix_ms)
+                        .or(Some(0));
+                    command.exit_code = Some(128 + signal);
+                } else {
+                    command.status = CommandStatus::Running;
+                    command.finished_at_unix_ms = None;
+                    command.exit_code = None;
+                }
+                Ok(command)
+            })
+        }
+    }
+
     struct WaitOnceProvider {
         inner: InMemorySandboxProvider,
         wait_calls: Arc<Mutex<usize>>,
