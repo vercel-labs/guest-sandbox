@@ -6,6 +6,7 @@ mod grants;
 mod pty_client;
 mod run_cmd;
 mod sandbox_cmd;
+mod vercel_shim;
 
 use anyhow::{bail, Context};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -99,6 +100,13 @@ enum Command {
     Image {
         #[command(subcommand)]
         command: ImageCommand,
+    },
+    /// Temporary, opt-in `vercel` CLI compatibility shim for local daemon routing.
+    #[command(hide = true, name = "vercel-shim", disable_help_flag = true)]
+    VercelShim {
+        /// Raw arguments passed as if invoking `vercel <args...>`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -235,6 +243,20 @@ enum ImageCommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args
+        .first()
+        .and_then(|argv0| std::path::Path::new(argv0).file_name())
+        .and_then(|name| name.to_str())
+        == Some(vercel_shim::SHIM_BINARY_NAME)
+    {
+        let code = vercel_shim::run(&raw_args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let args = Args::parse();
     let offline = args.offline;
 
@@ -270,6 +292,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Doctor(doctor_args) => doctor::run(&doctor_args)?,
         Command::Runtime { command } => run_runtime_command(command, offline).await?,
         Command::Image { command } => run_image_command(command, offline).await?,
+        Command::VercelShim { args } => {
+            let code = vercel_shim::run(&args).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
     }
 
     Ok(())
@@ -1618,5 +1646,42 @@ mod tests {
         assert_eq!(resolved, canonicalize_normalized(&file).unwrap());
         #[cfg(windows)]
         assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn vercel_shim_subcommand_is_hidden_and_forwards_raw_args() {
+        use clap::CommandFactory as _;
+
+        let mut help_buf = Vec::new();
+        Args::command().write_help(&mut help_buf).unwrap();
+        let help = String::from_utf8(help_buf).unwrap();
+        assert!(
+            !help.contains("vercel-shim"),
+            "vercel-shim should stay hidden from top-level --help"
+        );
+
+        let parsed = Args::try_parse_from([
+            "guest-sandbox",
+            "vercel-shim",
+            "api",
+            "/v2/sandboxes/sbx_1",
+            "-X",
+            "DELETE",
+            "--help",
+            "--dangerously-skip-permissions",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::VercelShim { args } if args
+                == vec![
+                    "api",
+                    "/v2/sandboxes/sbx_1",
+                    "-X",
+                    "DELETE",
+                    "--help",
+                    "--dangerously-skip-permissions",
+                ]
+        ));
     }
 }
