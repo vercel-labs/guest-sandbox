@@ -728,6 +728,54 @@ fn build_daemon_request(
         .context("build daemon HTTP request")
 }
 
+/// Full HTTP response returned by [`request_http_response`] without failing on non-2xx statuses.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct DaemonHttpResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: http::HeaderMap,
+    pub(crate) body: Bytes,
+}
+
+/// Send an HTTP request and return the raw status, headers, and body bytes (including non-2xx
+/// responses), enforcing loopback-only connection validation and bounded response collection.
+#[cfg(unix)]
+pub(crate) async fn request_http_response(
+    conn: &DaemonConnection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<DaemonHttpResponse> {
+    let mut sender = connect_loopback_http1(conn).await?;
+    let req = build_daemon_request(conn, method, path, body, content_type, extra_headers)?;
+
+    tokio::time::timeout(timeout, async {
+        let resp = sender
+            .send_request(req)
+            .await
+            .context("send daemon HTTP request")?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("read daemon HTTP response (max {MAX_RESPONSE_BYTES} bytes): {err}")
+            })?
+            .to_bytes();
+        Ok::<_, anyhow::Error>(DaemonHttpResponse {
+            status,
+            headers,
+            body,
+        })
+    })
+    .await
+    .context("daemon HTTP request timed out")?
+}
+
 /// Send an HTTP request and return raw response bytes with an explicit request timeout.
 pub(crate) async fn request_raw_with_timeout(
     conn: &DaemonConnection,
