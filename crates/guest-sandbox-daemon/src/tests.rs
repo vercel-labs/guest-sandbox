@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(unix)]
-use crate::lifecycle::validate_instance_dir_ownership_and_mode;
-use crate::lifecycle::{prepare_instance_dir, remove_cancelled_startup, verify_instance_identity};
+use crate::lifecycle::{prepare_instance_dir, validate_instance_dir_ownership_and_mode};
+use crate::lifecycle::{remove_cancelled_startup, verify_instance_identity};
 use crate::sandbox_sdk::{
     sdk_create_command_request, SdkCreateCommandRequest, SDK_DEFAULT_CWD, SDK_DEFAULT_MEMORY_MIB,
     SDK_DEFAULT_VCPUS, SDK_FILE_WRITE_UNCOMPRESSED_LIMIT_BYTES,

@@ -638,8 +638,7 @@ pub(super) fn sdk_architecture(architecture: SandboxArchitecture) -> &'static st
 }
 
 pub(crate) fn sdk_create_command_request(request: SdkCreateCommandRequest) -> CreateCommandRequest {
-    let mut argv = Vec::with_capacity(request.args.len() + 1);
-    argv.push(request.command);
+    let mut argv = vec![request.command];
     argv.extend(request.args);
     CreateCommandRequest {
         argv,
