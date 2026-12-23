@@ -57,10 +57,7 @@ mod unix_impl {
         ffi::OsString,
         fmt::Write as _,
         io::{self, Read as _, Write as _},
-        os::unix::{
-            fs::{MetadataExt as _, OpenOptionsExt as _},
-            process::CommandExt as _,
-        },
+        os::unix::{fs::MetadataExt as _, process::CommandExt as _},
         path::{Path, PathBuf},
         process::Command,
         time::Duration,
@@ -1338,7 +1335,7 @@ mod unix_impl {
     }
 
     fn resolve_copy_target_path(dst: &Path, remote_path: &str) -> PathBuf {
-        if dst.is_dir() {
+        if std::fs::symlink_metadata(dst).is_ok_and(|meta| meta.is_dir()) {
             if let Some(name) = Path::new(remote_path).file_name() {
                 return dst.join(name);
             }
@@ -1428,25 +1425,94 @@ mod unix_impl {
     }
 
     fn write_local_copy_target(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
         let normalized = strip_trailing_path_separators(path);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&normalized)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    anyhow::anyhow!(
-                        "refusing to follow symlink output path {}",
-                        normalized.display()
-                    )
-                } else {
-                    anyhow::Error::new(err)
-                }
-            })?;
+        let (dir_fd, leaf) = open_parent_dir_no_symlinks(&normalized)?;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+        let file_res = match &dir_fd {
+            Some(fd) => rustix::fs::openat(fd, &leaf, flags, mode),
+            None => rustix::fs::openat(rustix::fs::CWD, &leaf, flags, mode),
+        };
+        let file_fd = match file_res {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::LOOP) => {
+                bail!(
+                    "refusing to follow symlink output path {}",
+                    normalized.display()
+                );
+            }
+            Err(err) => {
+                return Err(std::io::Error::from(err))
+                    .with_context(|| format!("open output path {}", normalized.display()));
+            }
+        };
+        let mut file = std::fs::File::from(file_fd);
+        if !file
+            .metadata()
+            .with_context(|| format!("stat output path {}", normalized.display()))?
+            .is_file()
+        {
+            bail!(
+                "output path {} must be a regular file",
+                normalized.display()
+            );
+        }
         file.write_all(bytes)?;
         Ok(())
+    }
+
+    fn open_parent_dir_no_symlinks(
+        normalized: &Path,
+    ) -> anyhow::Result<(Option<rustix::fd::OwnedFd>, OsString)> {
+        use rustix::fs::{Mode, OFlags};
+        use std::path::Component;
+
+        let components: Vec<Component<'_>> = normalized.components().collect();
+        if components.is_empty() {
+            bail!("file path cannot be empty");
+        }
+
+        let is_absolute = matches!(components.first(), Some(Component::RootDir));
+        let mut dir_fd: Option<rustix::fd::OwnedFd> = if is_absolute {
+            let root = rustix::fs::open(
+                "/",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)
+            .context("open filesystem root")?;
+            Some(root)
+        } else {
+            None
+        };
+
+        let trail: Vec<&std::ffi::OsStr> = components
+            .into_iter()
+            .filter_map(|comp| match comp {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+                Component::ParentDir => Some(std::ffi::OsStr::new("..")),
+                Component::Normal(name) => Some(name),
+            })
+            .collect();
+
+        let Some((leaf, parents)) = trail.split_last() else {
+            bail!("path {} must name a regular file", normalized.display());
+        };
+
+        for (depth, &segment) in parents.iter().enumerate() {
+            dir_fd = Some(open_parent_dir_step(
+                dir_fd.as_ref(),
+                segment,
+                is_absolute,
+                depth,
+                normalized,
+            )?);
+        }
+
+        Ok((dir_fd, (*leaf).to_os_string()))
     }
 
     fn open_parent_dir_step(
@@ -1514,55 +1580,13 @@ mod unix_impl {
     /// files outside the intended path.
     fn open_regular_file_no_symlinks(path: &Path) -> anyhow::Result<std::fs::File> {
         use rustix::fs::{Mode, OFlags};
-        use std::path::Component;
 
         let normalized = strip_trailing_path_separators(path);
-        let components: Vec<Component<'_>> = normalized.components().collect();
-        if components.is_empty() {
-            bail!("input file path cannot be empty");
-        }
-
-        let is_absolute = matches!(components.first(), Some(Component::RootDir));
-        let mut dir_fd: Option<rustix::fd::OwnedFd> = if is_absolute {
-            let root = rustix::fs::open(
-                "/",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)
-            .context("open filesystem root")?;
-            Some(root)
-        } else {
-            None
-        };
-
-        let trail: Vec<&std::ffi::OsStr> = components
-            .into_iter()
-            .filter_map(|comp| match comp {
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
-                Component::ParentDir => Some(std::ffi::OsStr::new("..")),
-                Component::Normal(name) => Some(name),
-            })
-            .collect();
-
-        let Some((leaf, parents)) = trail.split_last() else {
-            bail!("input file {} must be a regular file", normalized.display());
-        };
-
-        for (depth, &segment) in parents.iter().enumerate() {
-            dir_fd = Some(open_parent_dir_step(
-                dir_fd.as_ref(),
-                segment,
-                is_absolute,
-                depth,
-                &normalized,
-            )?);
-        }
-
+        let (dir_fd, leaf) = open_parent_dir_no_symlinks(&normalized)?;
         let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let file_res = match &dir_fd {
-            Some(fd) => rustix::fs::openat(fd, *leaf, leaf_flags, Mode::empty()),
-            None => rustix::fs::openat(rustix::fs::CWD, *leaf, leaf_flags, Mode::empty()),
+            Some(fd) => rustix::fs::openat(fd, &leaf, leaf_flags, Mode::empty()),
+            None => rustix::fs::openat(rustix::fs::CWD, &leaf, leaf_flags, Mode::empty()),
         };
         let file_fd = match file_res {
             Ok(fd) => fd,
@@ -2192,6 +2216,32 @@ mod unix_impl {
                     .contains("refusing to follow symlink directory"),
                 "expected directory symlink rejection, got: {}",
                 nested_copy.stderr
+            );
+
+            // Download destinations through a parent directory symlink must also be rejected so
+            // sandbox copy cannot overwrite host files outside the intended destination.
+            let download_via_link = dir_link.join("nested.txt");
+            let copy_down_link_args = s(&[
+                "sandbox",
+                "copy",
+                "fs-demo:/tmp/bin.dat",
+                download_via_link.to_str().unwrap(),
+            ]);
+            let copy_down_link =
+                execute_local_decision(classify_command(&copy_down_link_args, true), &env, None)
+                    .await;
+            assert_eq!(copy_down_link.exit_code, 1);
+            assert!(
+                copy_down_link
+                    .stderr
+                    .contains("refusing to follow symlink directory"),
+                "expected download parent-dir symlink rejection, got: {}",
+                copy_down_link.stderr
+            );
+            assert_eq!(
+                std::fs::read(secret_dir.join("nested.txt")).unwrap(),
+                b"nested-host-secret",
+                "host file inside symlink target must remain untouched"
             );
 
             handle.abort();
