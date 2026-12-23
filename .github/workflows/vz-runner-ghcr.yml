@@ -1,16 +1,22 @@
 name: Virtualization runner release publication
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/guest-sandbox-vz/Sources/**/*.swift"
+      - "tools/guest-sandbox-vz/build.sh"
+      - "tools/guest-sandbox-vz/entitlements.plist"
   workflow_dispatch:
     inputs:
       signing_mode:
         description: Code signing mode (developer-id requires Apple signing and notarization secrets)
         required: true
-        default: auto
+        default: developer-id
         type: choice
         options:
-          - auto
           - developer-id
+          - auto
           - ad-hoc
 
 permissions:
@@ -28,6 +34,7 @@ jobs:
       build_key: ${{ steps.identity.outputs.build_key }}
       source_revision: ${{ steps.identity.outputs.source_revision }}
       version: ${{ steps.identity.outputs.version }}
+      already_published: ${{ steps.identity.outputs.already_published }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,18 +43,44 @@ jobs:
       - name: Compute identity
         id: identity
         working-directory: tools/guest-sandbox-vz
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          set -euo pipefail
           build_key=$(./build.sh --print-build-key)
           source_revision=$(git log -1 --format=%H -- .)
+          release_tag="runtime-vz-runner-${build_key}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            already_published=true
+            {
+              echo "### vz-runner build already published"
+              echo ""
+              echo "Release \`${release_tag}\` already exists; skipping signing and publication."
+              echo "If \`runtime-lock.json\` does not yet pin \`${build_key}\`, download \`vz-runner-manifest.json\` from that release and update \`runners.vz\` in a PR."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            already_published=false
+            {
+              echo "### Approval required for macOS Developer ID signing"
+              echo ""
+              echo "The \`Build darwin-arm64\` job uses the \`Apple code signing (main-only)\` environment and pauses for a required reviewer."
+              echo ""
+              echo "- Approve deployment here: ${RUN_URL}"
+              echo "- After publication completes, copy the emitted \`runners.vz\` snippet into \`runtime-lock.json\` in a follow-up PR."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           {
             echo "build_key=$build_key"
             echo "source_revision=$source_revision"
             echo "version=0.1.0"
+            echo "already_published=$already_published"
           } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build darwin-arm64
     needs: plan
+    if: needs.plan.outputs.already_published != 'true'
     runs-on: macos-15
     environment: Apple code signing (main-only)
     outputs:
@@ -79,7 +112,7 @@ jobs:
         id: sign
         working-directory: tools/guest-sandbox-vz
         env:
-          SIGNING_MODE: ${{ inputs.signing_mode }}
+          SIGNING_MODE: ${{ inputs.signing_mode || 'developer-id' }}
           APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -233,6 +266,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [plan, build]
+    if: needs.plan.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

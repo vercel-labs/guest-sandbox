@@ -36,15 +36,15 @@
   },
   "runners": {
     "vz": {
-      "reference": "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-vz-runner-vz-v1-840c2f50637ec5db812b",
+      "reference": "https://github.com/vercel-labs/guest-sandbox/releases/download/runtime-vz-runner-vz-v1-e85a9c33cc9522faaad8",
       "protocol_version": 1,
-      "build_key": "vz-v1-840c2f50637ec5db812b",
-      "signing": "ad-hoc",
+      "build_key": "vz-v1-e85a9c33cc9522faaad8",
+      "signing": "developer-id-notarized",
       "binaries": {
         "darwin-arm64": {
           "file": "guest-sandbox-vz-darwin-arm64",
-          "sha256": "1e8026e2dc12b51908b068da7c26ba436fc6960fccf07fc107d4584bec217ec2",
-          "size": 390688
+          "sha256": "79d9b473f503b33ce55b9d0b9a26f3d32a9bd7244bad578afea17090b9979f4e",
+          "size": 388704
         }
       }
     },

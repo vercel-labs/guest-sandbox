@@ -60,6 +60,40 @@ jobs:
             echo "tag=$tag"
             echo "dry_run=$dry_run"
           } >> "$GITHUB_OUTPUT"
+      - name: Verify runtime-lock.json vz-runner freshness and signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/vz-runner-ghcr.yml
+        run: |
+          set -euo pipefail
+          actual_key="$(./tools/guest-sandbox-vz/build.sh --print-build-key)"
+          locked_key="$(jq -r '.runners.vz.build_key // ""' runtime-lock.json)"
+          locked_signing="$(jq -r '.runners.vz.signing // ""' runtime-lock.json)"
+          release_tag="runtime-vz-runner-${actual_key}"
+
+          if [ "$actual_key" = "$locked_key" ] && [ "$locked_signing" = "developer-id-notarized" ]; then
+            echo "Verified runtime-lock.json pins current developer-id-notarized vz-runner (${locked_key})."
+            exit 0
+          fi
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            next_step="Release \`${release_tag}\` is already published. Update \`runners.vz\` in \`runtime-lock.json\` from its \`vz-runner-manifest.json\` on \`main\`, then re-tag or re-run the release."
+          else
+            next_step="Publish the signed \`vz-runner\` from \`main\` via \`gh workflow run vz-runner-ghcr.yml --repo ${GITHUB_REPOSITORY} --ref main -f signing_mode=developer-id\` (send the direct run link from ${WORKFLOW_URL} to a required reviewer to approve \`Apple code signing (main-only)\`), update \`runners.vz\` in \`runtime-lock.json\` on \`main\`, then re-tag or re-run the release."
+          fi
+
+          echo "::error title=Refusing to release with stale or non-notarized vz-runner pin::Expected runtime-lock.json runners.vz.build_key=${actual_key} and signing=developer-id-notarized, found build_key=${locked_key} and signing=${locked_signing}. Maintainer policy requires shipping the current Developer ID notarized vz-runner; do not bypass this check or downgrade to ad-hoc. ${next_step}"
+          {
+            echo "### Release blocked: \`runtime-lock.json\` \`vz-runner\` pin is stale or not notarized"
+            echo ""
+            echo "- Expected \`build_key\`: \`${actual_key}\` (found \`${locked_key}\`)"
+            echo "- Expected \`signing\`: \`developer-id-notarized\` (found \`${locked_signing}\`)"
+            echo ""
+            echo "**Maintainer policy:** Do not bypass this preflight check or fall back to \`ad-hoc\` signing."
+            echo ""
+            echo "**Intended fix:** ${next_step}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   build-unix:
     name: Build ${{ matrix.target }}
@@ -69,6 +103,7 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
+            artifact_name: unsigned-release-darwin-arm64
             npm_pkg: "@guest-sandbox/darwin-arm64"
             npm_os: darwin
             npm_cpu: arm64
@@ -76,6 +111,7 @@ jobs:
             rust_target: aarch64-apple-darwin
             expected_uname_m: arm64
           - target: linux-x64
+            artifact_name: release-linux-x64
             npm_pkg: "@guest-sandbox/linux-x64"
             npm_os: linux
             npm_cpu: x64
@@ -83,6 +119,7 @@ jobs:
             rust_target: x86_64-unknown-linux-gnu
             expected_uname_m: x86_64
           - target: linux-arm64
+            artifact_name: release-linux-arm64
             npm_pkg: "@guest-sandbox/linux-arm64"
             npm_os: linux
             npm_cpu: arm64
@@ -127,9 +164,160 @@ jobs:
       - name: Upload platform binaries
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: ${{ matrix.artifact_name }}
           path: dist/**
           if-no-files-found: error
+
+  sign-macos:
+    name: Sign and notarize darwin-arm64 binaries
+    needs: [plan, build-unix]
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: Apple code signing (main-only)
+    permissions: {}
+    steps:
+      - name: Require signing secrets
+        env:
+          APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in APPLE_CERT_DATA APPLE_CERT_PASSWORD APPLE_API_KEY; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::${var} is not set on the Apple code signing (main-only) environment"
+              missing+=("$var")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            exit 1
+          fi
+      - name: Download unsigned macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-darwin-arm64
+          path: ${{ runner.temp }}/sign-darwin-arm64
+      - name: Install pinned rcodesign
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rcodesign_dir="$RUNNER_TEMP/rcodesign"
+          mkdir -p "$rcodesign_dir"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            -o "$rcodesign_dir/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-aarch64-apple-darwin.tar.gz"
+          echo "d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  $rcodesign_dir/rcodesign.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$rcodesign_dir/rcodesign.tar.gz" -C "$rcodesign_dir" --strip-components=1 apple-codesign-0.29.0-aarch64-apple-darwin/rcodesign
+          "$rcodesign_dir/rcodesign" --version
+      - name: Prepare signing credentials and inspect certificate
+        env:
+          APPLE_CERT_DATA: ${{ secrets.APPLE_CERT_DATA }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          signing_dir="$RUNNER_TEMP/apple-signing"
+          rcodesign_bin="$RUNNER_TEMP/rcodesign/rcodesign"
+          mkdir -p "$signing_dir"
+
+          if ! printf '%s' "$APPLE_CERT_DATA" | tr -d '[:space:]' | /usr/bin/base64 --decode > "$signing_dir/developer-id.p12" 2>/dev/null || [ ! -s "$signing_dir/developer-id.p12" ]; then
+            echo "::error::APPLE_CERT_DATA is not valid non-empty base64"
+            exit 1
+          fi
+          printf '%s' "$APPLE_CERT_PASSWORD" > "$signing_dir/p12-password"
+
+          jq_check='type == "object" and (.key_id | type == "string" and length > 0) and (.issuer_id | type == "string" and length > 0) and (.private_key | type == "string" and length > 0)'
+          if printf '%s' "$APPLE_API_KEY" | jq -e "$jq_check" >/dev/null 2>&1; then
+            printf '%s' "$APPLE_API_KEY" > "$signing_dir/api-key.json"
+          elif ! printf '%s' "$APPLE_API_KEY" | tr -d '[:space:]' | /usr/bin/base64 --decode > "$signing_dir/api-key.json" 2>/dev/null || ! jq -e "$jq_check" "$signing_dir/api-key.json" >/dev/null 2>&1; then
+            echo "::error::APPLE_API_KEY is not rcodesign JSON with key_id, issuer_id, and private_key"
+            exit 1
+          fi
+
+          cert_info="$("$rcodesign_bin" analyze-certificate \
+            --p12-file "$signing_dir/developer-id.p12" \
+            --p12-password-file "$signing_dir/p12-password")"
+          grep -q "Guessed Certificate Profile:.*DeveloperIdApplication" <<< "$cert_info" || {
+            echo "::error::certificate is not a Developer ID Application certificate"
+            exit 1
+          }
+          grep -q "Team ID:.*JW6Y669B67" <<< "$cert_info" || {
+            echo "::error::certificate does not belong to Vercel team JW6Y669B67"
+            exit 1
+          }
+      - name: Sign and notarize macOS executables
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/sign-darwin-arm64/bin"
+          signing_dir="$RUNNER_TEMP/apple-signing"
+          rcodesign_bin="$RUNNER_TEMP/rcodesign/rcodesign"
+          notary_stage="$RUNNER_TEMP/notary-stage"
+          notary_zip="$RUNNER_TEMP/guest-sandbox-darwin-arm64.zip"
+
+          chmod +x "$bin_dir/guest-sandbox" "$bin_dir/guest-sandbox-daemon"
+
+          for entry in \
+            "guest-sandbox:com.vercel.guest-sandbox" \
+            "guest-sandbox-daemon:com.vercel.guest-sandbox-daemon"; do
+            name="${entry%%:*}"
+            ident="${entry#*:}"
+            binary="$bin_dir/$name"
+            "$rcodesign_bin" sign \
+              --for-notarization \
+              --binary-identifier "$ident" \
+              --p12-file "$signing_dir/developer-id.p12" \
+              --p12-password-file "$signing_dir/p12-password" \
+              "$binary"
+            /usr/bin/codesign --verify --strict \
+              -R "=identifier \"${ident}\" and anchor apple generic and certificate leaf[subject.OU] = \"JW6Y669B67\"" \
+              "$binary"
+          done
+
+          rm -rf "$notary_stage" "$notary_zip"
+          mkdir -p "$notary_stage"
+          cp -p "$bin_dir/guest-sandbox" "$bin_dir/guest-sandbox-daemon" "$notary_stage/"
+          /usr/bin/ditto -c -k --keepParent "$notary_stage" "$notary_zip"
+          "$rcodesign_bin" notary-submit \
+            --api-key-file "$signing_dir/api-key.json" \
+            --wait \
+            --max-wait-seconds 1200 \
+            "$notary_zip"
+      - name: Verify Apple notarization
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/sign-darwin-arm64/bin"
+          for name in guest-sandbox guest-sandbox-daemon; do
+            binary="$bin_dir/$name"
+            notarized=0
+            for attempt in $(seq 1 10); do
+              if /usr/bin/codesign --verify --strict --check-notarization -R '=notarized' --verbose "$binary"; then
+                notarized=1
+                break
+              fi
+              echo "Notarization ticket for ${name} not yet visible (attempt ${attempt}/10); retrying in 15s..."
+              sleep 15
+            done
+            if [ "$notarized" -ne 1 ]; then
+              echo "::error::Apple notarization ticket for ${name} was not published in time"
+              exit 1
+            fi
+          done
+      - name: Upload signed platform binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin-arm64
+          path: ${{ runner.temp }}/sign-darwin-arm64/**
+          if-no-files-found: error
+      - name: Clean up temporary signing artifacts
+        if: always()
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/apple-signing" \
+            "$RUNNER_TEMP/rcodesign" \
+            "$RUNNER_TEMP/notary-stage" \
+            "$RUNNER_TEMP/guest-sandbox-darwin-arm64.zip"
 
   build-windows:
     name: Build win32-x64
@@ -274,7 +462,7 @@ jobs:
 
   publish-npm:
     name: Pack and publish npm packages
-    needs: [plan, build-unix, sign-windows]
+    needs: [plan, build-unix, sign-macos, sign-windows]
     runs-on: ubuntu-latest
     environment: Release
     permissions:
@@ -379,7 +567,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release with binary archives
-    needs: [plan, build-unix, sign-windows, publish-npm]
+    needs: [plan, build-unix, sign-macos, sign-windows, publish-npm]
     if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     environment: Release

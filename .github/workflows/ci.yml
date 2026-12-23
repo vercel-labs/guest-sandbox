@@ -55,6 +55,40 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify SCB conformance pin
         run: cargo xtask sync-scb --check
+      - name: Check runtime-lock.json vz-runner freshness and signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/vz-runner-ghcr.yml
+        run: |
+          set -euo pipefail
+          actual_key="$(./tools/guest-sandbox-vz/build.sh --print-build-key)"
+          locked_key="$(jq -r '.runners.vz.build_key // ""' runtime-lock.json)"
+          locked_signing="$(jq -r '.runners.vz.signing // ""' runtime-lock.json)"
+          release_tag="runtime-vz-runner-${actual_key}"
+
+          if [ "$actual_key" = "$locked_key" ] && [ "$locked_signing" = "developer-id-notarized" ]; then
+            echo "runtime-lock.json pins current developer-id-notarized vz-runner (${locked_key})."
+            exit 0
+          fi
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            next_step="Release \`${release_tag}\` is already published. Download its \`vz-runner-manifest.json\` and update \`runners.vz\` in \`runtime-lock.json\` in a PR."
+          else
+            next_step="After merging \`tools/guest-sandbox-vz\` changes to \`main\`, \`vz-runner-ghcr.yml\` will queue a signed build (or dispatch \`gh workflow run vz-runner-ghcr.yml --repo ${GITHUB_REPOSITORY} --ref main -f signing_mode=developer-id\`). That run pauses at the \`Apple code signing (main-only)\` environment gate — send the direct run URL (${WORKFLOW_URL}) to a required reviewer to approve, then copy the emitted \`runners.vz\` snippet into \`runtime-lock.json\` in a follow-up PR."
+          fi
+
+          echo "::warning title=runtime-lock.json vz-runner pin is out of date or not Developer ID notarized::Expected build_key=${actual_key} and signing=developer-id-notarized, found build_key=${locked_key} and signing=${locked_signing}. Maintainer policy requires keeping runtime-lock.json synced to the current Developer ID notarized vz-runner (release.yml blocks releases until updated; do not bypass or downgrade to ad-hoc). ${next_step}"
+          {
+            echo "### \`runtime-lock.json\` \`vz-runner\` pin needs update"
+            echo ""
+            echo "- Current \`tools/guest-sandbox-vz\` build key: \`${actual_key}\`"
+            echo "- Pinned \`runners.vz.build_key\`: \`${locked_key}\`"
+            echo "- Pinned \`runners.vz.signing\`: \`${locked_signing}\` (expected \`developer-id-notarized\`)"
+            echo ""
+            echo "**Maintainer policy (for contributors and coding agents):** Keep \`runtime-lock.json\` pinned to the current \`developer-id-notarized\` \`guest-sandbox-vz\` build. Do **not** bypass the \`release.yml\` preflight check, downgrade signing to \`ad-hoc\`, or cut a \`v*\` release against a stale pin."
+            echo ""
+            echo "**Intended fix:** ${next_step}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   rust-tests:
     name: Rust tests
