@@ -57,7 +57,10 @@ mod unix_impl {
         ffi::OsString,
         fmt::Write as _,
         io::{self, Read as _, Write as _},
-        os::unix::{fs::MetadataExt as _, process::CommandExt as _},
+        os::unix::{
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+            process::CommandExt as _,
+        },
         path::{Path, PathBuf},
         process::Command,
         time::Duration,
@@ -294,7 +297,13 @@ mod unix_impl {
                 idx += 1;
                 continue;
             }
-            // Unknown global flag before any subcommand (e.g. `--version`, `--help`).
+            // Unknown global flag before any subcommand: allow `--version`/`--help` passthrough,
+            // but never allow an unknown leading option to bypass local sandbox routing.
+            if contains_local_sandbox_target(&args[idx + 1..]) {
+                return RouteDecision::LocalError(format!(
+                    "unsupported leading flag '{arg}' before local sandbox command while {ENV_VERCEL_SANDBOX_API_URL} is set"
+                ));
+            }
             return RouteDecision::Passthrough;
         }
 
@@ -304,24 +313,9 @@ mod unix_impl {
         let rest = &args[idx + 1..];
 
         match subcmd {
-            "api" => {
-                let Some(path) = find_api_positional_path(rest) else {
-                    return RouteDecision::Passthrough;
-                };
-                match classify_api_path(path) {
-                    ApiPathClass::LocalSandbox => RouteDecision::LocalApi {
-                        leading_scope,
-                        api_args: rest,
-                    },
-                    ApiPathClass::UnsupportedDrives => RouteDecision::LocalError(
-                        "local guest-sandbox daemon does not support sandbox drives yet (501)"
-                            .to_owned(),
-                    ),
-                    ApiPathClass::Passthrough => RouteDecision::Passthrough,
-                }
-            }
+            "api" => classify_api_subcommand(leading_scope, rest),
             "sandbox" => {
-                let sub = rest.first().map(String::as_str);
+                let sub = first_sandbox_subcommand(rest);
                 match sub {
                     Some("read" | "write" | "copy" | "cp") => RouteDecision::LocalSandboxCmd {
                         leading_scope,
@@ -337,6 +331,77 @@ mod unix_impl {
             }
             _ => RouteDecision::Passthrough,
         }
+    }
+
+    fn classify_api_subcommand(
+        leading_scope: Option<String>,
+        rest: &[String],
+    ) -> RouteDecision<'_> {
+        if let Some(path) = find_api_positional_path(rest) {
+            match classify_api_path(path) {
+                ApiPathClass::LocalSandbox => {
+                    return RouteDecision::LocalApi {
+                        leading_scope,
+                        api_args: rest,
+                    };
+                }
+                ApiPathClass::UnsupportedDrives => {
+                    return RouteDecision::LocalError(
+                        "local guest-sandbox daemon does not support sandbox drives yet (501)"
+                            .to_owned(),
+                    );
+                }
+                ApiPathClass::Passthrough => {}
+            }
+        }
+        // Defense in depth: if any argument in `vercel api ...` targets a sandbox path
+        // (for example after an unrecognized value-taking option), never fall through to
+        // Vercel Cloud.
+        for tok in rest {
+            match classify_api_path(tok) {
+                ApiPathClass::UnsupportedDrives => {
+                    return RouteDecision::LocalError(
+                        "local guest-sandbox daemon does not support sandbox drives yet (501)"
+                            .to_owned(),
+                    );
+                }
+                ApiPathClass::LocalSandbox => {
+                    return RouteDecision::LocalApi {
+                        leading_scope,
+                        api_args: rest,
+                    };
+                }
+                ApiPathClass::Passthrough => {}
+            }
+        }
+        RouteDecision::Passthrough
+    }
+
+    fn contains_local_sandbox_target(remaining: &[String]) -> bool {
+        for (i, arg) in remaining.iter().enumerate() {
+            if arg == "sandbox" {
+                return true;
+            }
+            if arg == "api" {
+                return remaining[i + 1..].iter().any(|tok| {
+                    matches!(
+                        classify_api_path(tok),
+                        ApiPathClass::LocalSandbox | ApiPathClass::UnsupportedDrives
+                    )
+                });
+            }
+            if matches!(
+                classify_api_path(arg),
+                ApiPathClass::LocalSandbox | ApiPathClass::UnsupportedDrives
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn first_sandbox_subcommand(rest: &[String]) -> Option<&str> {
+        find_sandbox_subcommand_index(rest).map(|i| rest[i].as_str())
     }
 
     fn is_leading_bool_flag(arg: &str) -> bool {
@@ -359,6 +424,8 @@ mod unix_impl {
             name,
             "--token"
                 | "-t"
+                | "--project"
+                | "-p"
                 | "--cwd"
                 | "--local-config"
                 | "-A"
@@ -410,6 +477,10 @@ mod unix_impl {
                 | "-H"
                 | "--header"
                 | "--input"
+                | "--generate"
+                | "--spec-url"
+                | "--project"
+                | "-p"
                 | "--scope"
                 | "-S"
                 | "--team"
@@ -432,7 +503,7 @@ mod unix_impl {
     fn classify_api_path(raw_path: &str) -> ApiPathClass {
         let trimmed = raw_path.trim();
         let path_only = trimmed.split(['?', '#']).next().unwrap_or("");
-        let stripped = path_only.strip_prefix('/').unwrap_or(path_only);
+        let stripped = path_only.trim_start_matches('/');
         let mut segments = stripped.split('/');
         let Some(version) = segments.next() else {
             return ApiPathClass::Passthrough;
@@ -783,7 +854,7 @@ mod unix_impl {
                 Err(err) => return ShimOutcome::err(format!("{err:#}")),
             },
             Some(file_path) => match read_bounded_file(Path::new(file_path)) {
-                Ok(bytes) => Some(bytes),
+                Ok((bytes, _mode)) => Some(bytes),
                 Err(err) => return ShimOutcome::err(format!("{err:#}")),
             },
         };
@@ -842,17 +913,57 @@ mod unix_impl {
         sandbox_args: &[String],
         stdin_override: Option<Bytes>,
     ) -> ShimOutcome {
-        let Some((subcmd, rest)) = sandbox_args.split_first() else {
+        let Some(sub_idx) = find_sandbox_subcommand_index(sandbox_args) else {
             return ShimOutcome::err("missing 'vercel sandbox' subcommand");
         };
-        match subcmd.as_str() {
-            "read" => handle_sandbox_read(conn, leading_scope, rest).await,
-            "write" => handle_sandbox_write(conn, leading_scope, rest, stdin_override).await,
-            "copy" | "cp" => handle_sandbox_copy(conn, leading_scope, rest).await,
+        let subcmd = sandbox_args[sub_idx].as_str();
+        let mut combined = Vec::with_capacity(sandbox_args.len().saturating_sub(1));
+        combined.extend_from_slice(&sandbox_args[..sub_idx]);
+        combined.extend_from_slice(&sandbox_args[sub_idx + 1..]);
+        match subcmd {
+            "read" => handle_sandbox_read(conn, leading_scope, &combined).await,
+            "write" => handle_sandbox_write(conn, leading_scope, &combined, stdin_override).await,
+            "copy" | "cp" => handle_sandbox_copy(conn, leading_scope, &combined).await,
             other => ShimOutcome::err(format!(
                 "local guest-sandbox shim does not support 'vercel sandbox {other}'"
             )),
         }
+    }
+
+    fn find_sandbox_subcommand_index(rest: &[String]) -> Option<usize> {
+        let mut idx = 0;
+        while idx < rest.len() {
+            let arg = rest[idx].as_str();
+            if !arg.starts_with('-') || arg == "-" {
+                return Some(idx);
+            }
+            if arg.contains('=') {
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                arg,
+                "--scope"
+                    | "-S"
+                    | "--team"
+                    | "-T"
+                    | "--project"
+                    | "-p"
+                    | "--token"
+                    | "-t"
+                    | "--cwd"
+                    | "--local-config"
+                    | "-A"
+                    | "--global-config"
+                    | "-Q"
+                    | "--api"
+            ) {
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+        }
+        None
     }
 
     struct ParsedSandboxFlags {
@@ -1187,11 +1298,10 @@ mod unix_impl {
             }
             (None, Some((sandbox, remote_path))) => {
                 let local_path = Path::new(src);
-                let bytes = match read_bounded_file(local_path) {
-                    Ok(bytes) => bytes,
+                let (bytes, mode) = match read_bounded_file(local_path) {
+                    Ok(read) => read,
                     Err(err) => return ShimOutcome::err(format!("{err:#}")),
                 };
-                let mode = std::fs::metadata(local_path).map_or(0o644, |meta| meta.mode() & 0o777);
                 match write_remote_file(
                     conn,
                     sandbox,
@@ -1300,20 +1410,58 @@ mod unix_impl {
         Ok(Bytes::from(buf))
     }
 
-    fn read_bounded_file(path: &Path) -> anyhow::Result<Bytes> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("open input file {}", path.display()))?;
+    fn strip_trailing_path_separators(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut components: Vec<Component<'_>> = path.components().collect();
+        while components.len() > 1 && matches!(components.last(), Some(Component::CurDir)) {
+            components.pop();
+        }
+        let mut rebuilt = PathBuf::new();
+        for component in components {
+            rebuilt.push(component.as_os_str());
+        }
+        if rebuilt.as_os_str().is_empty() {
+            path.to_path_buf()
+        } else {
+            rebuilt
+        }
+    }
+
+    fn read_bounded_file(path: &Path) -> anyhow::Result<(Bytes, u32)> {
+        let normalized = strip_trailing_path_separators(path);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&normalized)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    anyhow::anyhow!(
+                        "refusing to follow symlink input file {}",
+                        normalized.display()
+                    )
+                } else {
+                    anyhow::Error::new(err)
+                        .context(format!("open input file {}", normalized.display()))
+                }
+            })?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat input file {}", normalized.display()))?;
+        if !meta.is_file() {
+            bail!("input file {} must be a regular file", normalized.display());
+        }
+        let mode = meta.mode() & 0o777;
         let mut buf = Vec::new();
         file.take((MAX_STDIN_BODY_BYTES + 1) as u64)
             .read_to_end(&mut buf)
-            .with_context(|| format!("read input file {}", path.display()))?;
+            .with_context(|| format!("read input file {}", normalized.display()))?;
         if buf.len() > MAX_STDIN_BODY_BYTES {
             bail!(
                 "input file {} exceeds {MAX_STDIN_BODY_BYTES} bytes",
-                path.display()
+                normalized.display()
             );
         }
-        Ok(Bytes::from(buf))
+        Ok((Bytes::from(buf), mode))
     }
 
     fn format_http_error(resp: &DaemonHttpResponse) -> ShimOutcome {
@@ -1400,6 +1548,7 @@ mod unix_impl {
         }
 
         #[test]
+        #[allow(clippy::too_many_lines)]
         fn path_first_classification_never_falls_through_on_local_paths() {
             // Disabled env always passes through.
             assert_eq!(
@@ -1472,6 +1621,58 @@ mod unix_impl {
                     RouteDecision::Passthrough
                 );
             }
+
+            // Documented or unknown options before command/endpoint must never bypass local routing.
+            assert!(matches!(
+                classify_command(&s(&["--project", "prj_1", "api", "/v2/sandboxes"]), true),
+                RouteDecision::LocalApi { .. }
+            ));
+            assert!(matches!(
+                classify_command(
+                    &s(&[
+                        "--unknown-flag",
+                        "api",
+                        "/v2/sandboxes/sbx_1",
+                        "-X",
+                        "DELETE"
+                    ]),
+                    true
+                ),
+                RouteDecision::LocalError(_)
+            ));
+            assert!(matches!(
+                classify_command(
+                    &s(&["--unknown-flag", "sandbox", "read", "sbx_1", "/a"]),
+                    true
+                ),
+                RouteDecision::LocalError(_)
+            ));
+            assert!(matches!(
+                classify_command(&s(&["api", "--generate", "curl", "/v2/sandboxes"]), true),
+                RouteDecision::LocalApi { .. }
+            ));
+            assert!(matches!(
+                classify_command(
+                    &s(&["api", "--spec-url", "https://example.com", "/v2/sandboxes"]),
+                    true
+                ),
+                RouteDecision::LocalApi { .. }
+            ));
+            assert!(matches!(
+                classify_command(&s(&["api", "//v2/sandboxes/sbx_1", "-X", "DELETE"]), true),
+                RouteDecision::LocalApi { .. }
+            ));
+            assert!(matches!(
+                classify_command(&s(&["api", "//v2/sandboxes/drives/d1", "-X", "GET"]), true),
+                RouteDecision::LocalError(ref msg) if msg.contains("(501)")
+            ));
+            assert!(matches!(
+                classify_command(
+                    &s(&["sandbox", "--scope", "team_1", "read", "sbx_1", "/tmp/a"]),
+                    true
+                ),
+                RouteDecision::LocalSandboxCmd { .. }
+            ));
         }
 
         #[test]
@@ -1702,6 +1903,7 @@ mod unix_impl {
         }
 
         #[tokio::test]
+        #[allow(clippy::too_many_lines)]
         async fn sandbox_write_read_and_copy_roundtrip_binary_data() {
             let token = "fs-shim-token";
             let (endpoint, handle) = spawn_test_daemon(token).await;
@@ -1806,6 +2008,28 @@ mod unix_impl {
             .await;
             assert_eq!(verify.exit_code, 0, "stderr: {}", verify.stderr);
             assert_eq!(verify.stdout, payload2);
+
+            // Symlink uploads must be rejected (O_NOFOLLOW) so untrusted workspace symlinks cannot
+            // exfiltrate host files into the sandbox.
+            let secret_host_file = tmp.path().join("host-secret.txt");
+            std::fs::write(&secret_host_file, b"host-only-secret").unwrap();
+            let evil_link = tmp.path().join("workspace-link.txt");
+            std::os::unix::fs::symlink(&secret_host_file, &evil_link).unwrap();
+            let symlink_copy_args = s(&[
+                "sandbox",
+                "copy",
+                evil_link.to_str().unwrap(),
+                "fs-demo:/tmp/exfil.txt",
+            ]);
+            let symlink_copy =
+                execute_local_decision(classify_command(&symlink_copy_args, true), &env, None)
+                    .await;
+            assert_eq!(symlink_copy.exit_code, 1);
+            assert!(
+                symlink_copy.stderr.contains("refusing to follow symlink"),
+                "expected symlink rejection, got: {}",
+                symlink_copy.stderr
+            );
 
             handle.abort();
         }
