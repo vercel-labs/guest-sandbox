@@ -185,6 +185,7 @@ pub struct DaemonState {
     pub(crate) sandbox_lifecycle: SandboxLifecycleLocks,
     pub(crate) mutation_admission: MutationAdmission,
     pub(crate) scb: scb::ScbRegistry,
+    pub(crate) sdk_timeouts: Arc<sandbox_sdk::SdkCommandTimeouts>,
     pub(crate) shutdown_token: tokio_util::sync::CancellationToken,
     pub(crate) pty_sessions: Arc<Semaphore>,
 }
@@ -205,6 +206,7 @@ impl DaemonState {
             sandbox_lifecycle: SandboxLifecycleLocks::default(),
             mutation_admission: MutationAdmission::new(),
             scb: scb::ScbRegistry::default(),
+            sdk_timeouts: Arc::new(sandbox_sdk::SdkCommandTimeouts::default()),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             pty_sessions: Arc::new(Semaphore::new(MAX_CONCURRENT_PTY_SESSIONS)),
         }
@@ -345,6 +347,7 @@ impl DaemonState {
         let state = self.clone();
         self.run_admitted_provider_operation("delete sandbox", move |provider| async move {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
+            state.sdk_timeouts.cancel_sandbox(sandbox_id);
             state.scb.teardown_sandbox(sandbox_id).await;
             let sandbox = provider.delete_sandbox(sandbox_id).await?;
             if delete_orphan_snapshots {
@@ -362,6 +365,7 @@ impl DaemonState {
         let state = self.clone();
         self.run_admitted_provider_operation("stop sandbox", move |provider| async move {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
+            state.sdk_timeouts.cancel_sandbox(sandbox_id);
             state.scb.teardown_sandbox(sandbox_id).await;
             provider.stop_sandbox(sandbox_id).await
         })
@@ -378,6 +382,7 @@ impl DaemonState {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
             match provider.resolve_session(session_id).await? {
                 ResolvedSession::Current(current) if current.id == sandbox_id => {
+                    state.sdk_timeouts.cancel_sandbox(sandbox_id);
                     state.scb.teardown_sandbox(sandbox_id).await;
                     let stopped = provider.stop_sandbox(sandbox_id).await?;
                     Ok(ResolvedSession::Current(stopped))
@@ -3129,13 +3134,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sdk_facade_detached_command_timeout_signals_still_running_command() {
+    async fn sdk_facade_waited_command_sigterm_handler_exiting_zero_reports_124() {
+        let provider = TimeoutSignalProvider::new(15).with_exit_code(0);
+        let signals = provider.signals();
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        let response = app
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                Some(json!({
+                    "command": "sh",
+                    "args": ["-c", "trap 'exit 0' TERM; sleep 30"],
+                    "wait": true,
+                    "logs": true,
+                    "timeout": 40
+                })),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let lines = response_text(response)
+            .await
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.last().unwrap()["command"]["exitCode"], json!(124));
+        assert_eq!(*signals.lock().unwrap(), vec![15]);
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_waited_command_timeout_does_not_double_wait_after_slow_sigterm() {
+        let provider = TimeoutSignalProvider::new(9).with_signal_delay(Duration::from_millis(520));
+        let signals = provider.signals();
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        let started = tokio::time::Instant::now();
+        let response = app
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                Some(json!({
+                    "command": "sleep",
+                    "args": ["30"],
+                    "wait": true,
+                    "timeout": 40
+                })),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "timeout escalated too slowly after SIGTERM already spent the grace window: {:?}",
+            started.elapsed()
+        );
+        let lines = response_text(response)
+            .await
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.last().unwrap()["command"]["exitCode"], json!(124));
+        assert_eq!(*signals.lock().unwrap(), vec![15, 9]);
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_detached_command_timeout_reports_124_on_readback() {
         let provider = TimeoutSignalProvider::new(15);
         let signals = provider.signals();
         let app = api_router(DaemonState::new(provider));
         let sandbox_name = create_sdk_sandbox(&app).await;
 
         let response = app
+            .clone()
             .oneshot(request(
                 "POST",
                 &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
@@ -3150,8 +3225,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
+        let command_id = json_body::<Value>(response).await["command"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(*signals.lock().unwrap(), vec![15]);
+
+        let readback = app
+            .oneshot(request(
+                "GET",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd/{command_id}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(readback.status(), StatusCode::OK);
+        assert_eq!(
+            json_body::<Value>(readback).await["command"]["exitCode"],
+            json!(124)
+        );
     }
 
     #[tokio::test]
@@ -3581,7 +3675,9 @@ mod tests {
         inner: InMemorySandboxProvider,
         signals: Arc<Mutex<Vec<i32>>>,
         terminate_on_signal: i32,
-        terminated: Arc<Mutex<bool>>,
+        exit_code_override: Option<i32>,
+        signal_delay: Duration,
+        terminated: Arc<Mutex<Option<i32>>>,
     }
 
     impl TimeoutSignalProvider {
@@ -3590,8 +3686,20 @@ mod tests {
                 inner: InMemorySandboxProvider::new(),
                 signals: Arc::new(Mutex::new(Vec::new())),
                 terminate_on_signal,
-                terminated: Arc::new(Mutex::new(false)),
+                exit_code_override: None,
+                signal_delay: Duration::ZERO,
+                terminated: Arc::new(Mutex::new(None)),
             }
+        }
+
+        fn with_exit_code(mut self, exit_code: i32) -> Self {
+            self.exit_code_override = Some(exit_code);
+            self
+        }
+
+        fn with_signal_delay(mut self, delay: Duration) -> Self {
+            self.signal_delay = delay;
+            self
         }
 
         fn signals(&self) -> Arc<Mutex<Vec<i32>>> {
@@ -3637,13 +3745,14 @@ mod tests {
             let terminated = Arc::clone(&self.terminated);
             Box::pin(async move {
                 let mut command = inner.get_command(sandbox_id, command_id, wait).await?;
-                if *terminated.lock().unwrap() {
+                let exit_code = *terminated.lock().unwrap();
+                if let Some(exit_code) = exit_code {
                     command.status = CommandStatus::Exited;
                     command.finished_at_unix_ms = command
                         .finished_at_unix_ms
                         .or(command.started_at_unix_ms)
                         .or(Some(0));
-                    command.exit_code = Some(137);
+                    command.exit_code = Some(exit_code);
                 } else {
                     if wait.wait {
                         let delay = wait
@@ -3670,19 +3779,25 @@ mod tests {
             let signals = Arc::clone(&self.signals);
             let terminated = Arc::clone(&self.terminated);
             let terminate_on_signal = self.terminate_on_signal;
+            let exit_code_override = self.exit_code_override;
+            let signal_delay = self.signal_delay;
             Box::pin(async move {
                 signals.lock().unwrap().push(signal);
+                if signal != terminate_on_signal && !signal_delay.is_zero() {
+                    tokio::time::sleep(signal_delay).await;
+                }
                 let mut command = inner
                     .get_command(sandbox_id, command_id, CommandWait::default())
                     .await?;
                 if signal == terminate_on_signal {
-                    *terminated.lock().unwrap() = true;
+                    let exit_code = exit_code_override.unwrap_or(128 + signal);
+                    *terminated.lock().unwrap() = Some(exit_code);
                     command.status = CommandStatus::Exited;
                     command.finished_at_unix_ms = command
                         .finished_at_unix_ms
                         .or(command.started_at_unix_ms)
                         .or(Some(0));
-                    command.exit_code = Some(128 + signal);
+                    command.exit_code = Some(exit_code);
                 } else {
                     command.status = CommandStatus::Running;
                     command.finished_at_unix_ms = None;

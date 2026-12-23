@@ -1278,7 +1278,7 @@ impl SandboxAgent for ProtocolAgent {
                     command_id,
                     CommandWait {
                         wait: true,
-                        timeout_ms: Some(5000),
+                        timeout_ms: Some(500),
                     },
                     now_unix_ms,
                 )?;
