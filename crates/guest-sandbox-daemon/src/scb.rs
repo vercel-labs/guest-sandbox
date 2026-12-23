@@ -2,7 +2,7 @@
 //! (plus backward-compatible `/v1/local/sandboxes/{id}/grants`) handlers.
 
 use crate::{
-    sandbox_sdk::{ActiveSessionGuard, SessionTarget},
+    session::{ActiveSessionGuard, SessionTarget},
     DaemonError, DaemonState,
 };
 use axum::{

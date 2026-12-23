@@ -17,10 +17,11 @@ interfaces, and failure semantics.
 - [RFC 0012: Credential Binding for Sandbox Egress](stage-2/0012-credential-binding-for-sandbox-egress.md) (Stage 2):
   Implementing the canonical
   [Sandbox Credential Binding (SCB) v0.1](https://sandbox-credential-binding.labs.vercel.dev)
-  specification (`guest-sandbox-scb`, `/v1/local/sandboxes/{id}/grants`, and
-  CLI `--grant`) via placeholder/inject credential grants, host-side secret
-  resolution, and capability-negotiated HTTPS substitution in
-  `guest-sandbox-net` (supersedes RFC 0010 for credential binding).
+  specification (`guest-sandbox-scb`, `/v1/local/sessions/{sessionId}/grants`
+  with `/v1/local/sandboxes/{id}/grants` alias, and CLI `--grant`) via
+  placeholder/inject credential grants, host-side secret resolution, and
+  capability-negotiated HTTPS substitution in `guest-sandbox-net` (supersedes
+  RFC 0010 for credential binding).
 - [RFC 0013: Rootless Linux KVM Virtualization with Firecracker](stage-2/0013-linux-kvm-provider.md) (Stage 2):
   Adding rootless Linux KVM microVM support (`x86_64`, `arm64`, and WSL2)
   behind `ProcessSpawner` using Firecracker, PID 1 `eth0` (`IFF_TAP`) bridged
@@ -40,7 +41,8 @@ interfaces, and failure semantics.
   `snapshot {create, ls, rm}`, `grants`, `daemon`, `env`, `doctor`, `runtime`,
   `image`), `.gitignore`-aware `--copy` with fail-closed `.git/config`
   sanitization, built-in `--grant` SCB presets, protocol v6 interactive PTY
-  support over `GET /v1/local/sandboxes/{sandbox_id}/pty`, and opt-in host
+  support over `GET /v1/local/sessions/{sessionId}/pty` (with
+  `/v1/local/sandboxes/{sandbox_id}/pty` alias), and opt-in host
   directory mounts (`--mount` on macOS VirtioFS, Phase 2B).
 - [RFC 0016: Cross-Platform `Sandbox.fork()`](stage-2/0016-sandbox-fork.md) (Stage 2):
   Implementing `@vercel/sandbox`-compatible `Sandbox.fork()`
