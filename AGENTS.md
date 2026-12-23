@@ -113,3 +113,24 @@ Treat these invariants as hard boundaries; do not weaken them for convenience:
 3. **Ground docs examples in live code.** Verify documented CLI flags, JSON
    schemas, and `@vercel/sandbox` snippets against clap definitions, daemon
    handlers, and real SDK types rather than writing from memory.
+
+## Release & macOS Signing Policy
+
+1. **Keep `runtime-lock.json` pinned to the current notarized `vz-runner`.**
+   `runners.vz.build_key` must match
+   `./tools/guest-sandbox-vz/build.sh --print-build-key` and `runners.vz.signing`
+   must be `"developer-id-notarized"` before cutting any `v*` release. Do not
+   bypass the `release.yml` preflight check or downgrade signing to `ad-hoc`.
+   When a PR modifies `tools/guest-sandbox-vz/`, merge it to `main` first (which
+   auto-triggers `.github/workflows/vz-runner-ghcr.yml` with `developer-id`),
+   let the signed release publish, and immediately follow up with a PR updating
+   `runners.vz` in `runtime-lock.json`.
+2. **Hand off `Apple code signing (main-only)` approvals immediately.** Every
+   workflow job that uses the `Apple code signing (main-only)` environment
+   (`vz-runner-ghcr.yml`, `release.yml`, `macos-signing-check.yml`) pauses for a
+   required reviewer before signing runs. Whenever you trigger or merge a change
+   that starts one of those workflows, look up the created Actions run ID right
+   away and give the maintainer the direct
+   `https://github.com/vercel-labs/guest-sandbox/actions/runs/<id>` link so they
+   can click **Review deployments → Approve and deploy** instead of leaving the
+   run silently queued.

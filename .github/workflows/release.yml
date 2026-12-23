@@ -60,6 +60,40 @@ jobs:
             echo "tag=$tag"
             echo "dry_run=$dry_run"
           } >> "$GITHUB_OUTPUT"
+      - name: Verify runtime-lock.json vz-runner freshness and signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/vz-runner-ghcr.yml
+        run: |
+          set -euo pipefail
+          actual_key="$(./tools/guest-sandbox-vz/build.sh --print-build-key)"
+          locked_key="$(jq -r '.runners.vz.build_key // ""' runtime-lock.json)"
+          locked_signing="$(jq -r '.runners.vz.signing // ""' runtime-lock.json)"
+          release_tag="runtime-vz-runner-${actual_key}"
+
+          if [ "$actual_key" = "$locked_key" ] && [ "$locked_signing" = "developer-id-notarized" ]; then
+            echo "Verified runtime-lock.json pins current developer-id-notarized vz-runner (${locked_key})."
+            exit 0
+          fi
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            next_step="Release \`${release_tag}\` is already published. Update \`runners.vz\` in \`runtime-lock.json\` from its \`vz-runner-manifest.json\` on \`main\`, then re-tag or re-run the release."
+          else
+            next_step="Publish the signed \`vz-runner\` from \`main\` via \`gh workflow run vz-runner-ghcr.yml --repo ${GITHUB_REPOSITORY} --ref main -f signing_mode=developer-id\` (send the direct run link from ${WORKFLOW_URL} to a required reviewer to approve \`Apple code signing (main-only)\`), update \`runners.vz\` in \`runtime-lock.json\` on \`main\`, then re-tag or re-run the release."
+          fi
+
+          echo "::error title=Refusing to release with stale or non-notarized vz-runner pin::Expected runtime-lock.json runners.vz.build_key=${actual_key} and signing=developer-id-notarized, found build_key=${locked_key} and signing=${locked_signing}. Maintainer policy requires shipping the current Developer ID notarized vz-runner; do not bypass this check or downgrade to ad-hoc. ${next_step}"
+          {
+            echo "### Release blocked: \`runtime-lock.json\` \`vz-runner\` pin is stale or not notarized"
+            echo ""
+            echo "- Expected \`build_key\`: \`${actual_key}\` (found \`${locked_key}\`)"
+            echo "- Expected \`signing\`: \`developer-id-notarized\` (found \`${locked_signing}\`)"
+            echo ""
+            echo "**Maintainer policy:** Do not bypass this preflight check or fall back to \`ad-hoc\` signing."
+            echo ""
+            echo "**Intended fix:** ${next_step}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   build-unix:
     name: Build ${{ matrix.target }}
