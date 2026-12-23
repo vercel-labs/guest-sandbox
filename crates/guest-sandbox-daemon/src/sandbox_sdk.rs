@@ -66,6 +66,8 @@ struct PendingSdkCommandTimeout {
 #[derive(Default)]
 struct SdkCommandTimeoutState {
     pending: HashMap<(SandboxId, CommandId), PendingSdkCommandTimeout>,
+    in_flight: HashSet<(SandboxId, CommandId)>,
+    reserved: usize,
     timed_out_set: HashSet<(SandboxId, CommandId)>,
     timed_out_order: VecDeque<(SandboxId, CommandId)>,
     worker_active: bool,
@@ -78,33 +80,24 @@ pub(crate) struct SdkCommandTimeouts {
     notify: Notify,
 }
 
-impl SdkCommandTimeouts {
-    fn ensure_detached_capacity(&self) -> Result<(), SandboxError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.pending.len() >= MAX_PENDING_SDK_COMMAND_TIMEOUTS {
-            return Err(SandboxError::invalid_request(format!(
-                "too many pending detached command timeouts (limit {MAX_PENDING_SDK_COMMAND_TIMEOUTS})"
-            )));
-        }
-        Ok(())
-    }
+struct SdkCommandTimeoutReservation {
+    state: DaemonState,
+    timeout: Duration,
+    committed: bool,
+}
 
-    fn schedule_detached(
-        &self,
-        state: &DaemonState,
-        pinned: PinnedSession,
-        command_id: CommandId,
-        timeout: Duration,
-    ) {
-        let deadline = tokio::time::Instant::now() + timeout;
+impl SdkCommandTimeoutReservation {
+    fn commit(mut self, pinned: PinnedSession, command_id: CommandId) {
+        self.committed = true;
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let should_spawn = {
             let mut guard = self
+                .state
+                .sdk_timeouts
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.reserved = guard.reserved.saturating_sub(1);
             guard.pending.insert(
                 (pinned.sandbox_id, command_id),
                 PendingSdkCommandTimeout { deadline, pinned },
@@ -117,13 +110,69 @@ impl SdkCommandTimeouts {
             }
         };
         if should_spawn {
-            let worker_state = state.clone();
+            let worker_state = self.state.clone();
             tokio::spawn(async move {
-                run_detached_sdk_command_timeout_worker(worker_state).await;
+                run_sdk_command_timeout_worker(worker_state).await;
             });
         } else {
-            self.notify.notify_one();
+            self.state.sdk_timeouts.notify.notify_one();
         }
+    }
+}
+
+impl Drop for SdkCommandTimeoutReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self
+                .state
+                .sdk_timeouts
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.reserved = guard.reserved.saturating_sub(1);
+        }
+    }
+}
+
+struct InFlightTimeoutGuard {
+    state: DaemonState,
+    key: (SandboxId, CommandId),
+}
+
+impl Drop for InFlightTimeoutGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .sdk_timeouts
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight.remove(&self.key);
+    }
+}
+
+impl SdkCommandTimeouts {
+    fn reserve(
+        &self,
+        state: &DaemonState,
+        timeout: Duration,
+    ) -> Result<SdkCommandTimeoutReservation, SandboxError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard.pending.len() + guard.in_flight.len() + guard.reserved;
+        if active >= MAX_PENDING_SDK_COMMAND_TIMEOUTS {
+            return Err(SandboxError::invalid_request(format!(
+                "too many active command timeouts (limit {MAX_PENDING_SDK_COMMAND_TIMEOUTS})"
+            )));
+        }
+        guard.reserved += 1;
+        Ok(SdkCommandTimeoutReservation {
+            state: state.clone(),
+            timeout,
+            committed: false,
+        })
     }
 
     fn mark_timed_out(&self, sandbox_id: SandboxId, command_id: CommandId) {
@@ -189,7 +238,7 @@ impl SdkCommandTimeouts {
     }
 }
 
-async fn run_detached_sdk_command_timeout_worker(state: DaemonState) {
+async fn run_sdk_command_timeout_worker(state: DaemonState) {
     loop {
         let next = {
             let mut guard = state
@@ -197,6 +246,11 @@ async fn run_detached_sdk_command_timeout_worker(state: DaemonState) {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutdown_token.is_cancelled() {
+                guard.pending.clear();
+                guard.worker_active = false;
+                return;
+            }
             let now = tokio::time::Instant::now();
             let mut due = Vec::new();
             let mut earliest: Option<tokio::time::Instant> = None;
@@ -211,8 +265,9 @@ async fn run_detached_sdk_command_timeout_worker(state: DaemonState) {
                 }
             }
             if !due.is_empty() {
-                for (key, _) in &due {
-                    guard.pending.remove(key);
+                for &(key, _) in &due {
+                    guard.pending.remove(&key);
+                    guard.in_flight.insert(key);
                 }
                 Ok(due)
             } else if let Some(deadline) = earliest {
@@ -225,18 +280,18 @@ async fn run_detached_sdk_command_timeout_worker(state: DaemonState) {
 
         match next {
             Ok(due) => {
-                for ((_, command_id), entry) in due {
-                    if state.shutdown_token.is_cancelled() {
-                        let mut guard = state
-                            .sdk_timeouts
-                            .inner
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.pending.clear();
-                        guard.worker_active = false;
-                        return;
-                    }
-                    let _ = terminate_timed_out_sdk_command(&state, entry.pinned, command_id).await;
+                for ((sandbox_id, command_id), entry) in due {
+                    let in_flight = InFlightTimeoutGuard {
+                        state: state.clone(),
+                        key: (sandbox_id, command_id),
+                    };
+                    let task_state = state.clone();
+                    tokio::spawn(async move {
+                        let _in_flight = in_flight;
+                        let _ =
+                            terminate_timed_out_sdk_command(&task_state, entry.pinned, command_id)
+                                .await;
+                    });
                 }
             }
             Err(deadline) => {
@@ -1202,11 +1257,15 @@ async fn sdk_create_command(
     let should_wait = request.wait.unwrap_or(false);
     let include_logs = request.logs;
     let explicit_timeout_ms = request.timeout;
-    if !should_wait && explicit_timeout_ms.is_some() {
-        state.sdk_timeouts.ensure_detached_capacity()?;
-    }
+    let timeout_reservation = explicit_timeout_ms
+        .map(|timeout_ms| {
+            state
+                .sdk_timeouts
+                .reserve(&state, Duration::from_millis(timeout_ms))
+        })
+        .transpose()?;
     let mut request = sdk_create_command_request(request);
-    let command = observe_sdk_provider_result(
+    let mut command = observe_sdk_provider_result(
         "create_command",
         pinned.sandbox_id,
         run_admitted_pinned_session_operation(
@@ -1218,49 +1277,41 @@ async fn sdk_create_command(
                 for (key, value) in grant_env {
                     request.env.entry(key).or_insert(value);
                 }
-                state
+                let command = state
                     .provider
                     .create_command(pinned.sandbox_id, request)
-                    .await
+                    .await?;
+                if let Some(reservation) = timeout_reservation {
+                    if command.exit_code.is_none() {
+                        reservation.commit(pinned, command.id);
+                    }
+                }
+                Ok(command)
             },
         )
         .await,
     )?;
     let default_cwd = command_response_default_cwd(&state, pinned.sandbox_id, &command).await?;
     if should_wait {
-        let command = if command.exit_code.is_some() {
-            command
-        } else {
-            match wait_for_sdk_command(
+        if command.exit_code.is_none() {
+            command = wait_for_sdk_command(
                 &state,
                 pinned,
                 command.id,
                 sdk_command_wait_duration(explicit_timeout_ms),
             )
-            .await
-            {
-                Ok(finished) => finished,
-                Err(DaemonError::Sandbox(error))
-                    if explicit_timeout_ms.is_some()
-                        && error.code() == SandboxErrorCode::Timeout =>
-                {
-                    terminate_timed_out_sdk_command(&state, pinned, command.id).await?
-                }
-                Err(error) => return Err(error),
-            }
-        };
+            .await?;
+        }
+        if command.exit_code.is_some() {
+            state
+                .sdk_timeouts
+                .cancel_command(pinned.sandbox_id, command.id);
+            state
+                .sdk_timeouts
+                .normalize_exit_code(pinned.sandbox_id, &mut command);
+        }
         sdk_command_stream_response(&command, pinned.session_id, include_logs, &default_cwd)
     } else {
-        if let Some(timeout_ms) = explicit_timeout_ms {
-            if command.exit_code.is_none() {
-                state.sdk_timeouts.schedule_detached(
-                    &state,
-                    pinned,
-                    command.id,
-                    Duration::from_millis(timeout_ms),
-                );
-            }
-        }
         Ok((
             StatusCode::CREATED,
             Json(sdk_command_response(
@@ -1380,7 +1431,9 @@ async fn sdk_get_command_logs(
 
 fn sdk_command_wait_duration(explicit_timeout_ms: Option<u64>) -> Duration {
     explicit_timeout_ms
-        .map_or(COMMAND_READBACK_DEFAULT_TIMEOUT, Duration::from_millis)
+        .map_or(COMMAND_READBACK_DEFAULT_TIMEOUT, |timeout_ms| {
+            Duration::from_millis(timeout_ms).saturating_add(SDK_COMMAND_WAIT_GRACE)
+        })
         .min(SDK_COMMAND_WAIT_CEILING)
 }
 
@@ -3087,11 +3140,11 @@ mod tests {
     }
 
     #[test]
-    fn sdk_explicit_long_wait_honors_the_requested_timeout() {
+    fn sdk_explicit_long_wait_includes_the_requested_timeout_and_grace() {
         let timeout = Duration::from_hours(48);
         assert_eq!(
             sdk_command_wait_duration(Some(u64::try_from(timeout.as_millis()).unwrap())),
-            timeout
+            timeout + SDK_COMMAND_WAIT_GRACE
         );
     }
 

@@ -3249,6 +3249,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_facade_cancelled_waited_request_still_enforces_timeout() {
+        let provider = TimeoutSignalProvider::new(15);
+        let signals = provider.signals();
+        let created_commands = provider.created_commands();
+        let created_notify = provider.created_notify();
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_name = create_sdk_sandbox(&app).await;
+
+        // Drive the request until create_command completes, then drop the HTTP
+        // future to simulate a client disconnect before the timeout expires.
+        {
+            let request_future = app.clone().oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd"),
+                Some(json!({
+                    "command": "sleep",
+                    "args": ["30"],
+                    "wait": true,
+                    "timeout": 60
+                })),
+            ));
+            tokio::pin!(request_future);
+
+            tokio::select! {
+                _ = &mut request_future => panic!("waited command should not finish before cancellation"),
+                () = created_notify.notified() => {}
+            }
+        }
+
+        let command_id = *created_commands
+            .lock()
+            .unwrap()
+            .first()
+            .expect("command created before cancellation");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*signals.lock().unwrap(), vec![15]);
+
+        let readback = app
+            .oneshot(request(
+                "GET",
+                &format!("/v2/sandboxes/sessions/{sandbox_name}/cmd/{command_id}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(readback.status(), StatusCode::OK);
+        assert_eq!(
+            json_body::<Value>(readback).await["command"]["exitCode"],
+            json!(124)
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_facade_concurrent_timeouts_do_not_delay_other_sandboxes() {
+        let provider = TimeoutSignalProvider::new(15);
+        let app = api_router(DaemonState::new(provider));
+        let sandbox_a = create_sdk_sandbox(&app).await;
+        let sandbox_b = create_sdk_sandbox(&app).await;
+
+        // Sandbox A ignores SIGTERM and must wait out the 500ms grace period before SIGKILL.
+        let slow_response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_a}/cmd"),
+                Some(json!({
+                    "command": "ignore-term",
+                    "args": [],
+                    "wait": false,
+                    "timeout": 20
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(slow_response.status(), StatusCode::CREATED);
+        let slow_command_id = json_body::<Value>(slow_response).await["command"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Sandbox B terminates promptly on SIGTERM and must not be delayed by Sandbox A's 500ms grace window.
+        let started = tokio::time::Instant::now();
+        let fast_response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/v2/sandboxes/sessions/{sandbox_b}/cmd"),
+                Some(json!({
+                    "command": "sleep",
+                    "args": ["30"],
+                    "wait": true,
+                    "timeout": 40
+                })),
+            ))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(fast_response.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "unrelated sandbox timeout was delayed by another sandbox's SIGTERM grace window: {elapsed:?}"
+        );
+        let lines = response_text(fast_response)
+            .await
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.last().unwrap()["command"]["exitCode"], json!(124));
+
+        // Verify Sandbox A's command still escalates to SIGKILL and reports 124.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let slow_readback = app
+            .oneshot(request(
+                "GET",
+                &format!("/v2/sandboxes/sessions/{sandbox_a}/cmd/{slow_command_id}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(slow_readback.status(), StatusCode::OK);
+        assert_eq!(
+            json_body::<Value>(slow_readback).await["command"]["exitCode"],
+            json!(124)
+        );
+    }
+
+    #[tokio::test]
     async fn sdk_facade_decodes_gzip_tar_file_writes() {
         let provider = RecordingWriteProvider::new();
         let writes = provider.writes();
@@ -3677,7 +3806,10 @@ mod tests {
         terminate_on_signal: i32,
         exit_code_override: Option<i32>,
         signal_delay: Duration,
-        terminated: Arc<Mutex<Option<i32>>>,
+        terminated: Arc<Mutex<std::collections::HashMap<CommandId, i32>>>,
+        command_terminate_signals: Arc<Mutex<std::collections::HashMap<CommandId, i32>>>,
+        created_commands: Arc<Mutex<Vec<CommandId>>>,
+        created_notify: Arc<tokio::sync::Notify>,
     }
 
     impl TimeoutSignalProvider {
@@ -3688,7 +3820,10 @@ mod tests {
                 terminate_on_signal,
                 exit_code_override: None,
                 signal_delay: Duration::ZERO,
-                terminated: Arc::new(Mutex::new(None)),
+                terminated: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                command_terminate_signals: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                created_commands: Arc::new(Mutex::new(Vec::new())),
+                created_notify: Arc::new(tokio::sync::Notify::new()),
             }
         }
 
@@ -3704,6 +3839,14 @@ mod tests {
 
         fn signals(&self) -> Arc<Mutex<Vec<i32>>> {
             Arc::clone(&self.signals)
+        }
+
+        fn created_commands(&self) -> Arc<Mutex<Vec<CommandId>>> {
+            Arc::clone(&self.created_commands)
+        }
+
+        fn created_notify(&self) -> Arc<tokio::sync::Notify> {
+            Arc::clone(&self.created_notify)
         }
     }
 
@@ -3726,11 +3869,27 @@ mod tests {
             request: CreateCommandRequest,
         ) -> ProviderFuture<'_, CommandInfo> {
             let inner = self.inner.clone();
+            let command_terminate_signals = Arc::clone(&self.command_terminate_signals);
+            let created_commands = Arc::clone(&self.created_commands);
+            let created_notify = Arc::clone(&self.created_notify);
+            let default_terminate_on_signal = self.terminate_on_signal;
+            let ignores_term = request.argv.first().is_some_and(|arg| arg == "ignore-term");
             Box::pin(async move {
                 let mut command = inner.create_command(sandbox_id, request).await?;
                 command.status = CommandStatus::Running;
                 command.finished_at_unix_ms = None;
                 command.exit_code = None;
+                let terminate_signal = if ignores_term {
+                    9
+                } else {
+                    default_terminate_on_signal
+                };
+                command_terminate_signals
+                    .lock()
+                    .unwrap()
+                    .insert(command.id, terminate_signal);
+                created_commands.lock().unwrap().push(command.id);
+                created_notify.notify_waiters();
                 Ok(command)
             })
         }
@@ -3745,7 +3904,7 @@ mod tests {
             let terminated = Arc::clone(&self.terminated);
             Box::pin(async move {
                 let mut command = inner.get_command(sandbox_id, command_id, wait).await?;
-                let exit_code = *terminated.lock().unwrap();
+                let exit_code = terminated.lock().unwrap().get(&command_id).copied();
                 if let Some(exit_code) = exit_code {
                     command.status = CommandStatus::Exited;
                     command.finished_at_unix_ms = command
@@ -3778,7 +3937,13 @@ mod tests {
             let inner = self.inner.clone();
             let signals = Arc::clone(&self.signals);
             let terminated = Arc::clone(&self.terminated);
-            let terminate_on_signal = self.terminate_on_signal;
+            let terminate_on_signal = self
+                .command_terminate_signals
+                .lock()
+                .unwrap()
+                .get(&command_id)
+                .copied()
+                .unwrap_or(self.terminate_on_signal);
             let exit_code_override = self.exit_code_override;
             let signal_delay = self.signal_delay;
             Box::pin(async move {
@@ -3791,7 +3956,7 @@ mod tests {
                     .await?;
                 if signal == terminate_on_signal {
                     let exit_code = exit_code_override.unwrap_or(128 + signal);
-                    *terminated.lock().unwrap() = Some(exit_code);
+                    terminated.lock().unwrap().insert(command_id, exit_code);
                     command.status = CommandStatus::Exited;
                     command.finished_at_unix_ms = command
                         .finished_at_unix_ms
