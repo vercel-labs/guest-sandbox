@@ -2,7 +2,7 @@
 //! and backward-compatible `GET /v1/local/sandboxes/{sandbox_id}/pty`).
 
 use crate::{
-    sandbox_sdk::{ActiveSessionGuard, PinnedSession, SessionTarget},
+    session::{ActiveSessionGuard, PinnedSession, SessionTarget},
     DaemonError, DaemonState,
 };
 use axum::{

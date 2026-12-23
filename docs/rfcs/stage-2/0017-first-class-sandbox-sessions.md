@@ -68,7 +68,7 @@ That design had a structural hole: a spontaneous VM or network backend crash tra
 
 ### 3. Drift from hosted Vercel Sandbox and SCB
 
-Upstream hosted Vercel Sandbox (`@vercel/sandbox` 5.x, `vercel/api#126640`, `#126701`, `#126652`) explicitly separates `sandbox` (the durable resource for lifecycle, disk, snapshots, fork, and resume) from `sandboxSession` (an ephemeral `se_`-prefixed execution incarnation with its own authorization boundary and `sourceSessionId` snapshot provenance). Likewise, Sandbox Credential Binding (`SCB-7.4`) specifies that credential grants are bound to a single live session and must not survive session termination or bleed into a successor incarnation. Keeping `session.id == sandbox.id` left `guest-sandbox` unable to uphold either contract cleanly—and blocked any future session-scoped bearer token model because there was no session identity to bind a token to.
+Upstream hosted Vercel Sandbox (`@vercel/sandbox` 5.x) explicitly separates `sandbox` (the durable resource for lifecycle, disk, snapshots, fork, and resume) from `sandboxSession` (an ephemeral `se_`-prefixed execution incarnation with its own authorization boundary and `sourceSessionId` snapshot provenance). Likewise, Sandbox Credential Binding (`SCB-7.4`) specifies that credential grants are bound to a single live session and must not survive session termination or bleed into a successor incarnation. Keeping `session.id == sandbox.id` left `guest-sandbox` unable to uphold either contract cleanly—and blocked any future session-scoped bearer token model because there was no session identity to bind a token to.
 
 ## Guide-Level Explanation
 
@@ -200,8 +200,8 @@ The exact HTTP behavior by route class is summarized below:
 | `POST /v2/sandboxes/sessions/{id}/{extend-timeout,network-policy}`                       | applies to live session                                                                                      | `200` (updates persisted config before resume)                        | `410 sandbox_stopped`                                  | `404 session_not_found`                            |
 | `GET` / `POST /v2/sandboxes/sessions/{id}/services`                                      | reads/updates live service bindings                                                                          | `200` (`services: []`) on `GET`; `409 conflict` on `POST`             | `410 sandbox_stopped`                                  | `404 session_not_found`                            |
 | `PUT` / `GET` / `DELETE /v1/local/sessions/{id}/grants{,/{grant_id}}`                    | operates on live session's SCB grants                                                                        | `410 sandbox_stopped` (`PUT`/`DELETE`); `200` (`grants: []`) on `GET` | `410 sandbox_stopped`                                  | `404 session_not_found`                            |
-| `GET /v1/local/sessions/{id}/pty` (WebSocket)                                            | `101 Switching Protocols`                                                                                    | `409 conflict` (not running)                                          | `410 sandbox_stopped`                                  | `404 session_not_found`                            |
-| `/v1/local/sandboxes/{id}/{grants,pty}` (alias)                                          | resolves name/UUID to current session, or enforces strict `SessionId` fencing when `{id}` parses as `se_...` | same as above                                                         | `410 sandbox_stopped` (for `se_...`)                   | `404 sandbox_name_not_found` / `session_not_found` |
+| `GET /v1/local/sessions/{id}/pty` (WebSocket)                                            | `101 Switching Protocols`                                                                                    | `410 sandbox_stopped` (`409 conflict` for other non-running states)   | `410 sandbox_stopped`                                  | `404 session_not_found`                            |
+| `/v1/local/sandboxes/{id}/{grants,pty}` (alias)                                          | resolves name/UUID to current session, or enforces strict `SessionId` fencing when `{id}` parses as `se_...` | same as above (`409 conflict` for bare name/UUID on stopped PTY)      | `410 sandbox_stopped` (for `se_...`)                   | `404 sandbox_name_not_found` / `session_not_found` |
 
 Response payloads consistently emit the real session identity:
 
@@ -254,10 +254,10 @@ In `crates/guest-sandbox-cli`:
 
 ## Implementation Status (Phase 1)
 
-Phase 1 is implemented and verified on the `wycats/sandbox-sessions` branch:
+Phase 1 is implemented and verified on `main`:
 
 - **Core contract, errors, persistence, and network shutdown signal:** `crates/guest-sandbox-core/src/{contract.rs, error.rs, provider.rs}` and `crates/guest-sandbox-core/src/runtime/{disk.rs, engine.rs, network.rs, services.rs, state.rs}`.
-- **Daemon session fencing, TOCTOU locks, crash-safe `ScbRegistry`, and canonical `/v1/local/sessions/{sessionId}/{grants,pty}` routes:** `crates/guest-sandbox-daemon/src/{lib.rs, sandbox_sdk.rs, scb.rs, pty_ws.rs}`.
+- **Daemon session fencing, TOCTOU locks, crash-safe `ScbRegistry`, and canonical `/v1/local/sessions/{sessionId}/{grants,pty}` routes:** `crates/guest-sandbox-daemon/src/{lib.rs, session.rs, sandbox_sdk/, scb.rs, pty_ws.rs}`.
 - **CLI & TypeScript client adoption:** `crates/guest-sandbox-cli/src/{run_cmd.rs, sandbox_cmd.rs, pty_client.rs}` and `packages/guest-sandbox-client/src/sandbox.ts` (`sandbox.sandboxId` returns durable `sandbox.name` distinct from rotating `sandbox.sessionId`, and grants methods target `/v1/local/sessions/{sessionId}/grants`).
 - **End-to-end integration coverage:** `crates/guest-sandbox-daemon/tests/sandbox_sessions.rs` tests session rotation across `create`/`stop`/`resume`/`fork`, retired-session `GET` and idempotent `POST /stop`, `410 sandbox_stopped` fencing across all runtime and local endpoints, `404 session_not_found` rejection of bare names/UUIDs on session routes, `retired_sessions` persistence across daemon restarts, deterministic legacy `sandbox.json` upgrades, and spontaneous `Running` -> `Failed` SCB grant revocation and refresh halt.
 
@@ -265,7 +265,7 @@ Phase 1 is implemented and verified on the `wycats/sandbox-sessions` branch:
 
 Today, `guest-sandbox-daemon` authorizes every request against a single daemon-wide bearer token stored in `runtime.json` (`authorize` in `crates/guest-sandbox-daemon/src/lib.rs`). Separating `sandbox` from `sandboxSession` in Phase 1 establishes the identity boundary needed for a two-tier session-scoped token model in Phase 2, which is intentionally deferred from this branch:
 
-1. **Session-owner token (`sandboxSession` full tier):** Scoped to a single `SessionId` and matching hosted Vercel Sandbox's `sandboxSession` permission set (`vercel/api#126640`): `GET` session, `POST /stop`, `/cmd`, `/fs/*`, `/extend-timeout`, `/snapshot`, `/network-policy`, `/services`, `/v1/local/sessions/{sessionId}/pty`, and `/v1/local/sessions/{sessionId}/grants`. Cannot create, list, fork, resume, or delete sandboxes or access any other session.
+1. **Session-owner token (`sandboxSession` full tier):** Scoped to a single `SessionId` and matching hosted Vercel Sandbox's `sandboxSession` permission set: `GET` session, `POST /stop`, `/cmd`, `/fs/*`, `/extend-timeout`, `/snapshot`, `/network-policy`, `/services`, `/v1/local/sessions/{sessionId}/pty`, and `/v1/local/sessions/{sessionId}/grants`. Cannot create, list, fork, resume, or delete sandboxes or access any other session.
 2. **Attenuated exec-only delegation token:** Scoped to a single `SessionId` with execution-only operations (`cmd`, `fs`, `logs`, `pty`)—explicitly excluding `grants`, `network-policy`, `services`, `stop`, and `snapshot` unless opted in. This allows an agent orchestrator to hand a worker or sub-agent direct execution access to one session without delegating credential-broker mutation, egress policy expansion, or lifecycle control.
 
 Because Phase 1 already binds all runtime and SCB state to `SessionId` and retires sessions atomically on `stop`/`resume`, Phase 2 tokens can be invalidated automatically when their bound `SessionId` stops or crashes without re-architecting any provider state.
@@ -274,7 +274,6 @@ Because Phase 1 already binds all runtime and SCB state to `SessionId` and retir
 
 - **Two identifiers to track for callers using raw HTTP:** Callers talking directly to the HTTP API can no longer pass a sandbox name to `/v2/sandboxes/sessions/{id}/*`; they must extract `session.id` (or `sandbox.currentSessionId`) from `create`, `fork`, or `GET /v2/sandboxes/{name}`. `@vercel/sandbox` 5.x and `guest-sandbox-cli` already do this, and `/v1/local/sandboxes/{id}/{grants,pty}` preserves ergonomic name-based addressing for operator tooling, so the friction falls strictly on hand-rolled HTTP scripts.
 - **Bounded retired-session window:** After 32 stop/resume cycles on the same persistent sandbox, the 33rd resume evicts the oldest `RetiredSessionInfo` entry from `sandbox.json`, causing that very old `SessionId` to return `404 session_not_found` instead of `410 sandbox_stopped`. In both cases the stale caller is safely denied access to the live VM; only the distinction between "retired" and "unknown" ages out past 32 boots.
-- **Minor status-code asymmetry on stopped current sessions for PTY:** A retired session returns `410 Gone` (`sandbox_stopped`) on `GET /v1/local/sessions/{id}/pty`, whereas a _current_ session that is `Stopped` (not yet resumed) currently returns `409 Conflict` from `upgrade_pty_ws` (`pty_ws.rs`) rather than `410 Gone`. Aligning that single branch is straightforward if clients expect uniform `410` across all stopped-session endpoints.
 
 ## Rationale and Alternatives
 
@@ -298,7 +297,7 @@ For a local developer daemon, introducing a second storage engine and migration 
 
 ## Prior Art
 
-Hosted Vercel Sandbox (`@vercel/sandbox` 5.x, `vercel/api#126640`, `#126701`, `#126652`) directly informs the `sandbox` vs. `sandboxSession` split, the `se_`-prefixed session identifier format, `sandbox.currentSessionId`, `snapshot.sourceSessionId`, and the permission boundary planned for Phase 2. Sandbox Credential Binding v0.1 (`SCB-7.4`, RFC 0012) establishes the requirement that ephemeral credential grants bind strictly to one live session and fail closed across stop, resume, fork, and crash.
+Hosted Vercel Sandbox (`@vercel/sandbox` 5.x) directly informs the `sandbox` vs. `sandboxSession` split, the `se_`-prefixed session identifier format, `sandbox.currentSessionId`, `snapshot.sourceSessionId`, and the permission boundary planned for Phase 2. Sandbox Credential Binding v0.1 (`SCB-7.4`, RFC 0012) establishes the requirement that ephemeral credential grants bind strictly to one live session and fail closed across stop, resume, fork, and crash.
 
 Internally, `guest-sandbox-core` already used monotonic `(incarnation, runtime_generation)` `Fence` values (`crates/guest-sandbox-core/src/runtime/state.rs`) to guard in-process async failure callbacks and inter-sandbox service bindings against stale mutations across stop/resume. RFC 0017 extends that same fencing philosophy from internal provider state out to the public HTTP, WebSocket, and SCB boundaries.
 
@@ -317,7 +316,3 @@ For the attenuated exec-only token tier, should `POST /fs/write` and `POST /fs/m
 ### `GET /v2/sandboxes/sessions` historical visibility
 
 Currently, `GET /v2/sandboxes/sessions` returns only each sandbox's `current_session_id`, while `GET /v2/sandboxes/sessions/{sessionId}` resolves both current and retired sessions. Before stabilizing Phase 2 or expanding audit tooling, we should confirm whether `@vercel/sandbox` 5.x expects `GET /v2/sandboxes/sessions?name=<sandbox>` to include `retired_sessions` entries in addition to the current session.
-
-### Uniform `410 sandbox_stopped` on stopped current PTY sessions
-
-As noted in `Drawbacks`, `GET /v1/local/sessions/{sessionId}/pty` currently returns `410 Gone` (`sandbox_stopped`) for retired sessions and `409 Conflict` for a current session whose status is `Stopped`. Before promoting this RFC to Stage 3, we should decide whether to align `upgrade_pty_ws` with `scb.rs` and `sandbox_sdk.rs` so any `Stopped` session (current or retired) consistently yields `410 sandbox_stopped`.
