@@ -3,12 +3,13 @@
 
 use crate::{
     session::{ActiveSessionGuard, PinnedSession, SessionTarget},
+    tokens::{now_unix_ms, AuthPrincipal},
     DaemonError, DaemonState,
 };
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        Path, State,
+        Extension, Path, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::sync::CancellationToken;
 
 const PTY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PTY_MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
@@ -64,20 +66,24 @@ struct InteractiveStartFrame {
 async fn local_session_pty_ws(
     State(state): State<DaemonState>,
     Path(session_ref): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, DaemonError> {
-    upgrade_pty_ws(state, headers, ws, &session_ref, true).await
+    let token_revocation = principal.and_then(|Extension(p)| p.session_revocation());
+    upgrade_pty_ws(state, headers, ws, &session_ref, true, token_revocation).await
 }
 
 /// Handle `GET /v1/local/sandboxes/{sandbox_id}/pty` WebSocket upgrades.
 async fn local_pty_ws(
     State(state): State<DaemonState>,
     Path(sandbox_ref): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, DaemonError> {
-    upgrade_pty_ws(state, headers, ws, &sandbox_ref, false).await
+    let token_revocation = principal.and_then(|Extension(p)| p.session_revocation());
+    upgrade_pty_ws(state, headers, ws, &sandbox_ref, false, token_revocation).await
 }
 
 async fn upgrade_pty_ws(
@@ -86,6 +92,7 @@ async fn upgrade_pty_ws(
     ws: WebSocketUpgrade,
     target_ref: &str,
     strict_session: bool,
+    token_revocation: Option<(CancellationToken, Option<u64>)>,
 ) -> Result<Response, DaemonError> {
     if headers.contains_key(header::ORIGIN) {
         return Ok((
@@ -140,9 +147,25 @@ async fn upgrade_pty_ws(
             .into_response());
     };
 
-    Ok(ws
-        .max_message_size(128 * 1024)
-        .on_upgrade(move |socket| handle_pty_ws_session(state, pinned, permit, socket)))
+    Ok(ws.max_message_size(128 * 1024).on_upgrade(move |socket| {
+        handle_pty_ws_session(state, pinned, permit, token_revocation, socket)
+    }))
+}
+
+async fn wait_token_invalidated(revocation: Option<&(CancellationToken, Option<u64>)>) {
+    let Some((cancel_token, expires_at_unix_ms)) = revocation else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if let Some(exp_ms) = *expires_at_unix_ms {
+        let remaining_ms = exp_ms.saturating_sub(now_unix_ms());
+        tokio::select! {
+            () = cancel_token.cancelled() => {}
+            () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {}
+        }
+    } else {
+        cancel_token.cancelled().await;
+    }
 }
 
 /// Truncate a WebSocket close reason to at most 123 UTF-8 bytes (RFC 6455 control frame limit).
@@ -183,6 +206,7 @@ async fn handle_pty_ws_session(
     state: DaemonState,
     pinned: PinnedSession,
     _session_permit: OwnedSemaphorePermit,
+    token_revocation: Option<(CancellationToken, Option<u64>)>,
     mut socket: WebSocket,
 ) {
     let shutdown = state.shutdown_token.clone();
@@ -192,6 +216,10 @@ async fn handle_pty_ws_session(
         let start_msg = tokio::select! {
             () = shutdown.cancelled() => {
                 send_close_reason(&mut socket, WS_CLOSE_GOING_AWAY, "daemon shutting down").await;
+                return;
+            }
+            () = wait_token_invalidated(token_revocation.as_ref()) => {
+                send_close_reason(&mut socket, WS_CLOSE_POLICY_VIOLATION, "session token revoked or expired").await;
                 return;
             }
             res = tokio::time::timeout_at(deadline, socket.recv()) => {
@@ -268,6 +296,10 @@ async fn handle_pty_ws_session(
     let open_result = tokio::select! {
         () = shutdown.cancelled() => {
             send_close_reason(&mut socket, WS_CLOSE_GOING_AWAY, "daemon shutting down").await;
+            return;
+        }
+        () = wait_token_invalidated(token_revocation.as_ref()) => {
+            send_close_reason(&mut socket, WS_CLOSE_POLICY_VIOLATION, "session token revoked or expired").await;
             return;
         }
         res = async {
@@ -363,6 +395,13 @@ async fn handle_pty_ws_session(
                 }))).await;
                 break;
             }
+            () = wait_token_invalidated(token_revocation.as_ref()) => {
+                let _ = ws_sink.send(Message::Close(Some(CloseFrame {
+                    code: WS_CLOSE_POLICY_VIOLATION,
+                    reason: "session token revoked or expired".into(),
+                }))).await;
+                break;
+            }
             guest_frame = guest_rx.recv() => {
                 match guest_frame {
                     Some(Ok(Some(PtyFrame::Data(bytes)))) => {
@@ -412,6 +451,13 @@ async fn handle_pty_ws_session(
                         let _ = ws_sink.send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_GOING_AWAY,
                             reason: "daemon shutting down".into(),
+                        }))).await;
+                        break;
+                    }
+                    () = wait_token_invalidated(token_revocation.as_ref()) => {
+                        let _ = ws_sink.send(Message::Close(Some(CloseFrame {
+                            code: WS_CLOSE_POLICY_VIOLATION,
+                            reason: "session token revoked or expired".into(),
                         }))).await;
                         break;
                     }

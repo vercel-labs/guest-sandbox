@@ -21,12 +21,18 @@ export {
   getCapabilities,
   sessionGrants,
   sessionServices,
+  sessionTokens,
+  type CreateSessionTokenInput,
+  type CreateSessionTokenResult,
   type DaemonCapabilities,
   type DaemonGrantSummary,
   type ProviderCapabilities,
   type RevokeSessionGrantResult,
+  type RevokeSessionTokenResult,
   type SandboxServiceBinding,
   type SandboxServiceRegistrationSpec,
+  type SessionTokenRole,
+  type SessionTokenSummary,
   type SetSessionGrantsResult,
 } from "./local.ts";
 

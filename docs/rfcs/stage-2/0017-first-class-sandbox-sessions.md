@@ -261,14 +261,18 @@ Phase 1 is implemented and verified on `main`:
 - **CLI & TypeScript client adoption:** `crates/guest-sandbox-cli/src/{run_cmd.rs, sandbox_cmd.rs, pty_client.rs}` and `packages/guest-sandbox-client/src/sandbox.ts` (`sandbox.sandboxId` returns durable `sandbox.name` distinct from rotating `sandbox.sessionId`, and grants methods target `/v1/local/sessions/{sessionId}/grants`).
 - **End-to-end integration coverage:** `crates/guest-sandbox-daemon/tests/sandbox_sessions.rs` tests session rotation across `create`/`stop`/`resume`/`fork`, retired-session `GET` and idempotent `POST /stop`, `410 sandbox_stopped` fencing across all runtime and local endpoints, `404 session_not_found` rejection of bare names/UUIDs on session routes, `retired_sessions` persistence across daemon restarts, deterministic legacy `sandbox.json` upgrades, and spontaneous `Running` -> `Failed` SCB grant revocation and refresh halt.
 
-## Phase 2 Scope (Deferred): Session-Scoped Bearer Tokens
+## Phase 2 Implementation: Session-Scoped Bearer Tokens
 
-Today, `guest-sandbox-daemon` authorizes every request against a single daemon-wide bearer token stored in `runtime.json` (`authorize` in `crates/guest-sandbox-daemon/src/lib.rs`). Separating `sandbox` from `sandboxSession` in Phase 1 establishes the identity boundary needed for a two-tier session-scoped token model in Phase 2, which is intentionally deferred from this branch:
+Phase 2 is implemented on `main` (`crates/guest-sandbox-daemon/src/tokens.rs`, `crates/guest-sandbox-cli/src/tokens.rs`, and `packages/guest-sandbox-client/src/local.ts`):
 
-1. **Session-owner token (`sandboxSession` full tier):** Scoped to a single `SessionId` and matching hosted Vercel Sandbox's `sandboxSession` permission set: `GET` session, `POST /stop`, `/cmd`, `/fs/*`, `/extend-timeout`, `/snapshot`, `/network-policy`, `/services`, `/v1/local/sessions/{sessionId}/pty`, and `/v1/local/sessions/{sessionId}/grants`. Cannot create, list, fork, resume, or delete sandboxes or access any other session.
-2. **Attenuated exec-only delegation token:** Scoped to a single `SessionId` with execution-only operations (`cmd`, `fs`, `logs`, `pty`)—explicitly excluding `grants`, `network-policy`, `services`, `stop`, and `snapshot` unless opted in. This allows an agent orchestrator to hand a worker or sub-agent direct execution access to one session without delegating credential-broker mutation, egress policy expansion, or lifecycle control.
-
-Because Phase 1 already binds all runtime and SCB state to `SessionId` and retires sessions atomically on `stop`/`resume`, Phase 2 tokens can be invalidated automatically when their bound `SessionId` stops or crashes without re-architecting any provider state.
+1. **Three session-scoped tiers (`owner`, `exec`, `read`):**
+   - **`owner`:** Full control over its single bound `SessionId` (`/v2/sandboxes/sessions/{sessionId}/*` including `stop`, `snapshot`, `extend-timeout`, `network-policy`, `services`, `cmd`, `fs/*`, plus `/v1/local/sessions/{sessionId}/{grants,pty,tokens}`) and read-only `GET /health` + `GET /capabilities`. May list tokens and delegate or revoke attenuated `exec`/`read` tokens for its own session, but cannot mint or revoke `owner` tokens, touch other sessions, or invoke daemon/sandbox-level routes (`/v2/sandboxes`, `/v1/local/shutdown`, `/v1/local/sandboxes/*`).
+   - **`exec`:** Execution access to its bound `SessionId` (`GET` session, `cmd`, `cmd/{id}`, `cmd/{id}/{logs,kill,stdin}`, `interactive`, `fs/{read,write,mkdir}`, `/v1/local/sessions/{sessionId}/pty`, `GET /health`, `GET /capabilities`). Denied `403` on `grants`, `network-policy`, `services`, `stop`, `extend-timeout`, `snapshot`, `tokens`, and any other session.
+   - **`read`:** Read-only inspection of its bound `SessionId` (`GET` session, `GET /cmd/{id}`, `GET /cmd/{id}/logs`, `POST /fs/read`, `GET /health`, `GET /capabilities`). Denied `403` on all mutating/exec/PTY/control-plane routes.
+2. **Opaque SHA-256-hashed tokens & structural invalidation:**
+   - Tokens (`gs_ses_<64 hex>`) are minted via `POST /v1/local/sessions/{sessionId}/tokens`, listed secret-free via `GET`, and revoked via `DELETE /v1/local/sessions/{sessionId}/tokens/{tokenId}` (and exposed via `guest-sandbox token {create,ls,revoke}` and `sessionTokens` in `@vercel-labs/guest-sandbox-client`).
+   - Delegated child tokens inherit and cannot exceed their parent `owner` token's `expiresAt`, and revoking an `owner` token cascade-revokes its delegated children.
+   - Every request checks live `SessionId` status via `provider.resolve_session`, and active PTY WebSockets race the token's `CancellationToken` and expiry deadline so revoking, expiring, stopping, resuming, or crashing a session terminates active PTY streams immediately (`1008`).
 
 ## Drawbacks
 
@@ -303,15 +307,7 @@ Internally, `guest-sandbox-core` already used monotonic `(incarnation, runtime_g
 
 ## Unresolved Questions
 
-Phase 1 has no unresolved questions. The following questions remain open for Phase 2 (session-scoped bearer tokens) before implementation begins:
-
-### Token minting surface and format
-
-Should session-scoped bearer tokens be minted via a dedicated local daemon endpoint (for example `POST /v1/local/sessions/{sessionId}/tokens` with `{ "role": "owner" | "exec", "expiresInMs": ... }`), or optionally returned inline from `POST /v2/sandboxes` and `GET /v2/sandboxes/{name}?resume=true`? We also need to decide whether tokens are opaque random secrets stored in daemon memory (allowing instant revocation and zero crypto-key management) or HMAC-signed structured tokens carrying `(session_id, scope, exp)`.
-
-### Delegation attenuation defaults
-
-For the attenuated exec-only token tier, should `POST /fs/write` and `POST /fs/mkdir` be included by default alongside `POST /cmd` and `GET /pty`, or should Phase 2 distinguish read-only inspection (`GET /cmd/*`, `POST /fs/read`, `GET /logs`) from mutating execution (`POST /cmd`, `POST /fs/write`, `POST /fs/mkdir`, `GET /pty`)?
+Both Phase 1 and Phase 2 (session-scoped bearer tokens: `owner`, `exec`, `read`) are now implemented. One minor historical-listing question remains open for future work:
 
 ### `GET /v2/sandboxes/sessions` historical visibility
 

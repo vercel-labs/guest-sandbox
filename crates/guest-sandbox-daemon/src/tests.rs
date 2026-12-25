@@ -8,6 +8,7 @@ use crate::sandbox_sdk::{
 };
 use crate::server::{serve_bounded_http_with_limits, serve_owned};
 use axum::body::Body;
+use axum::http::{header, Request};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use guest_sandbox_core::{
     CommandId, CommandInfo, CommandStatus, CommandWait, SandboxId, SandboxStatus,
@@ -220,6 +221,11 @@ async fn daemon_authenticates_and_exposes_only_sandbox_surface() {
             "authorizationHeader": true,
             "boundedLeases": true,
             "leaseExpiryHeader": "X-Guest-Sandbox-Lease-Expires-At",
+            "sessionTokens": {
+                "version": 1,
+                "sessionEndpoint": "/v1/local/sessions/{sessionId}/tokens",
+                "roles": ["owner", "exec", "read"],
+            },
             "serviceRegistration": {
                 "version": 1,
                 "sessionEndpoint": "/v2/sandboxes/sessions/{sessionId}/services",

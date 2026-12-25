@@ -5,11 +5,13 @@ import path from "node:path";
 import { test } from "node:test";
 import { Sandbox, Snapshot } from "@vercel/sandbox";
 import {
+  DaemonApiError,
   createLocalScbBinder,
   getCapabilities,
   localSandboxOptions,
   sessionGrants,
   sessionServices,
+  sessionTokens,
   type ScbGrant,
 } from "../src/index.ts";
 import {
@@ -91,6 +93,10 @@ test(
       assert.equal(
         caps.credentialBroker?.scb?.sessionEndpoint,
         "/v1/local/sessions/{sessionId}/grants",
+      );
+      assert.equal(
+        caps.credentialBroker?.sessionTokens?.sessionEndpoint,
+        "/v1/local/sessions/{sessionId}/tokens",
       );
 
       const sandbox = await Sandbox.create({
@@ -391,6 +397,44 @@ test(
         (error: unknown) =>
           error instanceof Error && error.message.includes("Status code 501"),
       );
+      // RFC 0017 Phase 2: mint owner -> delegate exec/read -> verify boundaries & revocation.
+      const forkedSid = forked.currentSession().sessionId;
+      const ownerMinted = await sessionTokens.create(
+        forkedSid,
+        { role: "owner", label: "sdk-owner" },
+        sdkOptions,
+      );
+      assert.ok(ownerMinted.token.startsWith("gs_ses_"));
+      const ownerOpts = { ...sdkOptions, token: ownerMinted.token };
+      const execMinted = await sessionTokens.create(
+        forkedSid,
+        { role: "exec", label: "sdk-worker" },
+        ownerOpts,
+      );
+      const execOpts = { ...sdkOptions, token: execMinted.token };
+      const listedTokens = await sessionTokens.list(forkedSid, ownerOpts);
+      assert.equal(listedTokens.length, 2);
+
+      // Exec token can read /capabilities but is forbidden (403) from reading services or minting tokens.
+      const execCaps = await getCapabilities(execOpts);
+      assert.ok(execCaps.provider);
+      await assert.rejects(
+        () => sessionServices.list(forkedSid, execOpts),
+        (error: unknown) =>
+          error instanceof DaemonApiError && error.status === 403,
+      );
+      const revokedExec = await sessionTokens.revoke(
+        forkedSid,
+        execMinted.tokenId,
+        ownerOpts,
+      );
+      assert.equal(revokedExec.revoked, true);
+      await assert.rejects(
+        () => getCapabilities(execOpts),
+        (error: unknown) =>
+          error instanceof DaemonApiError && error.status === 401,
+      );
+
       await forked.delete();
       cleanupSandboxes.pop();
 

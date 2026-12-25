@@ -11,6 +11,7 @@ mod scb;
 mod server;
 mod session;
 mod startup;
+mod tokens;
 #[cfg(target_os = "macos")]
 mod vz_runtime;
 #[cfg(target_os = "windows")]
@@ -24,6 +25,7 @@ pub use guest_sandbox_core::{network_policy_to_dial_policy, redacted_policy_to_d
 pub use lifecycle::{run, run_in_memory, run_in_memory_with_listen};
 #[cfg(target_os = "linux")]
 pub use linux_runtime::{prepare_linux_runtime, LinuxRuntimeArtifacts};
+pub use tokens::{SessionTokenRole, SessionTokenSummary};
 #[cfg(target_os = "macos")]
 pub use vz_runtime::{prepare_vz_runtime, VzRuntimeArtifacts};
 #[cfg(target_os = "windows")]
@@ -34,9 +36,9 @@ pub(crate) use expiry::{
 };
 
 use axum::{
-    extract::{Request, State},
-    http::{header, StatusCode},
-    middleware::{self, Next},
+    extract::State,
+    http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -194,6 +196,7 @@ pub struct DaemonState {
     pub(crate) sandbox_lifecycle: SandboxLifecycleLocks,
     pub(crate) mutation_admission: MutationAdmission,
     pub(crate) scb: scb::ScbRegistry,
+    pub(crate) session_tokens: tokens::SessionTokenStore,
     pub(crate) sdk_timeouts: Arc<sandbox_sdk::SdkCommandTimeouts>,
     pub(crate) shutdown_token: tokio_util::sync::CancellationToken,
     pub(crate) pty_sessions: Arc<Semaphore>,
@@ -215,6 +218,7 @@ impl DaemonState {
             sandbox_lifecycle: SandboxLifecycleLocks::default(),
             mutation_admission: MutationAdmission::new(),
             scb: scb::ScbRegistry::default(),
+            session_tokens: tokens::SessionTokenStore::default(),
             sdk_timeouts: Arc::new(sandbox_sdk::SdkCommandTimeouts::default()),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             pty_sessions: Arc::new(Semaphore::new(MAX_CONCURRENT_PTY_SESSIONS)),
@@ -357,6 +361,7 @@ impl DaemonState {
         self.run_admitted_provider_operation("delete sandbox", move |provider| async move {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
             state.sdk_timeouts.cancel_sandbox(sandbox_id);
+            state.session_tokens.revoke_sandbox(sandbox_id);
             state.scb.teardown_sandbox(sandbox_id).await;
             let sandbox = provider.delete_sandbox(sandbox_id).await?;
             if delete_orphan_snapshots {
@@ -375,6 +380,7 @@ impl DaemonState {
         self.run_admitted_provider_operation("stop sandbox", move |provider| async move {
             let _lifecycle = state.sandbox_lifecycle.lock(sandbox_id).await;
             state.sdk_timeouts.cancel_sandbox(sandbox_id);
+            state.session_tokens.revoke_sandbox(sandbox_id);
             state.scb.teardown_sandbox(sandbox_id).await;
             provider.stop_sandbox(sandbox_id).await
         })
@@ -392,6 +398,7 @@ impl DaemonState {
             match provider.resolve_session(session_id).await? {
                 ResolvedSession::Current(current) if current.id == sandbox_id => {
                     state.sdk_timeouts.cancel_sandbox(sandbox_id);
+                    state.session_tokens.revoke_session(session_id);
                     state.scb.teardown_sandbox(sandbox_id).await;
                     let stopped = provider.stop_sandbox(sandbox_id).await?;
                     Ok(ResolvedSession::Current(stopped))
@@ -416,6 +423,7 @@ impl DaemonState {
             if current.status != SandboxStatus::Stopped {
                 return Ok((current, false));
             }
+            state.session_tokens.revoke_sandbox(sandbox_id);
             state.scb.teardown_sandbox(sandbox_id).await;
             let sandbox = provider.resume_sandbox(sandbox_id).await?;
             schedule_expiry(state.clone(), sandbox.id, sandbox.expires_at_unix_ms);
@@ -427,49 +435,32 @@ impl DaemonState {
     pub(crate) async fn shutdown_sandboxes_after_quiescence(
         &self,
     ) -> Result<Vec<SandboxInfo>, SandboxError> {
+        self.session_tokens.revoke_all();
         self.scb.teardown_all().await;
         self.provider.shutdown_sandboxes().await
     }
 }
 
-/// Build the bearer-authenticated daemon router.
+/// Build the bearer-authenticated daemon router (admin token + session-scoped tokens).
 pub fn router(state: DaemonState, token: String) -> Router {
-    api_router(state).layer(middleware::from_fn_with_state(token, authorize))
+    let auth_state = tokens::AuthMiddlewareState::new(state.clone(), token);
+    api_router(state).layer(middleware::from_fn_with_state(
+        auth_state,
+        tokens::authorize,
+    ))
 }
 
 /// Build the unauthenticated daemon API router for in-process tests.
 pub fn api_router(state: DaemonState) -> Router {
-    pty_ws::add_routes(scb::add_routes(sandbox_sdk::add_routes(
-        Router::new()
-            .route("/health", get(health))
-            .route("/capabilities", get(capabilities))
-            .route("/v1/local/shutdown", post(local_shutdown)),
+    tokens::add_routes(pty_ws::add_routes(scb::add_routes(
+        sandbox_sdk::add_routes(
+            Router::new()
+                .route("/health", get(health))
+                .route("/capabilities", get(capabilities))
+                .route("/v1/local/shutdown", post(local_shutdown)),
+        ),
     )))
     .with_state(state)
-}
-
-async fn authorize(State(token): State<String>, request: Request, next: Next) -> Response {
-    let expected = format!("Bearer {token}");
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|actual| constant_time_eq(actual.as_bytes(), expected.as_bytes()));
-    if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    next.run(request).await
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 #[derive(Serialize)]
@@ -498,6 +489,14 @@ async fn capabilities(State(state): State<DaemonState>) -> Result<Json<Value>, D
         (
             "leaseExpiryHeader".to_string(),
             json!("X-Guest-Sandbox-Lease-Expires-At"),
+        ),
+        (
+            "sessionTokens".to_string(),
+            json!({
+                "version": 1,
+                "sessionEndpoint": "/v1/local/sessions/{sessionId}/tokens",
+                "roles": ["owner", "exec", "read"],
+            }),
         ),
     ]);
     if provider

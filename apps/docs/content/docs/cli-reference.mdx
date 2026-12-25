@@ -107,6 +107,21 @@ guest-sandbox grants set "$SANDBOX_ID" --file ./grants.json
 guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway
 ```
 
+### `guest-sandbox token`
+
+Mint, list, or revoke session-scoped bearer tokens (`owner`, `exec`, or `read`) bound to a single running `SessionId`. Tokens are invalidated automatically when their session stops, resumes, or crashes.
+
+```bash
+# Mint an attenuated execution token for a worker (default role: exec)
+EXEC_TOKEN="$(guest-sandbox token create "$SANDBOX_ID" --role exec --ttl-secs 3600 --label worker)"
+
+# List secret-free active token summaries
+guest-sandbox token ls "$SANDBOX_ID"
+
+# Revoke a token immediately (and any attenuated child tokens it delegated)
+guest-sandbox token revoke "$SANDBOX_ID" "$TOKEN_ID"
+```
+
 ## `guest-sandbox-daemon`
 
 Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v4/sandboxes`, `/v3/sandboxes`, `/v2/sandboxes`, `/v1/local/sessions/{id}/grants`, `/v1/local/sessions/{id}/pty`, and `/v1/local/shutdown` over an owner-only Unix domain socket by default (with optional loopback TCP via `--tcp` / `--listen dual|tcp`).

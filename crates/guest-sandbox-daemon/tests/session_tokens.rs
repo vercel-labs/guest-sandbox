@@ -1,0 +1,650 @@
+//! End-to-end integration tests for RFC 0017 Phase 2 session-scoped bearer tokens
+//! (`owner`, `exec`, `read`).
+
+#![allow(clippy::too_many_lines)]
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+};
+use futures_util::{SinkExt, StreamExt};
+use guest_sandbox_core::{
+    CreateSandboxRequest, InMemorySandboxProvider, PtySessionStream, SandboxProvider,
+};
+use guest_sandbox_daemon::{router, DaemonState};
+use guest_sandbox_protocol::{read_pty_frame, write_pty_frame, PtyFrame};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
+use tower::ServiceExt;
+
+const ADMIN_TOKEN: &str = "admin-daemon-secret-token";
+
+async fn send_req(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = if let Some(json_body) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json_body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
+    let provider = InMemorySandboxProvider::new();
+    let sbx1 = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("tok-one".to_string()),
+            persistent: true,
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let sbx2 = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("tok-two".to_string()),
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let sid1 = sbx1.current_session_id.to_string();
+    let sid2 = sbx2.current_session_id.to_string();
+
+    let state = DaemonState::new(provider);
+    let app = router(state, ADMIN_TOKEN.to_string());
+
+    // 0. /capabilities advertises sessionTokens metadata.
+    let (status, caps) =
+        send_req(&app, Method::GET, "/capabilities", Some(ADMIN_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        caps["credentialBroker"]["sessionTokens"]["sessionEndpoint"],
+        "/v1/local/sessions/{sessionId}/tokens"
+    );
+    assert_eq!(
+        caps["credentialBroker"]["sessionTokens"]["roles"],
+        json!(["owner", "exec", "read"])
+    );
+
+    // 1. Admin mints an owner token for session 1; secret is returned once and hidden on GET.
+    let (status, owner_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid1}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "owner", "label": "orchestrator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{owner_minted}");
+    let owner_token = owner_minted["token"].as_str().unwrap().to_owned();
+    let owner_token_id = owner_minted["tokenId"].as_str().unwrap().to_owned();
+    assert!(owner_token.starts_with("gs_ses_"));
+    assert_eq!(owner_minted["role"], "owner");
+    assert_eq!(owner_minted["label"], "orchestrator");
+
+    let (status, list_resp) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v1/local/sessions/{sid1}/tokens"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_resp["tokens"].as_array().unwrap().len(), 1);
+    assert!(
+        list_resp["tokens"][0].get("token").is_none(),
+        "GET /tokens must never echo raw token secrets"
+    );
+
+    // 2. Owner token can delegate attenuated exec and read tokens, but CANNOT mint another owner.
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid1}/tokens"),
+        Some(&owner_token),
+        Some(json!({ "role": "owner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, exec_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid1}/tokens"),
+        Some(&owner_token),
+        Some(json!({ "role": "exec", "label": "worker" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{exec_minted}");
+    let exec_token = exec_minted["token"].as_str().unwrap().to_owned();
+    let exec_token_id = exec_minted["tokenId"].as_str().unwrap().to_owned();
+
+    let (status, read_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid1}/tokens"),
+        Some(&owner_token),
+        Some(json!({ "role": "read", "label": "observer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{read_minted}");
+    let read_token = read_minted["token"].as_str().unwrap().to_owned();
+    let read_token_id = read_minted["tokenId"].as_str().unwrap().to_owned();
+
+    // 3. Exec token can run commands, write/mkdir/read files, and check health/capabilities,
+    //    but is rejected with 403 on control-plane routes, other sessions, and daemon-level routes.
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&exec_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(&app, Method::GET, "/capabilities", Some(&exec_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/fs/mkdir"),
+        Some(&exec_token),
+        Some(json!({ "path": "/vercel/sandbox/sub" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, cmd_resp) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/cmd"),
+        Some(&exec_token),
+        Some(json!({ "command": "echo", "args": ["hello"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{cmd_resp}");
+    let cmd_id = cmd_resp["command"]["id"].as_str().unwrap().to_owned();
+
+    for (method, uri, body) in [
+        (Method::GET, "/v2/sandboxes".to_string(), None),
+        (Method::POST, "/v2/sandboxes".to_string(), Some(json!({}))),
+        (Method::POST, "/v1/local/shutdown".to_string(), None),
+        (Method::GET, format!("/v2/sandboxes/sessions/{sid2}"), None),
+        (
+            Method::GET,
+            format!("/v1/local/sessions/{sid1}/grants"),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/v1/local/sessions/{sid1}/grants"),
+            Some(json!([])),
+        ),
+        (
+            Method::GET,
+            format!("/v1/local/sessions/{sid1}/tokens"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/v1/local/sessions/{sid1}/tokens"),
+            Some(json!({ "role": "read" })),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/stop"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/snapshot"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/extend-timeout"),
+            Some(json!({ "duration": 60_000 })),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/network-policy"),
+            Some(json!({ "mode": "deny-all" })),
+        ),
+        (
+            Method::GET,
+            format!("/v2/sandboxes/sessions/{sid1}/services"),
+            None,
+        ),
+        (
+            Method::GET,
+            "/v1/local/sandboxes/tok-one/grants".to_string(),
+            None,
+        ),
+    ] {
+        let (status, _) = send_req(&app, method.clone(), &uri, Some(&exec_token), body).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "exec token must be forbidden on {method} {uri}"
+        );
+    }
+
+    // 4. Read token can inspect session, commands, logs, and read files,
+    //    but is rejected with 403 on all exec and control-plane routes.
+    let (status, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v2/sandboxes/sessions/{sid1}"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v2/sandboxes/sessions/{sid1}/cmd/{cmd_id}"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v2/sandboxes/sessions/{sid1}/cmd/{cmd_id}/logs"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/fs/read"),
+        Some(&read_token),
+        Some(json!({ "path": "/nonexistent" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/cmd"),
+            Some(json!({ "command": "echo" })),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/cmd/{cmd_id}/kill"),
+            Some(json!({ "signal": 9 })),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/fs/mkdir"),
+            Some(json!({ "path": "/vercel/sandbox/denied" })),
+        ),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/fs/write"),
+            None,
+        ),
+        (Method::GET, format!("/v1/local/sessions/{sid1}/pty"), None),
+        (Method::GET, format!("/v2/sandboxes/sessions/{sid2}"), None),
+        (
+            Method::POST,
+            format!("/v2/sandboxes/sessions/{sid1}/stop"),
+            None,
+        ),
+    ] {
+        let (status, _) = send_req(&app, method.clone(), &uri, Some(&read_token), body).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "read token must be forbidden on {method} {uri}"
+        );
+    }
+
+    // 5. Owner token can access its own session's control-plane routes (services, snapshot,
+    //    extend-timeout, grants, tokens) and revoke exec/read tokens, but cannot revoke owner
+    //    tokens or touch other sessions / daemon-level routes.
+    let (status, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v2/sandboxes/sessions/{sid1}/services"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/extend-timeout"),
+        Some(&owner_token),
+        Some(json!({ "duration": 60_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/snapshot"),
+        Some(&owner_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Owner cannot revoke an owner token or access daemon/other-session routes.
+    let (status, _) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/v1/local/sessions/{sid1}/tokens/{owner_token_id}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/local/shutdown",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_req(&app, Method::GET, "/v2/sandboxes", Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v2/sandboxes/sessions/{sid2}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Owner can revoke its delegated read token immediately.
+    let (status, revoke_resp) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/v1/local/sessions/{sid1}/tokens/{read_token_id}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke_resp["revoked"], true);
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&read_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Admin revoking the owner token cascade-revokes its delegated exec child token too.
+    let (status, cascade_resp) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/v1/local/sessions/{sid1}/tokens/{owner_token_id}"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cascade_resp["revoked"], true);
+    assert!(
+        cascade_resp["tokens"].as_array().unwrap().is_empty(),
+        "cascade revocation should remove delegated child token {exec_token_id}: {cascade_resp}"
+    );
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&exec_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_tokens_enforce_ttl_delegation_cap_and_session_lifecycle_invalidation() {
+    let provider = InMemorySandboxProvider::new();
+    let sbx = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("tok-lifecycle".to_string()),
+            persistent: true,
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let sid = sbx.current_session_id.to_string();
+    let state = DaemonState::new(provider.clone());
+    let app = router(state, ADMIN_TOKEN.to_string());
+
+    // 1. Expiring owner token caps delegated child token TTL and rejects longer TTLs.
+    let (status, owner_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "owner", "expiresInMs": 5_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let owner_token = owner_minted["token"].as_str().unwrap().to_owned();
+    let owner_exp = owner_minted["expiresAt"].as_u64().unwrap();
+
+    // Child requesting longer TTL than parent -> 400 Bad Request.
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(&owner_token),
+        Some(json!({ "role": "exec", "expiresInMs": 60_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Child omitting expiresInMs inherits parent expiresAt.
+    let (status, inherited_child) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(&owner_token),
+        Some(json!({ "role": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(inherited_child["expiresAt"].as_u64(), Some(owner_exp));
+
+    // 2. Short TTL token expires cleanly to 401.
+    let (status, short_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "read", "expiresInMs": 40 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let short_token = short_minted["token"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&short_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Stopping the session invalidates active tokens immediately and rejects new minting with 410.
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid}/stop"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&owner_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, err_body) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "exec" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "{err_body}");
+
+    // 4. Out-of-band provider state transition (e.g. spontaneous VM stop/crash without calling
+    //    DaemonState::stop_session) still invalidates tokens structurally inside `authorize`.
+    let oob_sbx = provider
+        .create_sandbox(CreateSandboxRequest {
+            name: Some("tok-oob".to_string()),
+            persistent: true,
+            ..CreateSandboxRequest::default()
+        })
+        .await
+        .unwrap();
+    let oob_sid = oob_sbx.current_session_id.to_string();
+    let (status, oob_minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{oob_sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "exec" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let oob_token = oob_minted["token"].as_str().unwrap().to_owned();
+
+    // Mutate provider directly (bypassing DaemonState::stop_sandbox) and resume into a new session.
+    provider.stop_sandbox(oob_sbx.id).await.unwrap();
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&oob_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let resumed = provider.resume_sandbox(oob_sbx.id).await.unwrap();
+    assert_ne!(resumed.current_session_id, oob_sbx.current_session_id);
+    // Token bound to the retired session stays rejected even after sandbox resumes.
+    let (status, _) = send_req(&app, Method::GET, "/health", Some(&oob_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn revoking_exec_session_token_closes_live_pty_websocket() {
+    let provider = InMemorySandboxProvider::new().with_pty_handler(Arc::new(|_, _| {
+        let (daemon_side, guest_side) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(guest_side);
+            let _ = write_pty_frame(&mut w, &PtyFrame::Data(b"ready$ ".to_vec())).await;
+            while let Ok(Some(_)) = read_pty_frame(&mut r).await {}
+        });
+        Ok(PtySessionStream::new(daemon_side))
+    }));
+    let sbx = provider
+        .create_sandbox(CreateSandboxRequest::default())
+        .await
+        .unwrap();
+    let sid = sbx.current_session_id.to_string();
+
+    let state = DaemonState::new(provider);
+    let app = router(state, ADMIN_TOKEN.to_string());
+
+    let (status, minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "exec" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let exec_token = minted["token"].as_str().unwrap().to_owned();
+    let exec_token_id = minted["tokenId"].as_str().unwrap().to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_app = app.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, server_app).await.unwrap();
+    });
+
+    let ws_url = format!("ws://{addr}/v1/local/sessions/{sid}/pty");
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {exec_token}").parse().unwrap(),
+    );
+    let (mut ws, _) = connect_async(req).await.expect("exec token connects PTY");
+    ws.send(Message::Text(
+        json!({ "cols": 80, "rows": 24 }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+
+    // Expect Ready frame followed by initial guest prompt.
+    let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(ready_bytes) = first else {
+        panic!("expected binary Ready frame, got {first:?}");
+    };
+    assert_eq!(PtyFrame::decode(&ready_bytes).unwrap(), PtyFrame::Ready);
+
+    let second = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(data_bytes) = second else {
+        panic!("expected binary Data frame, got {second:?}");
+    };
+    assert_eq!(
+        PtyFrame::decode(&data_bytes).unwrap(),
+        PtyFrame::Data(b"ready$ ".to_vec())
+    );
+
+    // Revoke the exec token while the PTY session is open -> WebSocket closes with 1008.
+    let (status, _) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/v1/local/sessions/{sid}/tokens/{exec_token_id}"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("PTY WebSocket must close promptly after token revocation")
+        .expect("stream item")
+        .expect("ws frame");
+    match close_msg {
+        Message::Close(Some(frame)) => {
+            assert_eq!(u16::from(frame.code), 1008);
+            assert!(
+                frame.reason.contains("revoked"),
+                "unexpected close reason: {}",
+                frame.reason
+            );
+        }
+        other => panic!("expected Close(1008) after token revocation, got {other:?}"),
+    }
+
+    server.abort();
+}

@@ -11,6 +11,7 @@ import {
   localSandboxOptions,
   sessionGrants,
   sessionServices,
+  sessionTokens,
 } from "@vercel-labs/guest-sandbox-client";
 
 const local = localSandboxOptions();
@@ -29,6 +30,11 @@ const caps = await getCapabilities(local);
 const sessionId = sandbox.currentSession().sessionId;
 const services = await sessionServices.list(sessionId, local);
 const grants = await sessionGrants.list(sessionId, local);
+const workerToken = await sessionTokens.create(
+  sessionId,
+  { role: "exec", label: "worker" },
+  local,
+);
 
 await sandbox.stop();
 ```
