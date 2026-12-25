@@ -6,15 +6,15 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use guest_sandbox_net::{
     egress::{
         check_outbound_address, classify, execute_passthrough, permits_address, plan_flow,
-        plan_flow_with_services, plan_request, unambiguous_request_path, ClassifyError,
-        ConnectionRegistry, DialContext, EgressAuthority, EgressProxy, FlowClass, FlowCloser,
-        LeafCert, Plan, ServiceConnections, ServiceContext, ServiceKey, Step, CA_PEM_FILE,
-        CA_VALIDITY, LEAF_CACHE_LIMIT, LEAF_VALIDITY, REASON_ALLOW_ALL, REASON_HOST_NOT_ALLOWED,
-        REASON_HOST_PASSTHROUGH, REASON_LOOPBACK_DENIED, REASON_MISSING_IDENTITY,
-        REASON_NO_RULE_MATCHED, REASON_PLAINTEXT_TRANSFORM_REFUSE, REASON_RULE_INSPECTION,
-        REASON_RULE_MATCHED, REASON_SERVICE_DENIED, REASON_SERVICE_FORWARD_REFUSED,
-        REASON_SERVICE_POLICY_REQUIRED, REASON_SUBNET_ALLOWED, REASON_SUBNET_DENIED,
-        REASON_UNCLASSIFIED, SERVICE_TLS_SERVER_NAME,
+        plan_flow_with_services, plan_request, unambiguous_request_path,
+        unambiguous_scoped_headers, ClassifyError, ConnectionRegistry, DialContext,
+        EgressAuthority, EgressProxy, FlowClass, FlowCloser, LeafCert, Plan, ServiceConnections,
+        ServiceContext, ServiceKey, Step, CA_PEM_FILE, CA_VALIDITY, LEAF_CACHE_LIMIT,
+        LEAF_VALIDITY, REASON_ALLOW_ALL, REASON_HOST_NOT_ALLOWED, REASON_HOST_PASSTHROUGH,
+        REASON_LOOPBACK_DENIED, REASON_MISSING_IDENTITY, REASON_NO_RULE_MATCHED,
+        REASON_PLAINTEXT_TRANSFORM_REFUSE, REASON_RULE_INSPECTION, REASON_RULE_MATCHED,
+        REASON_SERVICE_DENIED, REASON_SERVICE_FORWARD_REFUSED, REASON_SERVICE_POLICY_REQUIRED,
+        REASON_SUBNET_ALLOWED, REASON_SUBNET_DENIED, REASON_UNCLASSIFIED, SERVICE_TLS_SERVER_NAME,
     },
     error::NetError,
     policy::{
@@ -1419,6 +1419,16 @@ fn test_credential_path_cannot_change_scope_at_upstream() {
         "/repos/a%2fb",
         "/repos/./a",
         "/repos/a%5cb",
+        "/repos/..;/user",
+        "/repos/..;x=1/user",
+        "/repos/.;x=1/user",
+        "/repos/..%3bx=1/user",
+        "/repos/a%3fb",
+        "/repos/a%23b",
+        "/repos/a%0db",
+        "/repos/a%7fb",
+        "/repos/a%ZZ",
+        "/repos/a%2",
     ] {
         assert!(
             !unambiguous_request_path(path),
@@ -1428,6 +1438,7 @@ fn test_credential_path_cannot_change_scope_at_upstream() {
     for path in [
         "/repos/example/project/issues/1",
         "/repos/name%20with%20space",
+        "/repos/items;sort=asc/1",
         "/",
     ] {
         assert!(
@@ -1435,6 +1446,54 @@ fn test_credential_path_cannot_change_scope_at_upstream() {
             "ordinary path refused: {path}"
         );
     }
+}
+
+#[test]
+fn test_scoped_headers_reject_duplicates_and_connection_nomination() {
+    let snapshot = must_policy(
+        r#"{
+            "mode": "allow_list",
+            "rules": [{
+                "host": "api.example.com",
+                "rules": [{
+                    "match": {"headers": {"X-Scope": "allowed"}},
+                    "transform": [{"name": "Authorization", "value": "Bearer scoped"}]
+                }]
+            }]
+        }"#,
+    );
+    let host_rule = &snapshot.rules[0];
+
+    assert!(unambiguous_scoped_headers(
+        host_rule,
+        &[
+            ("X-Scope".to_string(), "allowed".to_string()),
+            ("X-Other".to_string(), "a".to_string()),
+            ("X-Other".to_string(), "b".to_string()),
+            ("Connection".to_string(), "close".to_string()),
+        ],
+    ));
+    assert!(!unambiguous_scoped_headers(
+        host_rule,
+        &[
+            ("X-Scope".to_string(), "allowed".to_string()),
+            ("x-scope".to_string(), "forbidden".to_string()),
+        ],
+    ));
+    assert!(!unambiguous_scoped_headers(
+        host_rule,
+        &[
+            ("X-Scope".to_string(), "caf\u{00e9}".to_string()),
+            ("X-Scope".to_string(), "allowed".to_string()),
+        ],
+    ));
+    assert!(!unambiguous_scoped_headers(
+        host_rule,
+        &[
+            ("X-Scope".to_string(), "allowed".to_string()),
+            ("Connection".to_string(), "close, x-scope".to_string()),
+        ],
+    ));
 }
 
 // ===========================================================================
