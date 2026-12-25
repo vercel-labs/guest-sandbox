@@ -97,7 +97,7 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
         Some(json!({ "role": "owner", "label": "orchestrator" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{owner_minted}");
+    assert_eq!(status, StatusCode::CREATED);
     let owner_token = owner_minted["token"].as_str().unwrap().to_owned();
     let owner_token_id = owner_minted["tokenId"].as_str().unwrap().to_owned();
     assert!(owner_token.starts_with("gs_ses_"));
@@ -138,7 +138,7 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
         Some(json!({ "role": "exec", "label": "worker" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{exec_minted}");
+    assert_eq!(status, StatusCode::CREATED);
     let exec_token = exec_minted["token"].as_str().unwrap().to_owned();
     let exec_token_id = exec_minted["tokenId"].as_str().unwrap().to_owned();
 
@@ -150,7 +150,7 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
         Some(json!({ "role": "read", "label": "observer" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{read_minted}");
+    assert_eq!(status, StatusCode::CREATED);
     let read_token = read_minted["token"].as_str().unwrap().to_owned();
     let read_token_id = read_minted["tokenId"].as_str().unwrap().to_owned();
 
@@ -181,57 +181,87 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
     assert_eq!(status, StatusCode::CREATED, "{cmd_resp}");
     let cmd_id = cmd_resp["command"]["id"].as_str().unwrap().to_owned();
 
-    for (method, uri, body) in [
-        (Method::GET, "/v2/sandboxes".to_string(), None),
-        (Method::POST, "/v2/sandboxes".to_string(), Some(json!({}))),
-        (Method::POST, "/v1/local/shutdown".to_string(), None),
-        (Method::GET, format!("/v2/sandboxes/sessions/{sid2}"), None),
+    for (case, method, uri, body) in [
         (
+            "list sandboxes",
+            Method::GET,
+            "/v2/sandboxes".to_string(),
+            None,
+        ),
+        (
+            "create sandbox",
+            Method::POST,
+            "/v2/sandboxes".to_string(),
+            Some(json!({})),
+        ),
+        (
+            "local shutdown",
+            Method::POST,
+            "/v1/local/shutdown".to_string(),
+            None,
+        ),
+        (
+            "other session get",
+            Method::GET,
+            format!("/v2/sandboxes/sessions/{sid2}"),
+            None,
+        ),
+        (
+            "list grants",
             Method::GET,
             format!("/v1/local/sessions/{sid1}/grants"),
             None,
         ),
         (
+            "put grants",
             Method::PUT,
             format!("/v1/local/sessions/{sid1}/grants"),
             Some(json!([])),
         ),
         (
+            "list tokens",
             Method::GET,
             format!("/v1/local/sessions/{sid1}/tokens"),
             None,
         ),
         (
+            "create token",
             Method::POST,
             format!("/v1/local/sessions/{sid1}/tokens"),
             Some(json!({ "role": "read" })),
         ),
         (
+            "stop session",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/stop"),
             None,
         ),
         (
+            "snapshot session",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/snapshot"),
             Some(json!({})),
         ),
         (
+            "extend timeout",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/extend-timeout"),
             Some(json!({ "duration": 60_000 })),
         ),
         (
+            "network policy",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/network-policy"),
             Some(json!({ "mode": "deny-all" })),
         ),
         (
+            "list services",
             Method::GET,
             format!("/v2/sandboxes/sessions/{sid1}/services"),
             None,
         ),
         (
+            "sandbox grants alias",
             Method::GET,
             "/v1/local/sandboxes/tok-one/grants".to_string(),
             None,
@@ -241,7 +271,7 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "exec token must be forbidden on {method} {uri}"
+            "exec token must be forbidden on {case} ({method})"
         );
     }
 
@@ -284,30 +314,45 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    for (method, uri, body) in [
+    for (case, method, uri, body) in [
         (
+            "run cmd",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/cmd"),
             Some(json!({ "command": "echo" })),
         ),
         (
+            "kill cmd",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/cmd/{cmd_id}/kill"),
             Some(json!({ "signal": 9 })),
         ),
         (
+            "fs mkdir",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/fs/mkdir"),
             Some(json!({ "path": "/vercel/sandbox/denied" })),
         ),
         (
+            "fs write",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/fs/write"),
             None,
         ),
-        (Method::GET, format!("/v1/local/sessions/{sid1}/pty"), None),
-        (Method::GET, format!("/v2/sandboxes/sessions/{sid2}"), None),
         (
+            "pty ws",
+            Method::GET,
+            format!("/v1/local/sessions/{sid1}/pty"),
+            None,
+        ),
+        (
+            "other session get",
+            Method::GET,
+            format!("/v2/sandboxes/sessions/{sid2}"),
+            None,
+        ),
+        (
+            "stop session",
             Method::POST,
             format!("/v2/sandboxes/sessions/{sid1}/stop"),
             None,
@@ -317,7 +362,7 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "read token must be forbidden on {method} {uri}"
+            "read token must be forbidden on {case} ({method})"
         );
     }
 
