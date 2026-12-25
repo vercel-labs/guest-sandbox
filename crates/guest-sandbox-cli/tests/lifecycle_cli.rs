@@ -113,6 +113,14 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     let start_json: Value =
         serde_json::from_str(&assert_ok(&start_out, "daemon start")).expect("start json");
     assert_eq!(start_json["status"], "running");
+    assert!(
+        start_json["socket"].as_str().is_some(),
+        "default daemon start must report owner-only socket: {start_json}"
+    );
+    assert!(
+        start_json["endpoint"].is_null(),
+        "default daemon start must not bind TCP endpoint without --tcp: {start_json}"
+    );
     let runtime_cfg = start_json["runtimeConfig"].as_str().unwrap().to_owned();
 
     let _guard = DaemonGuard {
@@ -128,14 +136,16 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     let status_json: Value =
         serde_json::from_str(&assert_ok(&status_out, "daemon status")).expect("status json");
     assert_eq!(status_json["running"], true);
+    assert!(status_json["socket"].as_str().is_some());
 
-    // 3. `env --runtime-config ...` (plus `--shell fish` and `--shell powershell`)
+    // 3. `env --runtime-config ...` (default UDS emits GUEST_SANDBOX_SOCKET; `--vercel` rejects UDS-only clearly)
     let env_out = run_cli(
         &["env", "--runtime-config", &runtime_cfg, "--shell", "sh"],
         &base_env,
     );
     let env_stdout = assert_ok(&env_out, "env sh");
-    assert!(env_stdout.contains("export GUEST_SANDBOX_ENDPOINT=http://127.0.0.1:"));
+    assert!(env_stdout.contains("export GUEST_SANDBOX_SOCKET="));
+    assert!(!env_stdout.contains("GUEST_SANDBOX_ENDPOINT"));
     assert!(env_stdout.contains("export GUEST_SANDBOX_TOKEN="));
 
     let env_fish = assert_ok(
@@ -145,7 +155,7 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         ),
         "env fish",
     );
-    assert!(env_fish.contains("set -gx GUEST_SANDBOX_ENDPOINT http://127.0.0.1:"));
+    assert!(env_fish.contains("set -gx GUEST_SANDBOX_SOCKET "));
 
     let env_ps = assert_ok(
         &run_cli(
@@ -160,7 +170,28 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
         ),
         "env powershell",
     );
-    assert!(env_ps.contains("$env:GUEST_SANDBOX_ENDPOINT = 'http://127.0.0.1:"));
+    assert!(env_ps.contains("$env:GUEST_SANDBOX_SOCKET = '"));
+
+    let env_vercel_err = run_cli(
+        &[
+            "env",
+            "--vercel",
+            "--runtime-config",
+            &runtime_cfg,
+            "--shell",
+            "sh",
+        ],
+        &base_env,
+    );
+    assert!(
+        !env_vercel_err.status.success(),
+        "env --vercel against UDS-only daemon must fail with actionable --tcp hint"
+    );
+    assert!(
+        String::from_utf8_lossy(&env_vercel_err.stderr).contains("--tcp"),
+        "expected --tcp hint in stderr: {}",
+        String::from_utf8_lossy(&env_vercel_err.stderr)
+    );
 
     // 4. `create --name demo --persistent --vcpus 2 --memory-mib 2048 -p 3000 --json`
     let create_out = run_cli(
@@ -395,6 +426,47 @@ fn daemon_lifecycle_create_list_exec_cp_snapshot_stop_rm_end_to_end() {
     let ls_after_json: Value =
         serde_json::from_str(&assert_ok(&ls_after, "ls after rm")).expect("ls after json");
     assert_eq!(ls_after_json["sandboxes"].as_array().unwrap().len(), 0);
+
+    // 9b. Starting the idle daemon with `--tcp` upgrades it cleanly to dual (UDS + loopback TCP)
+    //     so `env --vercel` can export `VERCEL_SANDBOX_API_URL`.
+    let dual_start_out = run_cli_via_files(
+        &[
+            "daemon",
+            "--instance-dir",
+            instance_str,
+            "start",
+            "--in-memory",
+            "--tcp",
+            "--json",
+        ],
+        &base_env,
+        tmp.path(),
+    );
+    let dual_json: Value = serde_json::from_str(&assert_ok(&dual_start_out, "daemon start --tcp"))
+        .expect("dual start json");
+    assert!(dual_json["socket"].as_str().is_some());
+    assert!(
+        dual_json["endpoint"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("http://127.0.0.1:")),
+        "expected loopback TCP endpoint in dual mode: {dual_json}"
+    );
+    let env_vercel_ok = assert_ok(
+        &run_cli(
+            &[
+                "env",
+                "--vercel",
+                "--runtime-config",
+                &runtime_cfg,
+                "--shell",
+                "sh",
+            ],
+            &base_env,
+        ),
+        "env --vercel dual",
+    );
+    assert!(env_vercel_ok.contains("export VERCEL_SANDBOX_API_URL=http://127.0.0.1:"));
+    assert!(env_vercel_ok.contains("export VERCEL_SANDBOX_API_TOKEN="));
 
     // 10. `daemon stop`
     let daemon_stop = run_cli(

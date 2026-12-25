@@ -2,6 +2,7 @@ import {
   resolveLocalDaemonConnection,
   type LocalDaemonConnectionOptions,
 } from "./connection.ts";
+import { createUnixSocketFetch } from "./uds-transport.ts";
 
 /**
  * Common options accepted by local daemon extension helpers.
@@ -78,7 +79,11 @@ export async function daemonRequestJson<T>(
 ): Promise<T> {
   throwIfAborted(options?.signal);
   const connection = resolveLocalDaemonConnection(options);
-  const fetchImpl = options?.fetch ?? globalThis.fetch;
+  const fetchImpl =
+    options?.fetch ??
+    (connection.socketPath !== undefined
+      ? createUnixSocketFetch(connection.socketPath)
+      : globalThis.fetch);
 
   const headers: Record<string, string> = {};
   if (connection.token !== undefined) {

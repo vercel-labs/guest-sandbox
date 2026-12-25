@@ -295,11 +295,11 @@ mod tests {
         let grants_file = dir.path().join("grants.json");
         std::fs::write(&grants_file, r#"[{"grant_id":"g1"}]"#).unwrap();
 
-        let conn = DaemonConnection {
-            authority: addr.to_string(),
-            base_path: String::new(),
-            token: Some(Zeroizing::new("cli-secret-token".to_string())),
-        };
+        let conn = DaemonConnection::loopback_http(
+            addr.to_string(),
+            "",
+            Some(Zeroizing::new("cli-secret-token".to_string())),
+        );
 
         let put_res = execute_grants_command(
             &conn,
@@ -346,11 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn grants_set_validates_array_input_and_supports_inline_json() {
-        let conn = DaemonConnection {
-            authority: "127.0.0.1:1".to_string(),
-            base_path: String::new(),
-            token: None,
-        };
+        let conn = DaemonConnection::loopback_http("127.0.0.1:1", "", None);
         let missing = execute_grants_command(
             &conn,
             &GrantsCommand::Set {

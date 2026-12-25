@@ -122,6 +122,10 @@ pub(crate) struct DaemonArgs {
 pub(crate) enum DaemonCommand {
     /// Ensure the per-user default daemon is running.
     Start {
+        /// Also listen on loopback TCP (`127.0.0.1:0`) alongside the owner-only Unix domain socket
+        /// (needed for raw `VERCEL_SANDBOX_API_URL` callers).
+        #[arg(long)]
+        tcp: bool,
         /// Start in `--in-memory` mode (no VMs; for SDK/CLI testing).
         #[arg(long, hide = true)]
         in_memory: bool,
@@ -160,6 +164,7 @@ impl EnvShellArg {
 /// Target variable set for `guest-sandbox env`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EnvExportTarget {
+    #[cfg(test)]
     GuestSandbox,
     VercelSandbox,
 }
@@ -167,6 +172,7 @@ enum EnvExportTarget {
 impl EnvExportTarget {
     const fn var_names(self) -> (&'static str, &'static str) {
         match self {
+            #[cfg(test)]
             Self::GuestSandbox => ("GUEST_SANDBOX_ENDPOINT", "GUEST_SANDBOX_TOKEN"),
             Self::VercelSandbox => ("VERCEL_SANDBOX_API_URL", "VERCEL_SANDBOX_API_TOKEN"),
         }
@@ -419,14 +425,19 @@ pub(crate) async fn run_daemon(args: DaemonArgs, offline: bool) -> anyhow::Resul
         .instance_dir
         .unwrap_or_else(default_daemon_instance_dir);
     match args.command {
-        DaemonCommand::Start { in_memory, json } => {
-            let conn = ensure_default_daemon(&instance_dir, offline, in_memory).await?;
+        DaemonCommand::Start {
+            tcp,
+            in_memory,
+            json,
+        } => {
+            let conn = ensure_default_daemon(&instance_dir, offline, in_memory, tcp).await?;
             let owner = read_owner_record(&instance_dir);
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "status": "running",
+                        "socket": conn.socket_path(),
                         "endpoint": conn.endpoint_url(),
                         "instanceDir": instance_dir,
                         "runtimeConfig": runtime_config_path(&instance_dir),
@@ -434,7 +445,10 @@ pub(crate) async fn run_daemon(args: DaemonArgs, offline: bool) -> anyhow::Resul
                     }))?
                 );
             } else {
-                println!("daemon running at {}", conn.endpoint_url());
+                println!("daemon running at {}", conn.display_target());
+                if let (Some(_), Some(ep)) = (conn.socket_path(), conn.endpoint_url()) {
+                    println!("tcp endpoint: {ep}");
+                }
                 println!(
                     "runtime config: {}",
                     runtime_config_path(&instance_dir).display()
@@ -452,22 +466,24 @@ pub(crate) async fn run_daemon(args: DaemonArgs, offline: bool) -> anyhow::Resul
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "running": healthy,
-                        "endpoint": if healthy { conn.as_ref().map(DaemonConnection::endpoint_url) } else { None },
+                        "socket": if healthy { conn.as_ref().and_then(DaemonConnection::socket_path) } else { None },
+                        "endpoint": if healthy { conn.as_ref().and_then(DaemonConnection::endpoint_url) } else { None },
                         "instanceDir": instance_dir,
                         "runtimeConfig": config_path,
                         "pid": owner.as_ref().and_then(|o| o.pid),
                         "ownerState": owner.as_ref().and_then(|o| o.state.clone()),
                     }))?
                 );
-            } else if healthy {
-                let ep = conn
-                    .as_ref()
-                    .map(DaemonConnection::endpoint_url)
-                    .unwrap_or_default();
+            } else if let Some(conn) = conn {
+                let target = conn.display_target();
                 let pid_note = owner
                     .and_then(|o| o.pid)
                     .map_or_else(String::new, |p| format!(" (pid {p})"));
-                println!("running at {ep}{pid_note}");
+                if let (Some(_), Some(ep)) = (conn.socket_path(), conn.endpoint_url()) {
+                    println!("running at {target} (tcp {ep}){pid_note}");
+                } else {
+                    println!("running at {target}{pid_note}");
+                }
             } else {
                 println!("stopped ({})", instance_dir.display());
             }
@@ -486,28 +502,73 @@ pub(crate) async fn run_daemon(args: DaemonArgs, offline: bool) -> anyhow::Resul
 
 pub(crate) async fn run_env(args: EnvArgs, offline: bool) -> anyhow::Result<()> {
     let conn = if args.start {
-        resolve_or_start_daemon(&args.target, offline).await?
+        if args.target.socket.is_some()
+            || args.target.endpoint.is_some()
+            || args.target.runtime_config.is_some()
+        {
+            resolve_or_start_daemon(&args.target, offline).await?
+        } else {
+            ensure_default_daemon(&default_daemon_instance_dir(), offline, false, args.vercel)
+                .await?
+        }
     } else {
         resolve_existing_daemon(&args.target).await?.context(
             "default daemon is not running; run `guest-sandbox daemon start` or pass `--start`",
         )?
     };
     let shell = args.shell.unwrap_or_else(EnvShellArg::platform_default);
-    let export_target = if args.vercel {
-        EnvExportTarget::VercelSandbox
+    let token = conn.token.as_deref().map(String::as_str);
+    if args.vercel {
+        let endpoint = conn.endpoint_url().context(
+            "daemon is running in UDS-only mode without a loopback TCP endpoint; restart with `guest-sandbox daemon stop && guest-sandbox daemon start --tcp` (or pass `--start` when idle/stopped) to export VERCEL_SANDBOX_API_URL",
+        )?;
+        print!(
+            "{}",
+            render_env_exports(shell, EnvExportTarget::VercelSandbox, endpoint, token)
+        );
     } else {
-        EnvExportTarget::GuestSandbox
-    };
-    print!(
-        "{}",
-        render_env_exports(
-            shell,
-            export_target,
-            &conn.endpoint_url(),
-            conn.token.as_deref().map(String::as_str),
-        )
-    );
+        let socket = conn.socket_path().map(|p| p.to_string_lossy().into_owned());
+        print!(
+            "{}",
+            render_guest_sandbox_env_exports(shell, socket.as_deref(), conn.endpoint_url(), token,)
+        );
+    }
     Ok(())
+}
+
+fn write_shell_export(out: &mut String, shell: EnvShellArg, var: &str, value: &str) {
+    use std::fmt::Write as _;
+
+    match shell {
+        EnvShellArg::Sh => {
+            let _ = writeln!(out, "export {var}={}", shell_quote(value));
+        }
+        EnvShellArg::Fish => {
+            let _ = writeln!(out, "set -gx {var} {}", shell_quote(value));
+        }
+        EnvShellArg::Powershell => {
+            let _ = writeln!(out, "$env:{var} = {}", powershell_quote(value));
+        }
+    }
+}
+
+fn render_guest_sandbox_env_exports(
+    shell: EnvShellArg,
+    socket: Option<&str>,
+    endpoint: Option<&str>,
+    token: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(sock) = socket {
+        write_shell_export(&mut out, shell, "GUEST_SANDBOX_SOCKET", sock);
+    }
+    if let Some(ep) = endpoint {
+        write_shell_export(&mut out, shell, "GUEST_SANDBOX_ENDPOINT", ep);
+    }
+    if let Some(tok) = token {
+        write_shell_export(&mut out, shell, "GUEST_SANDBOX_TOKEN", tok);
+    }
+    out
 }
 
 fn render_env_exports(
@@ -516,29 +577,11 @@ fn render_env_exports(
     endpoint: &str,
     token: Option<&str>,
 ) -> String {
-    use std::fmt::Write as _;
-
     let (endpoint_var, token_var) = target.var_names();
     let mut out = String::new();
-    match shell {
-        EnvShellArg::Sh => {
-            let _ = writeln!(out, "export {endpoint_var}={}", shell_quote(endpoint));
-            if let Some(tok) = token {
-                let _ = writeln!(out, "export {token_var}={}", shell_quote(tok));
-            }
-        }
-        EnvShellArg::Fish => {
-            let _ = writeln!(out, "set -gx {endpoint_var} {}", shell_quote(endpoint));
-            if let Some(tok) = token {
-                let _ = writeln!(out, "set -gx {token_var} {}", shell_quote(tok));
-            }
-        }
-        EnvShellArg::Powershell => {
-            let _ = writeln!(out, "$env:{endpoint_var} = {}", powershell_quote(endpoint));
-            if let Some(tok) = token {
-                let _ = writeln!(out, "$env:{token_var} = {}", powershell_quote(tok));
-            }
-        }
+    write_shell_export(&mut out, shell, endpoint_var, endpoint);
+    if let Some(tok) = token {
+        write_shell_export(&mut out, shell, token_var, tok);
     }
     out
 }

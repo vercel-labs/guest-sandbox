@@ -1,30 +1,146 @@
-//! Bounded HTTP/1.1 daemon listener and owned shutdown quiescence loop.
+//! Bounded HTTP/1.1 daemon listener(s) (owner-only UDS and/or loopback TCP)
+//! and owned shutdown quiescence loop.
 
 use crate::{
     expiry::schedule_recovered_snapshot_expiries, lifecycle::write_owner, router, DaemonState,
 };
 use axum::Router;
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use guest_sandbox_core::runtime::local_socket::{LocalListener, LocalStream};
+use std::{
+    future::Future,
+    io,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    net::TcpListener,
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
     sync::{watch, Semaphore},
 };
 
 const DAEMON_LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum concurrent accepted TCP connections on the daemon HTTP management listener
+/// Maximum concurrent accepted connections on the daemon HTTP management listener(s)
 /// before applying accept-side backpressure.
 const DAEMON_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// Maximum duration allowed for an accepted daemon connection to deliver HTTP/1.x
 /// request headers before the connection is dropped.
 const DAEMON_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound daemon HTTP/1.1 listener set (owner-only UDS, loopback TCP, or both).
+pub(crate) struct DaemonListeners {
+    uds: Option<LocalListener>,
+    tcp: Option<TcpListener>,
+}
+
+impl DaemonListeners {
+    pub(crate) fn new(
+        uds: Option<LocalListener>,
+        tcp: Option<TcpListener>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            uds.is_some() || tcp.is_some(),
+            "daemon requires at least one UDS or loopback TCP listener"
+        );
+        Ok(Self { uds, tcp })
+    }
+
+    async fn accept(&self) -> io::Result<AcceptedStream> {
+        match (&self.uds, &self.tcp) {
+            (Some(uds), Some(tcp)) => {
+                tokio::select! {
+                    accepted = uds.accept() => accepted.map(AcceptedStream::Uds),
+                    accepted = tcp.accept() => accepted.map(|(stream, _addr)| {
+                        let _ = stream.set_nodelay(true);
+                        AcceptedStream::Tcp(stream)
+                    }),
+                }
+            }
+            (Some(uds), None) => uds.accept().await.map(AcceptedStream::Uds),
+            (None, Some(tcp)) => tcp.accept().await.map(|(stream, _addr)| {
+                let _ = stream.set_nodelay(true);
+                AcceptedStream::Tcp(stream)
+            }),
+            (None, None) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no active daemon listeners",
+            )),
+        }
+    }
+}
+
+impl From<TcpListener> for DaemonListeners {
+    fn from(tcp: TcpListener) -> Self {
+        Self {
+            uds: None,
+            tcp: Some(tcp),
+        }
+    }
+}
+
+impl From<LocalListener> for DaemonListeners {
+    fn from(uds: LocalListener) -> Self {
+        Self {
+            uds: Some(uds),
+            tcp: None,
+        }
+    }
+}
+
+enum AcceptedStream {
+    Uds(LocalStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for AcceptedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Uds(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for AcceptedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Uds(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Uds(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Uds(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
 pub(crate) async fn serve_bounded_http(
-    listener: TcpListener,
+    listeners: impl Into<DaemonListeners>,
     app: Router,
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     serve_bounded_http_with_limits(
-        listener,
+        listeners,
         app,
         shutdown_rx,
         DAEMON_MAX_CONCURRENT_CONNECTIONS,
@@ -34,7 +150,7 @@ pub(crate) async fn serve_bounded_http(
 }
 
 pub(crate) async fn serve_bounded_http_with_limits(
-    listener: TcpListener,
+    listeners: impl Into<DaemonListeners>,
     app: Router,
     shutdown_rx: watch::Receiver<bool>,
     max_connections: usize,
@@ -46,6 +162,7 @@ pub(crate) async fn serve_bounded_http_with_limits(
         service::TowerToHyperService,
     };
 
+    let listeners = listeners.into();
     let conn_limiter = Arc::new(Semaphore::new(max_connections));
     let mut active_tasks = tokio::task::JoinSet::new();
 
@@ -66,8 +183,8 @@ pub(crate) async fn serve_bounded_http_with_limits(
 
         let stream = tokio::select! {
             () = shutdown_requested(shutdown_rx.clone()) => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _addr)) => stream,
+            accepted = listeners.accept() => match accepted {
+                Ok(stream) => stream,
                 Err(error) => {
                     tracing::warn!(%error, "daemon listener accept error");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -76,7 +193,6 @@ pub(crate) async fn serve_bounded_http_with_limits(
             },
         };
 
-        let _ = stream.set_nodelay(true);
         let svc = TowerToHyperService::new(app.clone());
         let conn_shutdown = shutdown_rx.clone();
         active_tasks.spawn(async move {
@@ -106,7 +222,7 @@ pub(crate) async fn serve_bounded_http_with_limits(
 }
 
 pub(crate) async fn serve_owned<F>(
-    listener: TcpListener,
+    listeners: impl Into<DaemonListeners>,
     state: DaemonState,
     token: String,
     instance: Option<PathBuf>,
@@ -118,7 +234,7 @@ where
     guest_sandbox_oci::reset_inflight_oci_pull_cancellation();
     schedule_recovered_snapshot_expiries(&state).await;
     let (tx, rx) = watch::channel(false);
-    let server = serve_bounded_http(listener, router(state.clone(), token), rx);
+    let server = serve_bounded_http(listeners, router(state.clone(), token), rx);
     tokio::pin!(server);
     tokio::pin!(shutdown);
     let shutdown_token = state.shutdown_token.clone();
@@ -145,7 +261,7 @@ where
                     "shutdown cleanup failed; owner remains alive for cleanup retry"
                 );
                 if let Some(instance) = instance.as_deref() {
-                    if let Err(owner_error) = write_owner(instance, "cleanup-failed", None) {
+                    if let Err(owner_error) = write_owner(instance, "cleanup-failed", None, None) {
                         tracing::error!(error = %owner_error, "could not record cleanup failure");
                     }
                 }

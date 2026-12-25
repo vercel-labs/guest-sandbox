@@ -43,7 +43,7 @@ Artifacts are verified by SHA-256 against the compiled-in `runtime-lock.json` an
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
 ```
 
-When ready, the daemon prints a single `guest-sandbox-daemon-ready` JSON event to stdout (`event`, `endpoint`, `config`, `pid`, and `imageDigest`) and writes the loopback `endpoint` and per-instance bearer `token` to `runtime.json` inside `--instance-dir` with owner-only permissions. The bearer token is never printed to stdout.
+When ready, the daemon prints a single `guest-sandbox-daemon-ready` JSON event to stdout (`event`, `socket`, `config`, `pid`, `imageDigest`, and `endpoint` when loopback TCP is enabled via `--tcp` / `--listen dual|tcp`) and writes the owner-only `socket` path and per-instance bearer `token` to `runtime.json` inside `--instance-dir` with owner-only permissions. The bearer token is never printed to stdout.
 
 ## Next steps
 

@@ -58,10 +58,20 @@ test(
       path.join(os.tmpdir(), "guest-sandbox-sdk-facade-"),
     );
     const { daemon } = await startDaemonWithFreePorts({ tempRoot });
+    assert.ok(
+      daemon.socketPath,
+      "default daemon must publish an owner-only UDS socket",
+    );
     const sdkOptions = localSandboxOptions({
       runtimeConfigPath: daemon.runtimeConfigPath,
       env: {},
     });
+    if (process.platform !== "win32") {
+      assert.equal(sdkOptions.socketPath, daemon.socketPath);
+      assert.equal(typeof sdkOptions.fetch, "function");
+    } else {
+      assert.equal(sdkOptions.socketPath, undefined);
+    }
 
     const cleanupSandboxes: Sandbox[] = [];
     const cleanup = async () => {
@@ -433,7 +443,7 @@ test(
     const tempRoot = await mkdtemp(
       path.join(os.tmpdir(), "guest-sandbox-sdk-env-url-"),
     );
-    const { daemon } = await startDaemonWithFreePorts({ tempRoot });
+    const { daemon } = await startDaemonWithFreePorts({ tempRoot, tcp: true });
 
     delete process.env.VERCEL_OIDC_TOKEN;
     process.env.VERCEL_SANDBOX_API_URL = daemon.url;

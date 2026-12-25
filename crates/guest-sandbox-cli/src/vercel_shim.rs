@@ -528,12 +528,28 @@ mod unix_impl {
         if let Some(cfg_path) = env.runtime_config.as_deref() {
             let cfg_conn = resolve_explicit_connection(None, None, Some(cfg_path))
                 .with_context(|| format!("invalid {ENV_GUEST_SANDBOX_RUNTIME_CONFIG}"))?;
-            let api_ep = conn.endpoint_url();
-            let cfg_ep = cfg_conn.endpoint_url();
+            let api_ep = conn
+                .endpoint_url()
+                .context("VERCEL_SANDBOX_API_URL must resolve to an HTTP endpoint")?;
+            let Some(cfg_ep) = cfg_conn.endpoint_url() else {
+                bail!(
+                    "{ENV_GUEST_SANDBOX_RUNTIME_CONFIG} ({}) points to a UDS-only daemon without a loopback TCP endpoint matching {ENV_VERCEL_SANDBOX_API_URL} ({api_ep}); restart with `guest-sandbox daemon start --tcp`",
+                    cfg_path.display()
+                );
+            };
             if api_ep.trim_end_matches('/') != cfg_ep.trim_end_matches('/') {
                 bail!(
                     "{ENV_VERCEL_SANDBOX_API_URL} ({api_ep}) does not match {ENV_GUEST_SANDBOX_RUNTIME_CONFIG} ({cfg_ep}); the daemon may have restarted on a new port"
                 );
+            }
+            // Prefer the owner-only Unix domain socket when advertised by the matching daemon.
+            if cfg_conn.socket_path().is_some() {
+                let token = conn.token.or(cfg_conn.token);
+                return Ok(DaemonConnection {
+                    transport: cfg_conn.transport,
+                    http_endpoint: cfg_conn.http_endpoint.or(conn.http_endpoint),
+                    token,
+                });
             }
             if conn.token.is_none() {
                 conn.token = cfg_conn.token;

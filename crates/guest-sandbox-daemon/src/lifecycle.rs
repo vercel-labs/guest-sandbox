@@ -10,12 +10,14 @@ use crate::windows_runtime;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::{runtime_prep, DaemonMetadata};
 use crate::{
-    server::serve_owned,
+    server::{serve_owned, DaemonListeners},
     startup::{self, Startup, StartupCancelled},
-    DaemonConfig, DaemonState,
+    DaemonConfig, DaemonListenMode, DaemonState,
 };
 use anyhow::Context;
-use guest_sandbox_core::runtime::{canonicalize_normalized, rename_atomic};
+use guest_sandbox_core::runtime::{
+    canonicalize_normalized, local_socket::LocalListener, rename_atomic, validate_unix_socket_path,
+};
 #[cfg(target_os = "macos")]
 use guest_sandbox_core::SandboxArchitecture;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -37,7 +39,9 @@ use std::{
 use tokio::net::TcpListener;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+
+const DAEMON_SOCKET_FILENAME: &str = "daemon.sock";
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct PreparedPlatform {
@@ -76,7 +80,7 @@ where
     let instance = prepare_instance_dir(&config.instance_dir)?;
     let _owner_lock = lock_instance(&instance)?;
 
-    write_owner(&instance, "starting", None)?;
+    write_owner(&instance, "starting", None, None)?;
     let startup = Startup::new();
     let cancel = startup.cancellation();
     let shutdown_task = tokio::spawn(async move {
@@ -91,6 +95,7 @@ where
         kernel,
         initrd,
         config.offline,
+        config.listen,
         instance.clone(),
         startup.clone(),
     )
@@ -111,30 +116,254 @@ where
         &instance,
         if result.is_ok() { "stopped" } else { "failed" },
         None,
+        None,
     )?;
     result
 }
 
-/// Run an in-memory daemon serving `/v2/sandboxes` without booting VMs.
+/// Run an in-memory daemon serving `/v2/sandboxes` without booting VMs (UDS-only default).
 ///
 /// Intended for cross-platform SDK compatibility tests and local API verification.
 pub async fn run_in_memory<F>(instance_dir: PathBuf, shutdown: F) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    run_in_memory_with_listen(instance_dir, DaemonListenMode::Uds, shutdown).await
+}
+
+/// Run an in-memory daemon serving `/v2/sandboxes` with an explicit [`DaemonListenMode`].
+pub async fn run_in_memory_with_listen<F>(
+    instance_dir: PathBuf,
+    listen: DaemonListenMode,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let instance = prepare_instance_dir(&instance_dir)?;
     let _owner_lock = lock_instance(&instance)?;
-    write_owner(&instance, "starting", None)?;
+    write_owner(&instance, "starting", None, None)?;
 
     let state = DaemonState::new(guest_sandbox_core::InMemorySandboxProvider::default());
-    let result =
-        bind_and_serve_owned(instance.clone(), state, Map::new(), None, None, shutdown).await;
+    let result = bind_and_serve_owned(
+        instance.clone(),
+        state,
+        listen,
+        Map::new(),
+        None,
+        None,
+        shutdown,
+    )
+    .await;
     write_owner(
         &instance,
         if result.is_ok() { "stopped" } else { "failed" },
         None,
+        None,
     )?;
     result
+}
+
+pub(crate) struct DaemonSocketGuard {
+    socket_path: PathBuf,
+    fallback_dir: Option<PathBuf>,
+}
+
+impl DaemonSocketGuard {
+    pub(crate) fn socket_path(&self) -> &FsPath {
+        &self.socket_path
+    }
+}
+
+impl Drop for DaemonSocketGuard {
+    fn drop(&mut self) {
+        remove_socket_file_best_effort(&self.socket_path);
+        if let Some(dir) = &self.fallback_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn remove_socket_file_best_effort(path: &FsPath) {
+    #[cfg(windows)]
+    {
+        let _ = guest_sandbox_win32::remove_stale_unix_socket(path);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_socket() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn create_short_socket_fallback_dir() -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let sample_suffix = PathBuf::from("gsd-000000000000").join(DAEMON_SOCKET_FILENAME);
+        let env_tmp = std::env::temp_dir();
+        let base_dir = if validate_unix_socket_path(&env_tmp.join(&sample_suffix)).is_ok() {
+            env_tmp
+        } else {
+            PathBuf::from("/tmp")
+        };
+        for _ in 0..8 {
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let candidate = base_dir.join(format!("gsd-{short_id}"));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "create short owner-only daemon socket directory {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+        anyhow::bail!("could not allocate unique short owner-only daemon socket directory");
+    }
+    #[cfg(windows)]
+    {
+        let root = guest_sandbox_windows::default_short_socket_root_dir();
+        guest_sandbox_win32::create_dir_all_owner_only(&root).with_context(|| {
+            format!(
+                "create short owner-only daemon socket root {}",
+                root.display()
+            )
+        })?;
+        for _ in 0..8 {
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let candidate = root.join(format!("d-{short_id}"));
+            match guest_sandbox_win32::create_dir_owner_only(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "create short owner-only daemon socket directory {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+        anyhow::bail!("could not allocate unique short owner-only daemon socket directory");
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        anyhow::bail!("Unix domain sockets are not supported on this platform")
+    }
+}
+
+pub(crate) fn bind_owner_only_daemon_socket(
+    instance: &FsPath,
+) -> anyhow::Result<(LocalListener, DaemonSocketGuard)> {
+    let direct_candidate = instance.join(DAEMON_SOCKET_FILENAME);
+    let (socket_dir, fallback_dir) = if validate_unix_socket_path(&direct_candidate).is_ok() {
+        (instance.to_path_buf(), None)
+    } else {
+        let short_dir = create_short_socket_fallback_dir()?;
+        (short_dir.clone(), Some(short_dir))
+    };
+
+    let target_path = socket_dir.join(DAEMON_SOCKET_FILENAME);
+    validate_unix_socket_path(&target_path).map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink(),
+                    "refusing to bind daemon socket over symlink {}",
+                    target_path.display()
+                );
+                anyhow::ensure!(
+                    meta.file_type().is_socket(),
+                    "refusing to overwrite non-socket file at {}",
+                    target_path.display()
+                );
+                fs::remove_file(&target_path).with_context(|| {
+                    format!("remove stale daemon socket {}", target_path.display())
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspect daemon socket {}", target_path.display()));
+            }
+        }
+
+        let listener = LocalListener::bind(&target_path)
+            .with_context(|| format!("bind daemon Unix domain socket {}", target_path.display()))?;
+        if let Err(err) = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600)) {
+            drop(listener);
+            let _ = fs::remove_file(&target_path);
+            if let Some(dir) = &fallback_dir {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(err)
+                .with_context(|| format!("chmod 0600 daemon socket {}", target_path.display()));
+        }
+
+        Ok((
+            listener,
+            DaemonSocketGuard {
+                socket_path: target_path,
+                fallback_dir,
+            },
+        ))
+    }
+
+    #[cfg(windows)]
+    {
+        guest_sandbox_win32::verify_dir_owner_only(&socket_dir).with_context(|| {
+            format!(
+                "verify daemon socket directory owner-only ACL {}",
+                socket_dir.display()
+            )
+        })?;
+        guest_sandbox_win32::remove_stale_unix_socket(&target_path)
+            .with_context(|| format!("remove stale daemon socket {}", target_path.display()))?;
+        let listener = LocalListener::bind(&target_path)
+            .with_context(|| format!("bind daemon Unix domain socket {}", target_path.display()))?;
+        if let Err(err) = guest_sandbox_win32::set_unix_socket_owner_only(&target_path) {
+            drop(listener);
+            let _ = guest_sandbox_win32::remove_stale_unix_socket(&target_path);
+            if let Some(dir) = &fallback_dir {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "restrict daemon socket DACL to owner-only {}",
+                    target_path.display()
+                )
+            });
+        }
+
+        Ok((
+            listener,
+            DaemonSocketGuard {
+                socket_path: target_path,
+                fallback_dir,
+            },
+        ))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (socket_dir, fallback_dir, target_path);
+        anyhow::bail!("Unix domain sockets are not supported on this platform")
+    }
 }
 
 /// Single shared listener-bind, `runtime.json` publication, ready-event emission,
@@ -142,6 +371,7 @@ where
 async fn bind_and_serve_owned<F>(
     instance: PathBuf,
     state: DaemonState,
+    listen: DaemonListenMode,
     extra_runtime_fields: Map<String, Value>,
     image_digest: Option<&str>,
     startup: Option<&Startup>,
@@ -154,10 +384,28 @@ where
         Some(startup) => Some(startup.phase("start_listener")?),
         None => None,
     };
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind daemon HTTP listener")?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
+
+    let (uds_listener, socket_guard) = if listen.binds_uds() {
+        let (listener, guard) = bind_owner_only_daemon_socket(&instance)?;
+        (Some(listener), Some(guard))
+    } else {
+        (None, None)
+    };
+    let socket_path_str = socket_guard
+        .as_ref()
+        .map(|guard| guard.socket_path().to_string_lossy().into_owned());
+
+    let (tcp_listener, endpoint) = if listen.binds_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind daemon HTTP listener")?;
+        let ep = format!("http://{}", listener.local_addr()?);
+        (Some(listener), Some(ep))
+    } else {
+        (None, None)
+    };
+
+    let listeners = DaemonListeners::new(uds_listener, tcp_listener)?;
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -166,10 +414,15 @@ where
     let config_path = instance.join("runtime.json");
 
     let mut runtime_json = Map::from_iter([
-        ("endpoint".to_string(), json!(endpoint)),
         ("token".to_string(), json!(token)),
         ("instanceDir".to_string(), json!(instance)),
     ]);
+    if let Some(socket) = &socket_path_str {
+        runtime_json.insert("socket".to_string(), json!(socket));
+    }
+    if let Some(ep) = &endpoint {
+        runtime_json.insert("endpoint".to_string(), json!(ep));
+    }
     if let Some(digest) = image_digest {
         runtime_json.insert("imageDigest".to_string(), json!(digest));
     }
@@ -179,20 +432,32 @@ where
     if let Some(phase) = listener_phase {
         phase.complete()?;
     }
-    write_owner(&instance, "running", Some(&endpoint))?;
+    write_owner(
+        &instance,
+        "running",
+        endpoint.as_deref(),
+        socket_path_str.as_deref(),
+    )?;
 
     let mut ready_event = Map::from_iter([
         ("event".to_string(), json!("guest-sandbox-daemon-ready")),
-        ("endpoint".to_string(), json!(endpoint)),
         ("config".to_string(), json!(config_path)),
         ("pid".to_string(), json!(std::process::id())),
     ]);
+    if let Some(socket) = &socket_path_str {
+        ready_event.insert("socket".to_string(), json!(socket));
+    }
+    if let Some(ep) = &endpoint {
+        ready_event.insert("endpoint".to_string(), json!(ep));
+    }
     if let Some(digest) = image_digest {
         ready_event.insert("imageDigest".to_string(), json!(digest));
     }
     println!("{}", Value::Object(ready_event));
 
-    serve_owned(listener, state, token, Some(instance), shutdown).await
+    let serve_res = serve_owned(listeners, state, token, Some(instance), shutdown).await;
+    drop(socket_guard);
+    serve_res
 }
 
 pub(crate) fn prepare_instance_dir(path: &FsPath) -> anyhow::Result<PathBuf> {
@@ -283,6 +548,7 @@ fn lock_instance(instance: &FsPath) -> anyhow::Result<fs::File> {
 }
 
 pub(crate) fn remove_cancelled_startup(instance: &FsPath) -> anyhow::Result<()> {
+    remove_socket_file_best_effort(&instance.join(DAEMON_SOCKET_FILENAME));
     let path = instance.join("runtime.json");
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -347,6 +613,7 @@ async fn run_owned(
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     offline: bool,
+    listen: DaemonListenMode,
     instance: PathBuf,
     startup: Startup,
 ) -> anyhow::Result<()> {
@@ -401,6 +668,7 @@ async fn run_owned(
             kernel,
             initrd,
             offline,
+            listen,
             instance,
             startup,
         );
@@ -419,6 +687,7 @@ async fn run_owned(
         bind_and_serve_owned(
             instance,
             state,
+            listen,
             prepared.runtime_fields,
             Some(&prepared.image_digest),
             Some(&startup),
@@ -761,6 +1030,7 @@ pub(crate) fn write_owner(
     instance: &FsPath,
     status: &str,
     endpoint: Option<&str>,
+    socket: Option<&str>,
 ) -> anyhow::Result<()> {
     let temp = instance.join(format!("owner.{}.tmp", uuid::Uuid::new_v4()));
     let result = write_private(
@@ -769,6 +1039,7 @@ pub(crate) fn write_owner(
             "pid": std::process::id(),
             "state": status,
             "endpoint": endpoint,
+            "socket": socket,
         }),
     )
     .and_then(|()| {
