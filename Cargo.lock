@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-io",
  "base64 0.22.1",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-guest-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-oci"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-scb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-vz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-win32"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "guest-sandbox-xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
