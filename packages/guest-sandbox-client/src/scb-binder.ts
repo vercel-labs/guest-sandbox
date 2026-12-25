@@ -803,6 +803,9 @@ export function createLocalScbBinder(
   ]);
   const advertised = new Set<ScbCapability>(capabilities);
   const requestOptions: LocalDaemonRequestOptions = {
+    ...(options?.socketPath !== undefined
+      ? { socketPath: options.socketPath }
+      : {}),
     ...(options?.endpoint !== undefined ? { endpoint: options.endpoint } : {}),
     ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
     ...(options?.token !== undefined ? { token: options.token } : {}),

@@ -7,7 +7,7 @@ You can drive real Linux microVMs directly from `@vercel/sandbox` (`5.4.1+`) wit
 
 ## Pointing `@vercel/sandbox` at a local daemon
 
-Start the default per-user daemon (`guest-sandbox daemon start`) and spread `localSandboxOptions()` from `@vercel-labs/guest-sandbox-client` into any `@vercel/sandbox` call. `localSandboxOptions()` automatically discovers `GUEST_SANDBOX_ENDPOINT` + `GUEST_SANDBOX_TOKEN` or your daemon's `runtime.json` (`$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows):
+Start the default per-user daemon (`guest-sandbox daemon start`) and spread `localSandboxOptions()` from `@vercel-labs/guest-sandbox-client` into any `@vercel/sandbox` call. `localSandboxOptions()` automatically discovers `GUEST_SANDBOX_SOCKET` / `GUEST_SANDBOX_ENDPOINT` + `GUEST_SANDBOX_TOKEN` or your daemon's `runtime.json` (`$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows), and connects over the owner-only Unix domain socket automatically without opening a loopback TCP port:
 
 ```ts
 import { Sandbox } from "@vercel/sandbox";
@@ -36,7 +36,7 @@ await sandbox.stop();
 
 ### Zero-code configuration with `guest-sandbox env --vercel`
 
-Use `guest-sandbox env --vercel` to export `VERCEL_SANDBOX_API_URL` and `VERCEL_SANDBOX_API_TOKEN` directly from your running daemon's `runtime.json`:
+Unmodified `VERCEL_SANDBOX_API_URL` callers speak loopback HTTP rather than Unix domain sockets. Pass `--start` (which enables loopback TCP alongside the owner-only UDS listener when starting or upgrading an idle daemon) or start the daemon with `guest-sandbox daemon start --tcp`:
 
 ```bash
 eval "$(guest-sandbox env --vercel --start)"

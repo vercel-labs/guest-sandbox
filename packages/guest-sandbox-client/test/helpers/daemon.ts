@@ -5,6 +5,10 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import {
+  createUnixSocketFetch,
+  DEFAULT_UDS_SYNTHETIC_ORIGIN,
+} from "../../src/uds-transport.ts";
 
 const ANSI_PATTERN = /\u001b\[[0-9;]*m/g;
 const DAEMON_READY_PATTERN =
@@ -18,6 +22,7 @@ const DAEMON_BINARY_NAME =
 export interface RunningDaemon {
   url: string;
   endpoint: string;
+  socketPath: string | undefined;
   token: string | undefined;
   runtimeConfigPath: string;
   stop(): Promise<void>;
@@ -25,6 +30,7 @@ export interface RunningDaemon {
 
 interface ReadyInfo {
   url: string;
+  socketPath: string | undefined;
   token: string | undefined;
 }
 
@@ -34,16 +40,18 @@ let daemonBuildPromise: Promise<string> | undefined;
 export async function startDaemonWithFreePorts({
   tempRoot,
   env = {},
+  tcp = false,
   attempts = 5,
 }: {
   tempRoot: string;
   env?: Record<string, string | undefined>;
+  tcp?: boolean;
   attempts?: number;
 }): Promise<{ daemon: RunningDaemon }> {
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      const daemon = await startDaemon({ tempRoot, env });
+      const daemon = await startDaemon({ tempRoot, env, tcp });
       return { daemon };
     } catch (error) {
       lastError = error;
@@ -83,25 +91,27 @@ export async function daemonCompatSkipReason(
 export async function startDaemon({
   tempRoot,
   env = {},
+  tcp = false,
 }: {
   tempRoot: string;
   env?: Record<string, string | undefined>;
+  tcp?: boolean;
 }): Promise<RunningDaemon> {
   const daemonBinary = await daemonBinaryPath();
   const instanceDir = path.join(tempRoot, "instance");
-  const child = spawn(
-    daemonBinary,
-    ["--instance-dir", instanceDir, "--in-memory"],
-    {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        ...env,
-        RUST_LOG: "guest_sandbox_daemon=info",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
+  const args = ["--instance-dir", instanceDir, "--in-memory"];
+  if (tcp) {
+    args.push("--tcp");
+  }
+  const child = spawn(daemonBinary, args, {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      ...env,
+      RUST_LOG: "guest_sandbox_daemon=info",
     },
-  );
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   let stopping = false;
   let output = "";
   let settled = false;
@@ -149,7 +159,7 @@ export async function startDaemon({
   let readyInfo: ReadyInfo;
   try {
     readyInfo = await ready;
-    await waitForHealth(readyInfo.url, readyInfo.token);
+    await waitForHealth(readyInfo.url, readyInfo.socketPath, readyInfo.token);
   } catch (error) {
     await stopChild(
       child,
@@ -165,6 +175,7 @@ export async function startDaemon({
   return {
     url: readyInfo.url,
     endpoint: readyInfo.url,
+    socketPath: readyInfo.socketPath,
     token: readyInfo.token,
     runtimeConfigPath: path.join(instanceDir, "runtime.json"),
     async stop() {
@@ -185,8 +196,10 @@ function parseReadyEvent(output: string): ReadyInfo | undefined {
     try {
       const event = JSON.parse(line) as Record<string, unknown>;
       if (event?.event === "guest-sandbox-daemon-ready") {
-        const url = event.endpoint ?? event.http_base_url;
-        if (typeof url === "string") {
+        const rawUrl = event.endpoint ?? event.http_base_url;
+        const socketPath =
+          typeof event.socket === "string" ? event.socket : undefined;
+        if (typeof rawUrl === "string" || socketPath !== undefined) {
           let token = typeof event.token === "string" ? event.token : undefined;
           if (!token && typeof event.config === "string") {
             const config = JSON.parse(
@@ -197,7 +210,11 @@ function parseReadyEvent(output: string): ReadyInfo | undefined {
             }
           }
           return {
-            url,
+            url:
+              typeof rawUrl === "string"
+                ? rawUrl
+                : DEFAULT_UDS_SYNTHETIC_ORIGIN,
+            socketPath,
             token,
           };
         }
@@ -208,20 +225,29 @@ function parseReadyEvent(output: string): ReadyInfo | undefined {
   }
 
   const match = output.match(DAEMON_READY_PATTERN);
-  if (match?.[1]) return { url: `http://${match[1]}`, token: undefined };
+  if (match?.[1]) {
+    return {
+      url: `http://${match[1]}`,
+      socketPath: undefined,
+      token: undefined,
+    };
+  }
 
   return undefined;
 }
 
 async function waitForHealth(
   endpoint: string,
+  socketPath: string | undefined,
   token: string | undefined,
 ): Promise<void> {
   const started = Date.now();
   const headers = token ? { authorization: `Bearer ${token}` } : undefined;
+  const fetchImpl =
+    socketPath !== undefined ? createUnixSocketFetch(socketPath) : fetch;
   while (Date.now() - started < 30_000) {
     try {
-      const response = await fetch(
+      const response = await fetchImpl(
         `${endpoint}/health`,
         headers ? { headers } : undefined,
       );

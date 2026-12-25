@@ -2,7 +2,8 @@
 
 use clap::Parser;
 use guest_sandbox_daemon::{
-    run, run_in_memory, DaemonConfig, ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, ENV_VZ_RUNNER,
+    run, run_in_memory_with_listen, DaemonConfig, DaemonListenMode, ENV_INITRD, ENV_KERNEL,
+    ENV_VMM_BINARY, ENV_VZ_RUNNER,
 };
 use std::{future::Future, path::PathBuf};
 
@@ -40,6 +41,15 @@ struct Args {
     #[arg(long, env = ENV_INITRD, conflicts_with = "in_memory")]
     initrd: Option<PathBuf>,
 
+    /// Listener transport mode (`uds` default, `dual` for UDS + loopback TCP, or `tcp`).
+    #[arg(long, value_enum, env = "GUEST_SANDBOX_LISTEN")]
+    listen: Option<DaemonListenMode>,
+
+    /// Also listen on loopback TCP (`127.0.0.1:0`) alongside the owner-only Unix domain socket
+    /// (shorthand for `--listen dual`; needed for raw `VERCEL_SANDBOX_API_URL` callers).
+    #[arg(long, conflicts_with = "listen")]
+    tcp: bool,
+
     /// Run with an in-memory sandbox provider (for SDK compatibility testing without VMs).
     #[arg(
         long,
@@ -58,10 +68,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    let listen = if args.tcp {
+        DaemonListenMode::Dual
+    } else {
+        args.listen.unwrap_or_default()
+    };
     // Register signal handlers before startup performs any blocking image or runtime work.
     let shutdown = register_shutdown_signal()?;
     if args.in_memory {
-        return run_in_memory(args.instance_dir, shutdown).await;
+        return run_in_memory_with_listen(args.instance_dir, listen, shutdown).await;
     }
     run(
         DaemonConfig {
@@ -72,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
             kernel: args.kernel,
             initrd: args.initrd,
             offline: args.offline,
+            listen,
         },
         shutdown,
     )

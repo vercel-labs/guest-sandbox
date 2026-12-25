@@ -21,7 +21,7 @@ mod tests;
 
 pub use guest_sandbox_core::runtime::{ENV_INITRD, ENV_KERNEL, ENV_VMM_BINARY, ENV_VZ_RUNNER};
 pub use guest_sandbox_core::{network_policy_to_dial_policy, redacted_policy_to_dial_policy};
-pub use lifecycle::{run, run_in_memory};
+pub use lifecycle::{run, run_in_memory, run_in_memory_with_listen};
 #[cfg(target_os = "linux")]
 pub use linux_runtime::{prepare_linux_runtime, LinuxRuntimeArtifacts};
 #[cfg(target_os = "macos")]
@@ -69,6 +69,32 @@ const CREDENTIAL_BROKER_PROTOCOL_VERSION: u16 = 4;
 /// Maximum number of concurrent interactive PTY WebSocket sessions served by a daemon.
 const MAX_CONCURRENT_PTY_SESSIONS: usize = 16;
 
+/// Listener transport mode for `guest-sandbox-daemon`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum DaemonListenMode {
+    /// Listen only on an owner-only local Unix domain socket (default).
+    #[default]
+    Uds,
+    /// Listen on both an owner-only Unix domain socket and loopback TCP (`127.0.0.1:0`).
+    Dual,
+    /// Listen only on loopback TCP (`127.0.0.1:0`).
+    Tcp,
+}
+
+impl DaemonListenMode {
+    /// Returns `true` when this mode binds the owner-only Unix domain socket listener.
+    #[must_use]
+    pub const fn binds_uds(self) -> bool {
+        matches!(self, Self::Uds | Self::Dual)
+    }
+
+    /// Returns `true` when this mode binds the loopback TCP (`127.0.0.1:0`) listener.
+    #[must_use]
+    pub const fn binds_tcp(self) -> bool {
+        matches!(self, Self::Dual | Self::Tcp)
+    }
+}
+
 /// Startup configuration for a standalone `guest-sandbox` daemon instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaemonConfig {
@@ -87,6 +113,8 @@ pub struct DaemonConfig {
     pub initrd: Option<PathBuf>,
     /// Disable automatic GHCR downloads of missing runtime/base-image artifacts.
     pub offline: bool,
+    /// Transport listener mode (`uds` default, `dual`, or `tcp`).
+    pub listen: DaemonListenMode,
 }
 
 /// Metadata advertised by the daemon on `/capabilities`.

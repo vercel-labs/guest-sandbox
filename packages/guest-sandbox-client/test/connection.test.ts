@@ -211,7 +211,7 @@ test("localSandboxOptions reports actionable errors for missing, malformed, or i
     assert.throws(
       () =>
         localSandboxOptions({ runtimeConfigPath: missingEndpoint, env: {} }),
-      /daemon endpoint is missing/,
+      /daemon socket or endpoint is missing/,
     );
 
     // Missing token in runtime.json
@@ -246,6 +246,70 @@ test("localSandboxOptions reports actionable errors for missing, malformed, or i
         }),
       /query strings and fragments are not allowed/,
     );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("localSandboxOptions discovers UDS socket from runtime.json and GUEST_SANDBOX_SOCKET and attaches UDS fetch", async () => {
+  const tempRoot = await mkdtemp(
+    path.join(os.tmpdir(), "guest-sandbox-uds-conn-"),
+  );
+  try {
+    const udsOnlyRuntime = path.join(tempRoot, "uds-runtime.json");
+    await writeFile(
+      udsOnlyRuntime,
+      JSON.stringify({
+        socket: "/tmp/gs-test.sock",
+        token: "uds-token-1",
+      }),
+    );
+
+    const udsOpts = localSandboxOptions({
+      runtimeConfigPath: udsOnlyRuntime,
+      env: {},
+    });
+    assert.equal(udsOpts.socketPath, "/tmp/gs-test.sock");
+    assert.equal(udsOpts.baseUrl, "http://localhost");
+    assert.equal(udsOpts.token, "uds-token-1");
+    assert.equal(typeof udsOpts.fetch, "function");
+
+    // Dual runtime.json prefers socket over endpoint while preserving endpoint as baseUrl.
+    const dualRuntime = path.join(tempRoot, "dual-runtime.json");
+    await writeFile(
+      dualRuntime,
+      JSON.stringify({
+        socket: "/tmp/gs-dual.sock",
+        endpoint: "http://127.0.0.1:6543",
+        token: "dual-token",
+      }),
+    );
+    const dualOpts = localSandboxOptions({
+      runtimeConfigPath: dualRuntime,
+      env: {},
+    });
+    assert.equal(dualOpts.socketPath, "/tmp/gs-dual.sock");
+    assert.equal(dualOpts.baseUrl, "http://127.0.0.1:6543");
+    assert.equal(typeof dualOpts.fetch, "function");
+
+    // Spreading localSandboxOptions() into resolveLocalDaemonConnection preserves socketPath.
+    const roundTripped = resolveLocalDaemonConnection({
+      ...udsOpts,
+      env: {},
+    });
+    assert.equal(roundTripped.socketPath, "/tmp/gs-test.sock");
+
+    // Explicit GUEST_SANDBOX_SOCKET env var takes precedence over GUEST_SANDBOX_ENDPOINT.
+    const fromEnv = localSandboxOptions({
+      env: {
+        GUEST_SANDBOX_SOCKET: "/tmp/gs-env.sock",
+        GUEST_SANDBOX_ENDPOINT: "http://127.0.0.1:9999",
+        GUEST_SANDBOX_TOKEN: "env-tok",
+      },
+    });
+    assert.equal(fromEnv.socketPath, "/tmp/gs-env.sock");
+    assert.equal(fromEnv.baseUrl, "http://127.0.0.1:9999");
+    assert.equal(typeof fromEnv.fetch, "function");
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

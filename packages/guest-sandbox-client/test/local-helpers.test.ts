@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import { test } from "node:test";
 import {
@@ -563,6 +566,118 @@ test("connectPty bounds unread output buffer and skips iterator buffering when o
     iterChunks2.push(Buffer.from(chunk).toString("utf8"));
   }
   assert.deepEqual(iterChunks2, ["2222", "3333"]);
+});
+
+test("getCapabilities and connectPty work over Unix domain socket without TCP", async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "gs-uds-client-"));
+  const socketPath = path.join(tempRoot, "daemon.sock");
+  const sockets = new Set<Duplex>();
+  let observedAuth: string | undefined;
+
+  const server = http.createServer((req, res) => {
+    observedAuth = req.headers.authorization;
+    if (req.url === "/capabilities") {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          version: "0.1.0",
+          provider: { provider: "in-memory", features: ["interactive_pty"] },
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    sockets.add(socket);
+    const key = req.headers["sec-websocket-key"];
+    assert.equal(typeof key, "string");
+    assert.equal(req.headers.authorization, "Bearer uds-secret");
+    assert.equal(req.headers.origin, undefined);
+    const accept = createHash("sha1")
+      .update(`${key}${WS_MAGIC_GUID}`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    let rx = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      rx = Buffer.concat([rx, chunk]);
+      while (true) {
+        const frame = tryReadClientWsFrame(rx);
+        if (!frame) break;
+        rx = rx.subarray(frame.consumed);
+        if (frame.opcode === 0x01) {
+          writeServerWsBinaryFrame(socket, Buffer.from([PTY_OPCODE_READY]));
+        } else if (frame.opcode === 0x02) {
+          const decoded = decodePtyFrame(frame.payload);
+          if (decoded.kind === "data") {
+            const reply = Buffer.concat([
+              Buffer.from("uds:"),
+              Buffer.from(decoded.data),
+            ]);
+            writeServerWsBinaryFrame(
+              socket,
+              Buffer.from(encodePtyDataFrame(reply)),
+            );
+            writeServerWsBinaryFrame(
+              socket,
+              Buffer.from([PTY_OPCODE_EXIT, 0, 0, 0, 0]),
+            );
+            socket.end();
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(socketPath, resolve);
+  });
+
+  try {
+    const opts = localSandboxOptions({
+      socketPath,
+      token: "uds-secret",
+      env: {},
+    });
+    const caps = await getCapabilities(opts);
+    assert.equal(caps.version, "0.1.0");
+    assert.equal(observedAuth, "Bearer uds-secret");
+
+    const pty = await connectPty("se_uds_1", {
+      socketPath,
+      token: "uds-secret",
+      processEnv: {},
+      cols: 80,
+      rows: 24,
+    });
+    pty.write("hi\n");
+    const chunks: string[] = [];
+    for await (const chunk of pty) {
+      chunks.push(Buffer.from(chunk).toString("utf8"));
+    }
+    assert.equal(chunks.join(""), "uds:hi\n");
+    assert.equal(await pty.exited, 0);
+  } finally {
+    for (const sock of sockets) {
+      sock.destroy();
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });
 
 function tryReadClientWsFrame(

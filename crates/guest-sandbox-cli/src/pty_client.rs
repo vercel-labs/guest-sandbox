@@ -1,7 +1,7 @@
 //! Interactive PTY WebSocket client, terminal raw-mode management, and resize forwarding
 //! for `guest-sandbox run -it`, `exec -it`, and `connect` (RFC 0015 Phase 2A).
 
-use crate::daemon_client::{request_json, DaemonConnection};
+use crate::daemon_client::{connect_daemon_stream, request_json, DaemonConnection, DaemonStream};
 use anyhow::{bail, Context};
 use futures_util::{SinkExt, StreamExt};
 use guest_sandbox_protocol::{
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
-    connect_async,
+    client_async,
     tungstenite::{client::IntoClientRequest, Message},
 };
 
@@ -238,7 +238,8 @@ fn build_pty_ws_request(
 ) -> anyhow::Result<http::Request<()>> {
     let ws_url = format!(
         "ws://{}{}/v1/local/sessions/{session_id}/pty",
-        conn.authority, conn.base_path
+        conn.host_header(),
+        conn.base_path()
     );
     let mut req = ws_url
         .as_str()
@@ -355,8 +356,36 @@ fn spawn_resize_watcher(
     })
 }
 
-type PtyWsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type PtyWsStream = tokio_tungstenite::WebSocketStream<DaemonStream>;
+
+fn format_ws_connect_error(err: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status();
+            let body_msg = resp
+                .body()
+                .as_ref()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            v.get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(serde_json::Value::as_str)
+                        })
+                        .map(str::to_string)
+                });
+            match body_msg {
+                Some(msg) => anyhow::anyhow!(
+                    "daemon rejected interactive PTY upgrade (HTTP {status}): {msg}"
+                ),
+                None => anyhow::anyhow!("daemon rejected interactive PTY upgrade (HTTP {status})"),
+            }
+        }
+        other => anyhow::Error::new(other).context("connect to daemon interactive PTY WebSocket"),
+    }
+}
 
 async fn connect_and_handshake_pty_ws(
     conn: &DaemonConnection,
@@ -368,39 +397,12 @@ async fn connect_and_handshake_pty_ws(
     futures_util::stream::SplitStream<PtyWsStream>,
 )> {
     let req = build_pty_ws_request(conn, sandbox_id)?;
-    let (ws_stream, _response) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(req))
-        .await
-        .context("timed out connecting to daemon interactive PTY WebSocket")?
-        .map_err(|err| match err {
-            tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                let status = resp.status();
-                let body_msg = resp
-                    .body()
-                    .as_ref()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                    .and_then(|v| {
-                        v.get("message")
-                            .and_then(serde_json::Value::as_str)
-                            .or_else(|| {
-                                v.get("error")
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(serde_json::Value::as_str)
-                            })
-                            .map(str::to_string)
-                    });
-                match body_msg {
-                    Some(msg) => anyhow::anyhow!(
-                        "daemon rejected interactive PTY upgrade (HTTP {status}): {msg}"
-                    ),
-                    None => {
-                        anyhow::anyhow!("daemon rejected interactive PTY upgrade (HTTP {status})")
-                    }
-                }
-            }
-            other => {
-                anyhow::Error::new(other).context("connect to daemon interactive PTY WebSocket")
-            }
-        })?;
+    let stream = connect_daemon_stream(conn).await?;
+    let (ws_stream, _response) =
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, client_async(req, stream))
+            .await
+            .context("timed out connecting to daemon interactive PTY WebSocket")?
+            .map_err(format_ws_connect_error)?;
 
     let (mut ws_sink, mut ws_reader) = ws_stream.split();
 
@@ -739,11 +741,8 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let conn = DaemonConnection {
-            authority: addr.to_string(),
-            base_path: String::new(),
-            token: Some(Zeroizing::new(token)),
-        };
+        let conn =
+            DaemonConnection::loopback_http(addr.to_string(), "", Some(Zeroizing::new(token)));
 
         ensure_daemon_supports_interactive_pty(&conn).await.unwrap();
 
@@ -785,5 +784,122 @@ mod tests {
         assert_eq!(exit_code, 7);
         assert_eq!(output, b"prompt$ hello\nexit\n");
         assert_eq!(*observed_resize.lock().unwrap(), Some((120, 40)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn drive_pty_ws_session_works_over_owner_only_uds() {
+        use guest_sandbox_core::runtime::local_socket::LocalListener;
+        use hyper::server::conn::http1::Builder as Http1Builder;
+        use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+
+        let observed_resize = Arc::new(Mutex::new(None::<(u16, u16)>));
+        let observed_resize_cb = Arc::clone(&observed_resize);
+        let (resize_done_tx, resize_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let resize_done_tx = Arc::new(Mutex::new(Some(resize_done_tx)));
+        let resize_done_tx_clone = Arc::clone(&resize_done_tx);
+
+        let provider = InMemorySandboxProvider::new().with_pty_handler(Arc::new(move |_, req| {
+            assert_eq!((req.cols, req.rows), (80, 24));
+            let (daemon_side, guest_side) = tokio::io::duplex(4096);
+            let observed = Arc::clone(&observed_resize_cb);
+            let notify = Arc::clone(&resize_done_tx_clone);
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(guest_side);
+                write_pty_frame(&mut w, &PtyFrame::Data(b"uds$ ".to_vec()))
+                    .await
+                    .unwrap();
+                while let Ok(Some(frame)) = read_pty_frame(&mut r).await {
+                    match frame {
+                        PtyFrame::Resize { cols, rows } => {
+                            *observed.lock().unwrap() = Some((cols, rows));
+                            if let Some(tx) = notify.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        PtyFrame::Data(bytes) => {
+                            write_pty_frame(&mut w, &PtyFrame::Data(bytes))
+                                .await
+                                .unwrap();
+                            write_pty_frame(&mut w, &PtyFrame::Exit(0)).await.unwrap();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+            Ok(PtySessionStream::new(daemon_side))
+        }));
+
+        let sandbox = provider
+            .create_sandbox(CreateSandboxRequest::default())
+            .await
+            .unwrap();
+        let state = DaemonState::new(provider);
+        let token = "uds-pty-token".to_string();
+        let app = router(state, token.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("pty.sock");
+        let listener = LocalListener::bind(&sock_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok(stream) = listener.accept().await else {
+                    break;
+                };
+                let svc = TowerToHyperService::new(app.clone());
+                tokio::spawn(async move {
+                    let _ = Http1Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let conn = DaemonConnection::unix_socket(&sock_path, Some(Zeroizing::new(token)));
+        ensure_daemon_supports_interactive_pty(&conn).await.unwrap();
+
+        let (stdin_tx, stdin_rx) = mpsc::channel(8);
+        let (resize_tx, resize_rx) = mpsc::channel(8);
+        let mut output = Vec::new();
+        let feeder = tokio::spawn(async move {
+            resize_tx.send((100, 32)).await.unwrap();
+            resize_done_rx.await.unwrap();
+            stdin_tx.send(b"ping\n".to_vec()).await.unwrap();
+        });
+
+        let exit_code = drive_pty_ws_session(
+            &conn,
+            &sandbox.current_session_id.to_string(),
+            &PtyAttachOptions {
+                cmd: Some("/bin/sh".to_string()),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                term: Some("xterm-256color".to_string()),
+            },
+            (80, 24),
+            stdin_rx,
+            resize_rx,
+            |chunk| {
+                output.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        feeder.await.unwrap();
+        server.abort();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, b"uds$ ping\n");
+        assert_eq!(*observed_resize.lock().unwrap(), Some((100, 32)));
     }
 }

@@ -99,7 +99,7 @@ guest-sandbox image check --image ./rootfs.ext4
 
 ### `guest-sandbox grants`
 
-Inspect, apply, or revoke SCB v0.1 credential-binding grants on the default daemon (or pass `--runtime-config <path/to/runtime.json>` / `--endpoint` + `--token`).
+Inspect, apply, or revoke SCB v0.1 credential-binding grants on the default daemon (or pass `--runtime-config <path/to/runtime.json>`, `--socket <path>` + `--token`, or `--endpoint` + `--token`).
 
 ```bash
 guest-sandbox grants ls "$SANDBOX_ID"
@@ -109,7 +109,7 @@ guest-sandbox grants revoke "$SANDBOX_ID" ai-gateway
 
 ## `guest-sandbox-daemon`
 
-Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v3/sandboxes`, `/v2/sandboxes`, `/v1/local/sandboxes/{id}/grants`, `/v1/local/sandboxes/{id}/pty`, and `/v1/local/shutdown` on host loopback.
+Runs a standalone sandbox daemon owning `--instance-dir` and serving `/health`, `/capabilities`, `/v4/sandboxes`, `/v3/sandboxes`, `/v2/sandboxes`, `/v1/local/sessions/{id}/grants`, `/v1/local/sessions/{id}/pty`, and `/v1/local/shutdown` over an owner-only Unix domain socket by default (with optional loopback TCP via `--tcp` / `--listen dual|tcp`).
 
 ```bash
 guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
@@ -123,6 +123,17 @@ guest-sandbox-daemon --instance-dir ~/.guest-sandbox/dev
       title: "--instance-dir <PATH>",
       meta: "required",
       description: "Private instance directory owned by this daemon.",
+    },
+    {
+      title: "--listen <uds|dual|tcp>",
+      meta: "GUEST_SANDBOX_LISTEN",
+      description:
+        "Listener transport mode (default: uds for owner-only Unix domain socket; dual adds loopback TCP 127.0.0.1:0).",
+    },
+    {
+      title: "--tcp",
+      description:
+        "Shorthand for --listen dual (also bind 127.0.0.1:0 alongside the owner-only Unix domain socket for raw VERCEL_SANDBOX_API_URL callers).",
     },
     {
       title: "--image <PATH>",

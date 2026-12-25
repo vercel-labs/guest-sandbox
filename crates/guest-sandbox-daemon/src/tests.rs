@@ -2376,3 +2376,208 @@ async fn bounded_http_server_drops_idle_partial_header_connections_and_reclaims_
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn run_in_memory_defaults_to_owner_only_uds_and_cleans_up_socket() {
+    use crate::run_in_memory;
+    use guest_sandbox_core::runtime::local_socket::LocalStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let instance_dir = tmp.path().join("daemon");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let daemon_dir = instance_dir.clone();
+    let daemon_task = tokio::spawn(async move {
+        run_in_memory(daemon_dir, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait for runtime.json to be published.
+    let runtime_path = instance_dir.join("runtime.json");
+    let runtime_json: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = fs::read(&runtime_path) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    return val;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runtime.json published");
+
+    assert!(
+        runtime_json.get("endpoint").is_none(),
+        "default UDS-only mode must not bind or publish a TCP endpoint: {runtime_json}"
+    );
+    let socket_path = PathBuf::from(
+        runtime_json["socket"]
+            .as_str()
+            .expect("runtime.json must contain socket path"),
+    );
+    let token = runtime_json["token"]
+        .as_str()
+        .expect("runtime.json must contain bearer token");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&socket_path).expect("stat socket");
+        assert_eq!(meta.mode() & 0o777, 0o600, "daemon socket must be 0600");
+    }
+
+    // Unauthenticated request over UDS must still fail closed with 401.
+    let mut unauth = LocalStream::connect(&socket_path).await.unwrap();
+    unauth
+        .write_all(b"GET /capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut unauth_resp = Vec::new();
+    unauth.read_to_end(&mut unauth_resp).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&unauth_resp).starts_with("HTTP/1.1 401"),
+        "expected 401 over UDS without bearer token, got {}",
+        String::from_utf8_lossy(&unauth_resp)
+    );
+
+    // Authenticated request over UDS succeeds.
+    let mut auth = LocalStream::connect(&socket_path).await.unwrap();
+    auth.write_all(
+        format!(
+            "GET /capabilities HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut auth_resp = Vec::new();
+    auth.read_to_end(&mut auth_resp).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&auth_resp).starts_with("HTTP/1.1 200"),
+        "expected 200 over UDS with bearer token, got {}",
+        String::from_utf8_lossy(&auth_resp)
+    );
+
+    // Clean shutdown removes the socket file.
+    shutdown_tx.send(()).unwrap();
+    daemon_task.await.unwrap().unwrap();
+    assert!(
+        !socket_path.exists(),
+        "daemon socket should be removed on clean shutdown: {}",
+        socket_path.display()
+    );
+}
+
+#[tokio::test]
+async fn run_in_memory_dual_mode_serves_both_uds_and_loopback_tcp() {
+    use crate::{run_in_memory_with_listen, DaemonListenMode};
+    use guest_sandbox_core::runtime::local_socket::LocalStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let instance_dir = tmp.path().join("daemon");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let daemon_dir = instance_dir.clone();
+    let daemon_task = tokio::spawn(async move {
+        run_in_memory_with_listen(daemon_dir, DaemonListenMode::Dual, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let runtime_path = instance_dir.join("runtime.json");
+    let runtime_json: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = fs::read(&runtime_path) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    return val;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runtime.json published");
+
+    let socket_path = PathBuf::from(runtime_json["socket"].as_str().expect("socket"));
+    let endpoint = runtime_json["endpoint"].as_str().expect("endpoint");
+    let token = runtime_json["token"].as_str().expect("token");
+    let authority = endpoint.strip_prefix("http://").expect("http:// endpoint");
+
+    // Verify UDS listener serves /health.
+    let mut uds = LocalStream::connect(&socket_path).await.unwrap();
+    uds.write_all(
+        format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut uds_resp = Vec::new();
+    uds.read_to_end(&mut uds_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&uds_resp).starts_with("HTTP/1.1 200"));
+
+    // Verify loopback TCP listener serves /health.
+    let mut tcp = TcpStream::connect(authority).await.unwrap();
+    tcp.write_all(
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut tcp_resp = Vec::new();
+    tcp.read_to_end(&mut tcp_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&tcp_resp).starts_with("HTTP/1.1 200"));
+
+    shutdown_tx.send(()).unwrap();
+    daemon_task.await.unwrap().unwrap();
+    assert!(!socket_path.exists());
+}
+
+#[tokio::test]
+async fn bind_owner_only_daemon_socket_rejects_regular_file_and_handles_deep_dir() {
+    use crate::lifecycle::bind_owner_only_daemon_socket;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let regular_dir = tmp.path().join("inst");
+    fs::create_dir(&regular_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&regular_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let regular_file = regular_dir.join("daemon.sock");
+    fs::write(&regular_file, b"not-a-socket").unwrap();
+    assert!(
+        bind_owner_only_daemon_socket(&regular_dir).is_err(),
+        "must refuse to overwrite a regular file at daemon.sock"
+    );
+    assert_eq!(fs::read(&regular_file).unwrap(), b"not-a-socket");
+
+    // Deep directory exceeding 96-byte sun_path falls back to a short owner-only directory
+    // and cleans it up when dropped.
+    let deep_dir = tmp
+        .path()
+        .join("a_very_deep_nested_directory_name_for_sun_path_fallback_testing")
+        .join("another_long_segment_pushing_well_past_ninety_six_bytes");
+    fs::create_dir_all(&deep_dir).unwrap();
+    let (listener, guard) =
+        bind_owner_only_daemon_socket(&deep_dir).expect("bind deep dir via short fallback");
+    let sock_path = guard.socket_path().to_path_buf();
+    let fallback_parent = sock_path.parent().unwrap().to_path_buf();
+    assert!(sock_path.exists());
+    assert_ne!(fallback_parent, deep_dir);
+    drop(listener);
+    drop(guard);
+    assert!(!sock_path.exists());
+    assert!(!fallback_parent.exists());
+}

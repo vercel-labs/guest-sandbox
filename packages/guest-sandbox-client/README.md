@@ -37,9 +37,11 @@ await sandbox.stop();
 
 `localSandboxOptions()` (and `resolveLocalDaemonConnection()`) discovers the daemon in the same order as `guest-sandbox` CLI:
 
-1. Explicit `endpoint` (or `baseUrl`) and `token` options.
-2. `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN` environment variables.
-3. Daemon `runtime.json` (`runtimeConfigPath` option, `GUEST_SANDBOX_RUNTIME_CONFIG`, `$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows).
+1. Explicit `socketPath` option or `GUEST_SANDBOX_SOCKET` environment variable (owner-only Unix domain socket).
+2. Explicit `endpoint` (or `baseUrl`) option or `GUEST_SANDBOX_ENDPOINT` environment variable (loopback HTTP).
+3. Daemon `runtime.json` (`runtimeConfigPath` option, `GUEST_SANDBOX_RUNTIME_CONFIG`, `$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows), preferring `"socket"` over `"endpoint"` when both are present.
+
+When connected over an owner-only Unix domain socket (the default), `localSandboxOptions()` automatically attaches a UDS-backed `fetch` implementation so `@vercel/sandbox`, `getCapabilities()`, `sessionGrants`, `sessionServices`, and `connectPty()` all work without opening a loopback TCP port.
 
 Placeholder `teamId: "local"` and `projectId: "local"` defaults are included automatically for `@vercel/sandbox@5.4.1` and can be overridden via options.
 

@@ -11,6 +11,11 @@ export {
 } from "./connection.ts";
 
 export { DaemonApiError, type LocalDaemonRequestOptions } from "./http.ts";
+export {
+  DEFAULT_UDS_SYNTHETIC_ORIGIN,
+  createUnixSocketFetch,
+  createUnixSocketWebSocket,
+} from "./uds-transport.ts";
 
 export {
   getCapabilities,

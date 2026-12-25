@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  createUnixSocketFetch,
+  DEFAULT_UDS_SYNTHETIC_ORIGIN,
+  getUnixSocketPathForFetch,
+} from "./uds-transport.ts";
 
 /**
  * Default placeholder team ID supplied for `@vercel/sandbox@5.4.1` custom
@@ -15,10 +20,12 @@ export const DEFAULT_LOCAL_TEAM_ID = "local";
 export const DEFAULT_LOCAL_PROJECT_ID = "local";
 
 /**
- * Options for discovering a local `guest-sandbox-daemon` HTTP endpoint and
- * bearer token.
+ * Options for discovering a local `guest-sandbox-daemon` Unix domain socket or
+ * loopback HTTP endpoint and bearer token.
  */
 export interface LocalDaemonConnectionOptions {
+  /** Explicit daemon Unix domain socket path (takes precedence over `endpoint`, env, and `runtime.json`). */
+  socketPath?: string;
   /** Explicit daemon HTTP base URL (takes precedence over `baseUrl`, env, and `runtime.json`). */
   endpoint?: string;
   /** Alias for `endpoint`, allowing `{ ...localSandboxOptions() }` to pass through directly. */
@@ -36,10 +43,15 @@ export interface LocalDaemonConnectionOptions {
 }
 
 /**
- * Resolved local daemon HTTP connection details.
+ * Resolved local daemon connection details.
+ *
+ * When `socketPath` is set, callers should dial HTTP/1.1 or WebSocket over the
+ * owner-only Unix domain socket (for example via {@link createUnixSocketFetch}
+ * or {@link localSandboxOptions}) using `endpoint` as the HTTP URL origin.
  */
 export interface ResolvedLocalDaemonConnection {
   readonly endpoint: string;
+  readonly socketPath?: string;
   readonly token?: string;
   readonly runtimeConfigPath?: string;
 }
@@ -66,10 +78,12 @@ export interface LocalSandboxSdkOptions {
   token: string;
   teamId: string;
   projectId: string;
+  socketPath?: string;
   fetch?: typeof globalThis.fetch;
 }
 
 interface RawRuntimeConfig {
+  socket?: unknown;
   endpoint?: unknown;
   token?: unknown;
 }
@@ -87,18 +101,24 @@ export function defaultRuntimeConfigPath(
 }
 
 /**
- * Resolves a local `guest-sandbox-daemon` endpoint and bearer token using the
- * same precedence as `guest-sandbox` CLI:
+ * Resolves a local `guest-sandbox-daemon` Unix domain socket / HTTP endpoint
+ * and bearer token using the same precedence as `guest-sandbox` CLI:
  *
- * 1. Explicit `options.endpoint` / `options.baseUrl` and `options.token`
- * 2. Environment variables `GUEST_SANDBOX_ENDPOINT` and `GUEST_SANDBOX_TOKEN`
+ * 1. Explicit `options.socketPath` or `GUEST_SANDBOX_SOCKET`
+ * 2. Explicit `options.endpoint` / `options.baseUrl` or `GUEST_SANDBOX_ENDPOINT`
  * 3. Daemon `runtime.json` (`options.runtimeConfigPath`,
- *    `GUEST_SANDBOX_RUNTIME_CONFIG`, `XDG_CACHE_HOME`, or platform cache dir)
+ *    `GUEST_SANDBOX_RUNTIME_CONFIG`, `XDG_CACHE_HOME`, or platform cache dir),
+ *    preferring `"socket"` over `"endpoint"` when both are present.
  */
 export function resolveLocalDaemonConnection(
-  options?: LocalDaemonConnectionOptions,
+  options?: LocalDaemonConnectionOptions & { fetch?: typeof globalThis.fetch },
 ): ResolvedLocalDaemonConnection {
   const env = options?.env ?? process.env;
+  const explicitSocket = nonEmpty(
+    options?.socketPath ??
+      getUnixSocketPathForFetch(options?.fetch) ??
+      env.GUEST_SANDBOX_SOCKET,
+  );
   const explicitEndpoint = nonEmpty(
     options?.endpoint ?? options?.baseUrl ?? env.GUEST_SANDBOX_ENDPOINT,
   );
@@ -108,12 +128,14 @@ export function resolveLocalDaemonConnection(
   );
 
   let runtimePath: string | undefined;
-  let runtimeConfig: { endpoint?: string; token?: string } | undefined;
+  let runtimeConfig:
+    | { socket?: string; endpoint?: string; token?: string }
+    | undefined;
 
   if (explicitRuntimePath !== undefined) {
     runtimePath = explicitRuntimePath;
     runtimeConfig = readRuntimeConfigFile(explicitRuntimePath);
-  } else if (explicitEndpoint === undefined) {
+  } else if (explicitSocket === undefined && explicitEndpoint === undefined) {
     const candidates = candidateRuntimeConfigPaths(options);
     const existing = candidates.find((candidate) => existsSync(candidate));
     if (existing !== undefined) {
@@ -122,27 +144,62 @@ export function resolveLocalDaemonConnection(
     } else {
       const checked = candidates.join(", ");
       throw new Error(
-        `Could not find local guest-sandbox daemon runtime.json (checked: ${checked}). Start the daemon with \`guest-sandbox daemon start\`, pass \`endpoint\`/\`runtimeConfigPath\`, or set GUEST_SANDBOX_ENDPOINT.`,
+        `Could not find local guest-sandbox daemon runtime.json (checked: ${checked}). Start the daemon with \`guest-sandbox daemon start\`, pass \`socketPath\`/\`endpoint\`/\`runtimeConfigPath\`, or set GUEST_SANDBOX_SOCKET / GUEST_SANDBOX_ENDPOINT.`,
       );
     }
   }
 
-  const rawEndpoint = explicitEndpoint ?? runtimeConfig?.endpoint;
+  const token = explicitToken ?? runtimeConfig?.token;
+
+  if (explicitSocket !== undefined) {
+    const endpoint =
+      explicitEndpoint !== undefined
+        ? normalizeHttpEndpoint(explicitEndpoint)
+        : runtimeConfig?.endpoint !== undefined
+          ? normalizeHttpEndpoint(runtimeConfig.endpoint)
+          : DEFAULT_UDS_SYNTHETIC_ORIGIN;
+    return {
+      endpoint,
+      socketPath: explicitSocket,
+      ...(token !== undefined ? { token } : {}),
+      ...(runtimePath !== undefined ? { runtimeConfigPath: runtimePath } : {}),
+    };
+  }
+
+  if (explicitEndpoint !== undefined) {
+    return {
+      endpoint: normalizeHttpEndpoint(explicitEndpoint),
+      ...(token !== undefined ? { token } : {}),
+      ...(runtimePath !== undefined ? { runtimeConfigPath: runtimePath } : {}),
+    };
+  }
+
+  if (runtimeConfig?.socket !== undefined) {
+    const endpoint =
+      runtimeConfig.endpoint !== undefined
+        ? normalizeHttpEndpoint(runtimeConfig.endpoint)
+        : DEFAULT_UDS_SYNTHETIC_ORIGIN;
+    return {
+      endpoint,
+      socketPath: runtimeConfig.socket,
+      ...(token !== undefined ? { token } : {}),
+      ...(runtimePath !== undefined ? { runtimeConfigPath: runtimePath } : {}),
+    };
+  }
+
+  const rawEndpoint = runtimeConfig?.endpoint;
   if (rawEndpoint === undefined) {
     const source =
       runtimePath !== undefined
         ? `runtime config ${runtimePath}`
         : "options or environment";
     throw new Error(
-      `guest-sandbox daemon endpoint is missing in ${source}; expected a non-empty "endpoint" URL.`,
+      `guest-sandbox daemon socket or endpoint is missing in ${source}; expected a non-empty "socket" path or "endpoint" URL.`,
     );
   }
 
-  const endpoint = normalizeHttpEndpoint(rawEndpoint);
-  const token = explicitToken ?? runtimeConfig?.token;
-
   return {
-    endpoint,
+    endpoint: normalizeHttpEndpoint(rawEndpoint),
     ...(token !== undefined ? { token } : {}),
     ...(runtimePath !== undefined ? { runtimeConfigPath: runtimePath } : {}),
   };
@@ -152,6 +209,11 @@ export function resolveLocalDaemonConnection(
  * Discovers the running local `guest-sandbox-daemon` and returns an options
  * object ready to spread into `@vercel/sandbox@5.4.1+` calls such as
  * `Sandbox.create({ ...localSandboxOptions(), image: "vercel/sandbox/node:24" })`.
+ *
+ * When the daemon exposes an owner-only Unix domain socket (the default),
+ * `localSandboxOptions()` automatically attaches a UDS-backed `fetch`
+ * implementation so `@vercel/sandbox` and local helpers talk over UDS without
+ * requiring a loopback TCP listener.
  */
 export function localSandboxOptions(
   options?: LocalSandboxOptionsInput,
@@ -169,13 +231,21 @@ export function localSandboxOptions(
 
   const teamId = nonEmpty(options?.teamId) ?? DEFAULT_LOCAL_TEAM_ID;
   const projectId = nonEmpty(options?.projectId) ?? DEFAULT_LOCAL_PROJECT_ID;
+  const fetchImpl =
+    options?.fetch ??
+    (resolved.socketPath !== undefined
+      ? createUnixSocketFetch(resolved.socketPath)
+      : undefined);
 
   return {
     baseUrl: resolved.endpoint,
     token: resolved.token,
     teamId,
     projectId,
-    ...(options?.fetch !== undefined ? { fetch: options.fetch } : {}),
+    ...(resolved.socketPath !== undefined
+      ? { socketPath: resolved.socketPath }
+      : {}),
+    ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {}),
   };
 }
 
@@ -227,6 +297,7 @@ function candidateRuntimeConfigPaths(
 }
 
 function readRuntimeConfigFile(filePath: string): {
+  socket?: string;
   endpoint?: string;
   token?: string;
 } {
@@ -259,6 +330,11 @@ function readRuntimeConfigFile(filePath: string): {
   }
 
   const record = parsed as RawRuntimeConfig;
+  if (record.socket !== undefined && typeof record.socket !== "string") {
+    throw new Error(
+      `Invalid guest-sandbox runtime config at ${filePath}: "socket" must be a string.`,
+    );
+  }
   if (record.endpoint !== undefined && typeof record.endpoint !== "string") {
     throw new Error(
       `Invalid guest-sandbox runtime config at ${filePath}: "endpoint" must be a string.`,
@@ -270,9 +346,11 @@ function readRuntimeConfigFile(filePath: string): {
     );
   }
 
+  const socket = nonEmpty(record.socket);
   const endpoint = nonEmpty(record.endpoint);
   const token = nonEmpty(record.token);
   return {
+    ...(socket !== undefined ? { socket } : {}),
     ...(endpoint !== undefined ? { endpoint } : {}),
     ...(token !== undefined ? { token } : {}),
   };

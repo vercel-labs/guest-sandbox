@@ -3,6 +3,7 @@ import {
   type LocalDaemonConnectionOptions,
 } from "./connection.ts";
 import { throwIfAborted, validatePathSegment } from "./http.ts";
+import { createUnixSocketWebSocket } from "./uds-transport.ts";
 
 export const PTY_OPCODE_DATA = 0x00;
 export const PTY_OPCODE_RESIZE = 0x01;
@@ -217,6 +218,9 @@ export async function connectPty(
   }
 
   const connection = resolveLocalDaemonConnection({
+    ...(options?.socketPath !== undefined
+      ? { socketPath: options.socketPath }
+      : {}),
     ...(options?.endpoint !== undefined ? { endpoint: options.endpoint } : {}),
     ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
     ...(options?.token !== undefined ? { token: options.token } : {}),
@@ -247,7 +251,9 @@ export async function connectPty(
 
   const ws = options?.createWebSocket
     ? options.createWebSocket(url, headers)
-    : createDefaultWebSocket(url, headers);
+    : connection.socketPath !== undefined
+      ? createUnixSocketWebSocket(connection.socketPath, url, headers)
+      : createDefaultWebSocket(url, headers);
   ws.binaryType = "arraybuffer";
 
   const textEncoder = new TextEncoder();
