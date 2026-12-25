@@ -1494,6 +1494,28 @@ fn test_scoped_headers_reject_duplicates_and_connection_nomination() {
             ("Connection".to_string(), "close, x-scope".to_string()),
         ],
     ));
+
+    // A valid WebSocket handshake preserves `Upgrade` across `strip_hop_by_hop_vec_protected`,
+    // so rules matching `Upgrade: websocket` must still accept `Connection: Upgrade`.
+    let ws_snapshot = must_policy(
+        r#"{
+            "mode": "allow_list",
+            "rules": [{
+                "host": "api.example.com",
+                "rules": [{
+                    "match": {"headers": {"Upgrade": "websocket"}},
+                    "transform": [{"name": "Authorization", "value": "Bearer ws-scoped"}]
+                }]
+            }]
+        }"#,
+    );
+    assert!(unambiguous_scoped_headers(
+        &ws_snapshot.rules[0],
+        &[
+            ("Connection".to_string(), "Upgrade".to_string()),
+            ("Upgrade".to_string(), "websocket".to_string()),
+        ],
+    ));
 }
 
 // ===========================================================================

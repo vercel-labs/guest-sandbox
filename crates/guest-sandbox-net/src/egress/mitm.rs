@@ -7,8 +7,9 @@ use crate::egress::http_relay::{
     relay_http_response, GuestCloseMode, HttpResponseRelayOptions, HttpResponseRelayOutcome,
 };
 use crate::egress::passthrough::{
-    boxed_stream, detect_request_body_mode, is_upgrade_header_pair, strip_hop_by_hop_vec_protected,
-    version_str, wait_cancelled, BodyMode, HeadReadError, PrefixedStream, SplitStream, WireReader,
+    boxed_stream, detect_request_body_mode, has_header_token_vec, is_upgrade_header_pair,
+    strip_hop_by_hop_vec_protected, version_str, wait_cancelled, BodyMode, HeadReadError,
+    PrefixedStream, SplitStream, WireReader,
 };
 use crate::egress::plan::{normalize_host_name, plan_request, Plan};
 use crate::egress::service_conns::{ServiceContext, ServiceKey};
@@ -1409,6 +1410,7 @@ pub fn unambiguous_request_path(raw_target: &str) -> bool {
 /// constrained in `match.headers`.
 #[must_use]
 pub fn unambiguous_scoped_headers(rule: &HostRule, headers: &[(String, String)]) -> bool {
+    let keep_upgrade = is_upgrade_header_pair(headers);
     for req_rule in &rule.rules {
         let Some(cond) = &req_rule.match_ else {
             continue;
@@ -1423,7 +1425,7 @@ pub fn unambiguous_scoped_headers(rule: &HostRule, headers: &[(String, String)])
                     }
                 }
             }
-            if !name.eq_ignore_ascii_case("connection") && is_connection_nominated(headers, name) {
+            if is_connection_stripped(headers, name, keep_upgrade) {
                 return false;
             }
         }
@@ -1431,12 +1433,22 @@ pub fn unambiguous_scoped_headers(rule: &HostRule, headers: &[(String, String)])
     true
 }
 
-fn is_connection_nominated(headers: &[(String, String)], header_name: &str) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("connection")
-            && v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case(header_name))
-    })
+fn is_connection_stripped(
+    headers: &[(String, String)],
+    header_name: &str,
+    keep_upgrade: bool,
+) -> bool {
+    let lower = header_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "connection" | "host" | "content-length" | "transfer-encoding"
+    ) {
+        return false;
+    }
+    if keep_upgrade && lower == "upgrade" {
+        return false;
+    }
+    has_header_token_vec(headers, "connection", &lower)
 }
 
 /// Rejects duplicate keys for any query parameter constrained in `match.query_string`.
