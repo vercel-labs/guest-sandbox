@@ -201,6 +201,14 @@ pub(crate) struct SessionTokenStore {
     inner: Arc<Mutex<TokenStoreInner>>,
 }
 
+/// Error returned by [`SessionTokenStore::issue`].
+pub(crate) enum IssueTokenError {
+    /// The delegating parent `owner` token was revoked or expired before issuance completed.
+    ParentRevoked,
+    /// Capacity or other sandbox error.
+    Sandbox(SandboxError),
+}
+
 impl SessionTokenStore {
     fn prune_expired_locked(inner: &mut TokenStoreInner, now_ms: u64) {
         let expired: Vec<[u8; 32]> = inner
@@ -216,6 +224,11 @@ impl SessionTokenStore {
     }
 
     /// Mint a new opaque session token, returning `(raw_secret_token, summary)`.
+    ///
+    /// When `parent_token_id` is `Some`, verifies atomically under the store mutex that the
+    /// parent `owner` token is still active and unexpired for `(sandbox_id, session_id)` before
+    /// inserting the delegated child token (preventing in-flight delegation races across
+    /// concurrent revocation).
     pub(crate) fn issue(
         &self,
         sandbox_id: SandboxId,
@@ -224,7 +237,7 @@ impl SessionTokenStore {
         label: Option<String>,
         expires_at_unix_ms: Option<u64>,
         parent_token_id: Option<String>,
-    ) -> Result<(String, SessionTokenSummary), SandboxError> {
+    ) -> Result<(String, SessionTokenSummary), IssueTokenError> {
         let now_ms = now_unix_ms();
         let mut inner = self
             .inner
@@ -232,15 +245,28 @@ impl SessionTokenStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::prune_expired_locked(&mut inner, now_ms);
 
+        if let Some(parent_id) = parent_token_id.as_deref() {
+            let parent_active = inner.by_hash.values().any(|entry| {
+                entry.token_id == parent_id
+                    && entry.sandbox_id == sandbox_id
+                    && entry.session_id == session_id
+                    && entry.role == SessionTokenRole::Owner
+                    && !entry.is_expired(now_ms)
+            });
+            if !parent_active {
+                return Err(IssueTokenError::ParentRevoked);
+            }
+        }
+
         let session_count = inner
             .by_hash
             .values()
             .filter(|entry| entry.session_id == session_id)
             .count();
         if session_count >= MAX_TOKENS_PER_SESSION {
-            return Err(SandboxError::conflict(format!(
+            return Err(IssueTokenError::Sandbox(SandboxError::conflict(format!(
                 "session {session_id} already has the maximum of {MAX_TOKENS_PER_SESSION} active tokens"
-            )));
+            ))));
         }
 
         let raw_token = format!(
@@ -552,8 +578,10 @@ pub(crate) fn is_session_route_allowed(
                 }
 
                 // Owner-only control-plane session operations.
+                // Note: `POST /services` can target other sandboxes' published ports, so cross-sandbox
+                // service registration stays daemon-admin-only while `owner` retains read-only `GET /services`.
                 (&Method::POST, ["stop" | "extend-timeout" | "snapshot" | "network-policy"])
-                | (&Method::GET | &Method::POST, ["services"]) => role == SessionTokenRole::Owner,
+                | (&Method::GET, ["services"]) => role == SessionTokenRole::Owner,
 
                 _ => false,
             }
@@ -596,7 +624,7 @@ fn extract_bearer_token(request: &Request) -> Option<&str> {
     Some(token)
 }
 
-fn forbidden_response(message: &str) -> Response {
+pub(crate) fn forbidden_response(message: &str) -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(json!({
@@ -705,14 +733,20 @@ async fn create_session_token(
         .into());
     }
 
-    let (raw_token, summary) = state.session_tokens.issue(
+    let (raw_token, summary) = match state.session_tokens.issue(
         active.sandbox_id(),
         active.session_id(),
         req.role,
         label,
         expires_at,
         parent_token_id,
-    )?;
+    ) {
+        Ok(minted) => minted,
+        Err(IssueTokenError::ParentRevoked) => {
+            return Ok(StatusCode::UNAUTHORIZED.into_response());
+        }
+        Err(IssueTokenError::Sandbox(err)) => return Err(err.into()),
+    };
 
     Ok((
         StatusCode::CREATED,

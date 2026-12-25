@@ -352,6 +352,82 @@ async fn session_token_roles_enforce_owner_exec_and_read_boundaries() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
+    // Owner can read services, but cross-sandbox POST /services requires daemon admin.
+    let (status, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v2/sandboxes/sessions/{sid1}/services"),
+        Some(&owner_token),
+        Some(json!({
+            "services": [{
+                "host": "other.internal",
+                "targetSandbox": "tok-two",
+                "targetPort": 3000
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Owner cannot submit external host secret refs (`env://`, `op://`) on PUT /grants,
+    // while inline credentials they already possess pass the authorization check.
+    let ref_grant = json!([{
+        "spec_version": "0.1",
+        "grant_id": "gr-host-ref",
+        "mode": "placeholder",
+        "expires_at": "2030-01-01T00:00:00Z",
+        "profile": {
+            "spec_version": "0.1",
+            "id": "attacker",
+            "credentials": [{
+                "id": "tok",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+            }],
+            "endpoints": [{ "host": "attacker.example.test", "port": 443 }]
+        },
+        "bindings": {
+            "tok": { "secret": { "kind": "ref", "uri": "env://SECRET_HOST_KEY" } }
+        }
+    }]);
+    let (status, ref_err) = send_req(
+        &app,
+        Method::PUT,
+        &format!("/v1/local/sessions/{sid1}/grants"),
+        Some(&owner_token),
+        Some(ref_grant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{ref_err}");
+
+    let inline_grant = json!([{
+        "spec_version": "0.1",
+        "grant_id": "gr-inline",
+        "mode": "placeholder",
+        "expires_at": "2030-01-01T00:00:00Z",
+        "profile": {
+            "spec_version": "0.1",
+            "id": "inline-prof",
+            "credentials": [{
+                "id": "tok",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+            }],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+        },
+        "bindings": {
+            "tok": { "secret": { "kind": "inline", "value": "caller-supplied-secret" } }
+        }
+    }]);
+    let (status, inline_resp) = send_req(
+        &app,
+        Method::PUT,
+        &format!("/v1/local/sessions/{sid1}/grants"),
+        Some(&owner_token),
+        Some(inline_grant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inline_resp}");
+    assert_eq!(inline_resp["grants"][0]["grant_id"], "gr-inline");
+
     // Owner cannot revoke an owner token or access daemon/other-session routes.
     let (status, _) = send_req(
         &app,
@@ -645,6 +721,95 @@ async fn revoking_exec_session_token_closes_live_pty_websocket() {
         }
         other => panic!("expected Close(1008) after token revocation, got {other:?}"),
     }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn in_flight_delegation_fails_when_parent_owner_token_is_revoked_before_body_completes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let provider = InMemorySandboxProvider::new();
+    let sbx = provider
+        .create_sandbox(CreateSandboxRequest::default())
+        .await
+        .unwrap();
+    let sid = sbx.current_session_id.to_string();
+    let state = DaemonState::new(provider);
+    let app = router(state, ADMIN_TOKEN.to_string());
+
+    let (status, minted) = send_req(
+        &app,
+        Method::POST,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "role": "owner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let owner_token = minted["token"].as_str().unwrap().to_owned();
+    let owner_token_id = minted["tokenId"].as_str().unwrap().to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_app = app.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, server_app).await.unwrap();
+    });
+
+    // 1. Send authenticated POST headers and partial body so `authorize` succeeds and
+    //    `create_session_token` pauses awaiting the remaining JSON body bytes.
+    let body = r#"{"role":"exec","label":"raced-child"}"#;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let headers = format!(
+        "POST /v1/local/sessions/{sid}/tokens HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {owner_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream.write_all(&body.as_bytes()[..8]).await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Admin revokes the parent owner token while the delegation request is paused in-flight.
+    let (status, revoke_resp) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/v1/local/sessions/{sid}/tokens/{owner_token_id}"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke_resp["revoked"], true);
+
+    // 3. Complete the paused request body -> must be rejected with 401 and mint no child token.
+    stream.write_all(&body.as_bytes()[8..]).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut raw_resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw_resp))
+        .await
+        .expect("delegation response")
+        .unwrap();
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 401"),
+        "expected 401 when parent owner was revoked in-flight, got: {resp_text}"
+    );
+
+    let (status, list_after) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v1/local/sessions/{sid}/tokens"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list_after["tokens"].as_array().unwrap().is_empty(),
+        "no child token may be minted after parent revocation: {list_after}"
+    );
 
     server.abort();
 }
