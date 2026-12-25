@@ -6,6 +6,7 @@ mod grants;
 mod pty_client;
 mod run_cmd;
 mod sandbox_cmd;
+mod tokens;
 mod vercel_shim;
 
 use anyhow::{bail, Context};
@@ -85,6 +86,8 @@ enum Command {
     Snapshot(sandbox_cmd::SnapshotArgs),
     /// Manage per-sandbox credential-binding grants on a running daemon.
     Grants(grants::GrantsArgs),
+    /// Manage session-scoped bearer tokens (`create`, `ls`, `revoke`).
+    Token(tokens::TokenArgs),
     /// Manage the per-user default `guest-sandbox-daemon` (`start`, `status`, `stop`).
     Daemon(sandbox_cmd::DaemonArgs),
     /// Print shell environment exports (`GUEST_SANDBOX_*`, or `VERCEL_SANDBOX_API_*` with `--vercel`).
@@ -287,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Cp(cp_args) => sandbox_cmd::run_cp(cp_args, offline).await?,
         Command::Snapshot(snap_args) => sandbox_cmd::run_snapshot(snap_args, offline).await?,
         Command::Grants(grants_args) => grants::run(grants_args, offline).await?,
+        Command::Token(token_args) => tokens::run(token_args, offline).await?,
         Command::Daemon(daemon_args) => sandbox_cmd::run_daemon(daemon_args, offline).await?,
         Command::Env(env_args) => sandbox_cmd::run_env(env_args, offline).await?,
         Command::Doctor(doctor_args) => doctor::run(&doctor_args)?,

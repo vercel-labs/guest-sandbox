@@ -33,6 +33,11 @@ export interface DaemonCapabilities {
       protocols?: string[];
       guestPort?: number;
     };
+    sessionTokens?: {
+      version?: number;
+      sessionEndpoint?: string;
+      roles?: SessionTokenRole[] | string[];
+    };
     scb?: {
       specVersion?: string;
       endpoint?: string;
@@ -72,6 +77,38 @@ export interface SandboxServiceRegistrationSpec {
   targetSandbox: string;
   targetPort: number;
   protocol?: "http";
+}
+
+export type SessionTokenRole = "owner" | "exec" | "read";
+
+export interface SessionTokenSummary {
+  tokenId: string;
+  sessionId: string;
+  role: SessionTokenRole;
+  label?: string;
+  createdAt: number;
+  expiresAt?: number;
+}
+
+export interface CreateSessionTokenInput {
+  role: SessionTokenRole;
+  expiresInMs?: number;
+  label?: string;
+}
+
+export interface CreateSessionTokenResult extends SessionTokenSummary {
+  token: string;
+}
+
+export interface RevokeSessionTokenResult {
+  revoked: boolean;
+  tokenId: string;
+  tokens: SessionTokenSummary[];
+}
+
+interface ListSessionTokensEnvelope {
+  sessionId: string;
+  tokens: SessionTokenSummary[];
 }
 
 export interface SandboxServiceBinding {
@@ -228,5 +265,78 @@ export const sessionServices = {
       options,
     );
     return envelope.services;
+  },
+} as const;
+
+/**
+ * Session-ID-addressed helpers for `/v1/local/sessions/{sessionId}/tokens`
+ * (RFC 0017 Phase 2 session-scoped bearer tokens: `owner`, `exec`, `read`).
+ */
+export const sessionTokens = {
+  /**
+   * Mints a new session-scoped bearer token (`owner`, `exec`, or `read`).
+   * The raw `token` secret is returned once in the response.
+   */
+  async create(
+    sessionId: string,
+    input: CreateSessionTokenInput,
+    options?: LocalDaemonRequestOptions,
+  ): Promise<CreateSessionTokenResult> {
+    const safeSessionId = encodeURIComponent(
+      validatePathSegment(sessionId, "sessionId"),
+    );
+    return daemonRequestJson<CreateSessionTokenResult>(
+      `/v1/local/sessions/${safeSessionId}/tokens`,
+      {
+        method: "POST",
+        body: {
+          role: input.role,
+          ...(input.expiresInMs !== undefined
+            ? { expiresInMs: input.expiresInMs }
+            : {}),
+          ...(input.label !== undefined ? { label: input.label } : {}),
+        },
+      },
+      options,
+    );
+  },
+
+  /**
+   * Lists secret-free summaries of active session-scoped tokens for `sessionId`.
+   */
+  async list(
+    sessionId: string,
+    options?: LocalDaemonRequestOptions,
+  ): Promise<SessionTokenSummary[]> {
+    const safeSessionId = encodeURIComponent(
+      validatePathSegment(sessionId, "sessionId"),
+    );
+    const envelope = await daemonRequestJson<ListSessionTokensEnvelope>(
+      `/v1/local/sessions/${safeSessionId}/tokens`,
+      { method: "GET" },
+      options,
+    );
+    return envelope.tokens;
+  },
+
+  /**
+   * Revokes a session token immediately (and any attenuated child tokens it delegated).
+   */
+  async revoke(
+    sessionId: string,
+    tokenId: string,
+    options?: LocalDaemonRequestOptions,
+  ): Promise<RevokeSessionTokenResult> {
+    const safeSessionId = encodeURIComponent(
+      validatePathSegment(sessionId, "sessionId"),
+    );
+    const safeTokenId = encodeURIComponent(
+      validatePathSegment(tokenId, "tokenId"),
+    );
+    return daemonRequestJson<RevokeSessionTokenResult>(
+      `/v1/local/sessions/${safeSessionId}/tokens/${safeTokenId}`,
+      { method: "DELETE" },
+      options,
+    );
   },
 } as const;

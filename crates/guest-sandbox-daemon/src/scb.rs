@@ -3,10 +3,11 @@
 
 use crate::{
     session::{ActiveSessionGuard, SessionTarget},
+    tokens::{forbidden_response, AuthPrincipal},
     DaemonError, DaemonState,
 };
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
+    extract::{rejection::JsonRejection, Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, put},
@@ -21,7 +22,7 @@ use guest_sandbox_scb::{
     parse_authoring_grants_with_options, render_guest_artifacts, AdmissionOptions, AuthoringGrant,
     EnvSecretSource, ErrorCode, GrantMode, GrantRefreshConfig, GrantRefreshManager, GrantSummary,
     OnePasswordSecretSource, PreparedGrants, RenderedGuestFile, ResolvedGrant, ScbError, ScbProxy,
-    SecretResolverRegistry,
+    SecretRef, SecretResolverRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -434,15 +435,46 @@ async fn acquire_running_scb_session(
     Ok(active)
 }
 
+/// Reject external host-side secret references (`env://`, `op://`, etc.) when called with a
+/// session-scoped bearer token so a single-session delegate cannot resolve or exfiltrate host
+/// daemon credentials; session owners may still bind inline credentials they already possess.
+#[allow(clippy::result_large_err)]
+fn enforce_grant_secret_ref_authorization(
+    principal: Option<&AuthPrincipal>,
+    authoring_grants: &[AuthoringGrant],
+) -> Result<(), Response> {
+    if matches!(principal, Some(AuthPrincipal::Session(_))) {
+        let has_host_secret_ref = authoring_grants.iter().any(|grant| {
+            grant
+                .bindings
+                .values()
+                .any(|binding| matches!(binding.secret, SecretRef::Ref { .. }))
+        });
+        if has_host_secret_ref {
+            return Err(forbidden_response(
+                "session-scoped tokens may only bind inline credentials; external host secret references (env://, op://) require the daemon admin token",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn put_session_grants(
     State(state): State<DaemonState>,
     Path(session_id): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
 ) -> Result<Response, DaemonError> {
     let authoring_grants = match parse_grants_request(request, state.scb.admission_options) {
         Ok(grants) => grants,
         Err(response) => return Ok(response),
     };
+    if let Err(response) = enforce_grant_secret_ref_authorization(
+        principal.as_ref().map(|Extension(p)| p),
+        &authoring_grants,
+    ) {
+        return Ok(response);
+    }
     let target = SessionTarget::resolve_pinned(&state, &session_id).await?;
     let lifecycle_state = state.clone();
     let response = state
@@ -457,12 +489,19 @@ async fn put_session_grants(
 async fn put_sandbox_grants(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    principal: Option<Extension<AuthPrincipal>>,
     request: Result<Json<SetGrantsPayload>, JsonRejection>,
 ) -> Result<Response, DaemonError> {
     let authoring_grants = match parse_grants_request(request, state.scb.admission_options) {
         Ok(grants) => grants,
         Err(response) => return Ok(response),
     };
+    if let Err(response) = enforce_grant_secret_ref_authorization(
+        principal.as_ref().map(|Extension(p)| p),
+        &authoring_grants,
+    ) {
+        return Ok(response);
+    }
     let target = SessionTarget::resolve_alias(&state, &id).await?;
     let lifecycle_state = state.clone();
     let response = state
