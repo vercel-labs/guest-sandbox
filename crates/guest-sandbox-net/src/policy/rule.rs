@@ -708,7 +708,9 @@ pub struct RequestFacts<'a> {
 impl RequestFacts<'_> {
     fn header_first(&self, canonical_name: &str) -> Option<&str> {
         let name = HeaderName::from_bytes(canonical_name.as_bytes()).ok()?;
-        self.headers.get(&name).and_then(|v| v.to_str().ok())
+        self.headers
+            .get(&name)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
     }
 }
 

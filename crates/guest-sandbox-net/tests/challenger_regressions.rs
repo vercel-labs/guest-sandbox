@@ -1528,3 +1528,128 @@ async fn regression_custom_short_timeouts_are_honored() {
     );
     srv_task.abort();
 }
+
+// ===========================================================================
+// Regression 11: Scoped MITM credentials reject matrix dot-segments,
+// malformed percent-escapes, duplicate match.headers (incl. obs-text),
+// and Connection-nominated hop-by-hop stripping of match.headers (#82).
+// ===========================================================================
+#[tokio::test]
+async fn regression_mitm_scoped_path_and_header_smuggling_rejected() {
+    let (authority, store, proxy, seen, srv_task) =
+        setup_mitm_with_raw_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+
+    let mut match_headers = std::collections::BTreeMap::new();
+    match_headers.insert("X-Scope".to_string(), "allowed".to_string());
+
+    store
+        .apply(PolicySnapshot {
+            revision: 2,
+            mode: PolicyMode::AllowList,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            rules: vec![HostRule {
+                host: "api.example.com".to_string(),
+                rules: vec![
+                    RequestRule::new(
+                        Some(MatchCondition {
+                            path: Some(PathMatch::prefix("/repos/")),
+                            ..MatchCondition::default()
+                        }),
+                        vec![HeaderOp {
+                            name: "Authorization".to_string(),
+                            value: Some("Bearer scoped-path-secret".to_string()),
+                        }],
+                        None,
+                    ),
+                    RequestRule::new(
+                        Some(MatchCondition {
+                            headers: match_headers,
+                            ..MatchCondition::default()
+                        }),
+                        vec![HeaderOp {
+                            name: "Authorization".to_string(),
+                            value: Some("Bearer scoped-header-secret".to_string()),
+                        }],
+                        None,
+                    ),
+                ],
+            }],
+            ..PolicySnapshot::default()
+        })
+        .expect("apply scoped MITM policy");
+
+    // 1. Matrix dot-segment and malformed percent-escape paths -> 403, never forwarded upstream.
+    for raw_req in [
+        &b"GET /repos/..;/user HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
+        &b"GET /repos/..%3bx=1/user HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
+        &b"GET /repos/a%3fb HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
+        &b"GET /repos/a%ZZ HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
+    ] {
+        let resp = run_mitm_raw_req(&authority, &store, &proxy, raw_req).await;
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"),
+            "expected 403 for {:?}, got {:?}",
+            String::from_utf8_lossy(raw_req),
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    // 2. Duplicate match.headers (ASCII + obs-text) and Connection-nominated stripping -> 400.
+    for raw_req in [
+        &b"GET /v1/data HTTP/1.1\r\nHost: api.example.com\r\nX-Scope: allowed\r\nX-Scope: forbidden\r\n\r\n"[..],
+        "GET /v1/data HTTP/1.1\r\nHost: api.example.com\r\nX-Scope: caf\u{00e9}\r\nX-Scope: allowed\r\n\r\n"
+            .as_bytes(),
+        &b"GET /v1/data HTTP/1.1\r\nHost: api.example.com\r\nX-Scope: allowed\r\nConnection: X-Scope\r\n\r\n"[..],
+    ] {
+        let resp = run_mitm_raw_req(&authority, &store, &proxy, raw_req).await;
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"),
+            "expected 400 for {:?}, got {:?}",
+            String::from_utf8_lossy(raw_req),
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    assert!(
+        seen.lock().expect("seen lock").is_empty(),
+        "rejected smuggling requests must never reach upstream: {:?}",
+        *seen.lock().expect("seen lock")
+    );
+
+    // 3. Ordinary non-dot matrix path segment still matches and receives its credential.
+    let resp_ok_path = run_mitm_raw_req(
+        &authority,
+        &store,
+        &proxy,
+        b"GET /repos/items;sort=asc/1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&resp_ok_path).starts_with("HTTP/1.1 200"),
+        "expected 200 for non-dot matrix segment, got {:?}",
+        String::from_utf8_lossy(&resp_ok_path)
+    );
+
+    // 4. Clean single scoped header with normal Connection: close matches and forwards intact.
+    let resp_ok_hdr = run_mitm_raw_req(
+        &authority,
+        &store,
+        &proxy,
+        b"GET /v1/data HTTP/1.1\r\nHost: api.example.com\r\nX-Scope: allowed\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&resp_ok_hdr).starts_with("HTTP/1.1 200"),
+        "expected 200 for valid scoped header, got {:?}",
+        String::from_utf8_lossy(&resp_ok_hdr)
+    );
+
+    let forwarded = seen.lock().expect("seen lock").clone();
+    assert_eq!(forwarded.len(), 2);
+    assert!(forwarded[0].contains("GET /repos/items;sort=asc/1 HTTP/1.1"));
+    assert!(forwarded[0].contains("Authorization: Bearer scoped-path-secret"));
+    assert!(forwarded[1].contains("X-Scope: allowed"));
+    assert!(forwarded[1].contains("Authorization: Bearer scoped-header-secret"));
+
+    srv_task.abort();
+}

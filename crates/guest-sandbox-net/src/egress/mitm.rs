@@ -7,8 +7,9 @@ use crate::egress::http_relay::{
     relay_http_response, GuestCloseMode, HttpResponseRelayOptions, HttpResponseRelayOutcome,
 };
 use crate::egress::passthrough::{
-    boxed_stream, detect_request_body_mode, is_upgrade_header_pair, strip_hop_by_hop_vec_protected,
-    version_str, wait_cancelled, BodyMode, HeadReadError, PrefixedStream, SplitStream, WireReader,
+    boxed_stream, detect_request_body_mode, has_header_token_vec, is_upgrade_header_pair,
+    strip_hop_by_hop_vec_protected, version_str, wait_cancelled, BodyMode, HeadReadError,
+    PrefixedStream, SplitStream, WireReader,
 };
 use crate::egress::plan::{normalize_host_name, plan_request, Plan};
 use crate::egress::service_conns::{ServiceContext, ServiceKey};
@@ -612,6 +613,12 @@ async fn check_mitm_policy_and_target<W: AsyncWrite + Unpin>(
         let _ = write_rejection(guest_wr, StatusCode::BAD_REQUEST).await;
         return Err(RequestPolicyVerdict::RejectedErr(NetError::InvalidInput(
             "egress: request query string is malformed".to_string(),
+        )));
+    }
+    if !unambiguous_scoped_headers(&plan.rule, &req.headers) {
+        let _ = write_rejection(guest_wr, StatusCode::BAD_REQUEST).await;
+        return Err(RequestPolicyVerdict::RejectedErr(NetError::InvalidInput(
+            "egress: request headers are ambiguous".to_string(),
         )));
     }
 
@@ -1373,30 +1380,75 @@ pub fn has_path_scope(rule: &HostRule) -> bool {
         .any(|r| r.match_.as_ref().is_some_and(|m| m.path.is_some()))
 }
 
-/// Rejects dot segments, backslashes, NUL bytes, and escaped path delimiters when path scope is
-/// active.
+/// Rejects dot segments, matrix dot-segments, backslashes, control bytes, malformed percent
+/// escapes, and escaped path delimiters when path scope is active.
+///
+/// Delegates RFC 3986 path syntax, percent-escape, control-byte, and matrix dot-segment checks to
+/// [`guest_sandbox_scb::path::canonicalize_path`] so MITM and SCB path guards stay in lockstep,
+/// then additionally rejects raw dot segments and `%2e`/`%25` since MITM forwards the path verbatim.
 #[must_use]
 pub fn unambiguous_request_path(raw_target: &str) -> bool {
     let (raw_path, _) = split_target_path_query(raw_target);
-    if !raw_path.starts_with('/') {
+    if guest_sandbox_scb::path::canonicalize_path(raw_path).is_err() {
         return false;
     }
     let escaped_lower = raw_path.to_ascii_lowercase();
-    for seq in ["%2f", "%5c", "%2e", "%25", "%00"] {
+    for seq in ["%2e", "%25"] {
         if escaped_lower.contains(seq) {
             return false;
         }
     }
-    let decoded = percent_decode_path(raw_path);
-    if !decoded.starts_with('/') || decoded.bytes().any(|b| b == b'\\' || b == 0) {
-        return false;
-    }
-    for seg in decoded.split('/') {
+    for seg in raw_path.split('/') {
         if seg == "." || seg == ".." {
             return false;
         }
     }
     true
+}
+
+/// Rejects duplicate occurrences (or `Connection`-nominated hop-by-hop stripping) of any header
+/// constrained in `match.headers`.
+#[must_use]
+pub fn unambiguous_scoped_headers(rule: &HostRule, headers: &[(String, String)]) -> bool {
+    let keep_upgrade = is_upgrade_header_pair(headers);
+    for req_rule in &rule.rules {
+        let Some(cond) = &req_rule.match_ else {
+            continue;
+        };
+        for name in cond.headers.keys() {
+            let mut count = 0usize;
+            for (k, _) in headers {
+                if k.eq_ignore_ascii_case(name) {
+                    count += 1;
+                    if count > 1 {
+                        return false;
+                    }
+                }
+            }
+            if is_connection_stripped(headers, name, keep_upgrade) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_connection_stripped(
+    headers: &[(String, String)],
+    header_name: &str,
+    keep_upgrade: bool,
+) -> bool {
+    let lower = header_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "connection" | "host" | "content-length" | "transfer-encoding"
+    ) {
+        return false;
+    }
+    if keep_upgrade && lower == "upgrade" {
+        return false;
+    }
+    has_header_token_vec(headers, "connection", &lower)
 }
 
 /// Rejects duplicate keys for any query parameter constrained in `match.query_string`.
@@ -1495,7 +1547,7 @@ fn build_header_map(headers: &[(String, String)]) -> HeaderMap {
     for (k, v) in headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            HeaderValue::from_bytes(v.as_bytes()),
         ) {
             map.append(name, val);
         }

@@ -25,8 +25,8 @@ pub use classify::{
 };
 pub use connections::{ConnRegistration, ConnectionRegistry, DialContext, FlowCloser};
 pub use mitm::{
-    has_path_scope, intercept_tls, unambiguous_request_path, unambiguous_scoped_query,
-    validate_header_ops,
+    has_path_scope, intercept_tls, unambiguous_request_path, unambiguous_scoped_headers,
+    unambiguous_scoped_query, validate_header_ops,
 };
 pub use passthrough::{execute_passthrough, passthrough_http, passthrough_tcp, PrefixedStream};
 pub use plan::{
