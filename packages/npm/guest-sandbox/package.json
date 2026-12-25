@@ -1,6 +1,6 @@
 {
   "name": "guest-sandbox",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Fast, production-shaped local Linux microVM sandboxes for macOS, Linux, and Windows",
   "license": "MIT",
   "type": "module",
@@ -29,9 +29,9 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@guest-sandbox/darwin-arm64": "0.1.0",
-    "@guest-sandbox/linux-x64": "0.1.0",
-    "@guest-sandbox/linux-arm64": "0.1.0",
-    "@guest-sandbox/win32-x64": "0.1.0"
+    "@guest-sandbox/darwin-arm64": "0.1.1",
+    "@guest-sandbox/linux-x64": "0.1.1",
+    "@guest-sandbox/linux-arm64": "0.1.1",
+    "@guest-sandbox/win32-x64": "0.1.1"
   }
 }
