@@ -114,6 +114,8 @@ export function resolveLocalDaemonConnection(
   options?: LocalDaemonConnectionOptions & { fetch?: typeof globalThis.fetch },
 ): ResolvedLocalDaemonConnection {
   const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const nodeSupportsAfUnix = platform !== "win32";
   const explicitSocket = nonEmpty(
     options?.socketPath ??
       getUnixSocketPathForFetch(options?.fetch) ??
@@ -150,6 +152,29 @@ export function resolveLocalDaemonConnection(
   }
 
   const token = explicitToken ?? runtimeConfig?.token;
+
+  // Node.js on Windows (`win32`) maps `http.request({ socketPath })` to Windows
+  // Named Pipes rather than Winsock AF_UNIX filesystem sockets, so prefer the
+  // loopback HTTP `endpoint` on Windows and report an actionable `--tcp` error
+  // when only an AF_UNIX socket path is available.
+  if (!nodeSupportsAfUnix) {
+    const httpEndpoint = explicitEndpoint ?? runtimeConfig?.endpoint;
+    if (httpEndpoint !== undefined) {
+      return {
+        endpoint: normalizeHttpEndpoint(httpEndpoint),
+        ...(token !== undefined ? { token } : {}),
+        ...(runtimePath !== undefined
+          ? { runtimeConfigPath: runtimePath }
+          : {}),
+      };
+    }
+    const winSocket = explicitSocket ?? runtimeConfig?.socket;
+    if (winSocket !== undefined) {
+      throw new Error(
+        `Node.js on Windows cannot connect to Winsock AF_UNIX socket "${winSocket}" via http.request({ socketPath }). Start the daemon with \`guest-sandbox daemon start --tcp\` (or pass an HTTP \`endpoint\` / set GUEST_SANDBOX_ENDPOINT).`,
+      );
+    }
+  }
 
   if (explicitSocket !== undefined) {
     const endpoint =

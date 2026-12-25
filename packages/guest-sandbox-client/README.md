@@ -41,7 +41,7 @@ await sandbox.stop();
 2. Explicit `endpoint` (or `baseUrl`) option or `GUEST_SANDBOX_ENDPOINT` environment variable (loopback HTTP).
 3. Daemon `runtime.json` (`runtimeConfigPath` option, `GUEST_SANDBOX_RUNTIME_CONFIG`, `$XDG_CACHE_HOME/guest-sandbox/daemon/runtime.json`, `~/.cache/guest-sandbox/daemon/runtime.json`, or `%LOCALAPPDATA%\guest-sandbox\daemon\runtime.json` on Windows), preferring `"socket"` over `"endpoint"` when both are present.
 
-When connected over an owner-only Unix domain socket (the default), `localSandboxOptions()` automatically attaches a UDS-backed `fetch` implementation so `@vercel/sandbox`, `getCapabilities()`, `sessionGrants`, `sessionServices`, and `connectPty()` all work without opening a loopback TCP port.
+When connected over an owner-only Unix domain socket on macOS/Linux (the default), `localSandboxOptions()` automatically attaches a UDS-backed `fetch` implementation so `@vercel/sandbox`, `getCapabilities()`, `sessionGrants`, `sessionServices`, and `connectPty()` all work without opening a loopback TCP port. On Windows, Node.js `http.request({ socketPath })` targets Named Pipes rather than Winsock `AF_UNIX`, so start the daemon with `guest-sandbox daemon start --tcp` when connecting from Node.js.
 
 Placeholder `teamId: "local"` and `projectId: "local"` defaults are included automatically for `@vercel/sandbox@5.4.1` and can be overridden via options.
 

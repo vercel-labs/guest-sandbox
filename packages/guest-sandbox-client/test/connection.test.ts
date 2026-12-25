@@ -266,6 +266,7 @@ test("localSandboxOptions discovers UDS socket from runtime.json and GUEST_SANDB
     );
 
     const udsOpts = localSandboxOptions({
+      platform: "darwin",
       runtimeConfigPath: udsOnlyRuntime,
       env: {},
     });
@@ -285,6 +286,7 @@ test("localSandboxOptions discovers UDS socket from runtime.json and GUEST_SANDB
       }),
     );
     const dualOpts = localSandboxOptions({
+      platform: "darwin",
       runtimeConfigPath: dualRuntime,
       env: {},
     });
@@ -295,12 +297,14 @@ test("localSandboxOptions discovers UDS socket from runtime.json and GUEST_SANDB
     // Spreading localSandboxOptions() into resolveLocalDaemonConnection preserves socketPath.
     const roundTripped = resolveLocalDaemonConnection({
       ...udsOpts,
+      platform: "darwin",
       env: {},
     });
     assert.equal(roundTripped.socketPath, "/tmp/gs-test.sock");
 
-    // Explicit GUEST_SANDBOX_SOCKET env var takes precedence over GUEST_SANDBOX_ENDPOINT.
+    // Explicit GUEST_SANDBOX_SOCKET env var takes precedence over GUEST_SANDBOX_ENDPOINT on Unix.
     const fromEnv = localSandboxOptions({
+      platform: "darwin",
       env: {
         GUEST_SANDBOX_SOCKET: "/tmp/gs-env.sock",
         GUEST_SANDBOX_ENDPOINT: "http://127.0.0.1:9999",
@@ -310,6 +314,28 @@ test("localSandboxOptions discovers UDS socket from runtime.json and GUEST_SANDB
     assert.equal(fromEnv.socketPath, "/tmp/gs-env.sock");
     assert.equal(fromEnv.baseUrl, "http://127.0.0.1:9999");
     assert.equal(typeof fromEnv.fetch, "function");
+
+    // On Windows (win32), Node.js http.request({ socketPath }) uses Named Pipes rather than
+    // Winsock AF_UNIX, so dual runtime.json uses the loopback HTTP endpoint and UDS-only fails
+    // with an actionable `--tcp` message.
+    const winDualOpts = localSandboxOptions({
+      platform: "win32",
+      runtimeConfigPath: dualRuntime,
+      env: {},
+    });
+    assert.equal(winDualOpts.socketPath, undefined);
+    assert.equal(winDualOpts.fetch, undefined);
+    assert.equal(winDualOpts.baseUrl, "http://127.0.0.1:6543");
+
+    assert.throws(
+      () =>
+        localSandboxOptions({
+          platform: "win32",
+          runtimeConfigPath: udsOnlyRuntime,
+          env: {},
+        }),
+      /guest-sandbox daemon start --tcp/,
+    );
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

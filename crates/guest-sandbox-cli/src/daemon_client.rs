@@ -331,7 +331,11 @@ pub(crate) fn resolve_explicit_connection_with_socket(
         });
 
     let explicit_socket = socket.filter(|p| !p.as_os_str().is_empty());
-    let explicit_endpoint = endpoint.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_explicit_endpoint = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_http_endpoint)
+        .transpose()?;
 
     let file_endpoint = from_file
         .as_ref()
@@ -342,7 +346,9 @@ pub(crate) fn resolve_explicit_connection_with_socket(
         .transpose()?;
 
     if let Some(sock) = explicit_socket {
-        let http_endpoint = file_endpoint.map(|(auth, base)| format!("http://{auth}{base}"));
+        let http_endpoint = parsed_explicit_endpoint
+            .or(file_endpoint)
+            .map(|(auth, base)| format!("http://{auth}{base}"));
         return Ok(DaemonConnection {
             transport: DaemonTransport::UnixSocket(sock.to_path_buf()),
             http_endpoint,
@@ -350,8 +356,7 @@ pub(crate) fn resolve_explicit_connection_with_socket(
         });
     }
 
-    if let Some(ep) = explicit_endpoint {
-        let (authority, base_path) = parse_http_endpoint(ep)?;
+    if let Some((authority, base_path)) = parsed_explicit_endpoint {
         let http_endpoint = Some(format!("http://{authority}{base_path}"));
         return Ok(DaemonConnection {
             transport: DaemonTransport::LoopbackHttp {
@@ -1359,6 +1364,21 @@ mod tests {
         assert_eq!(dual_conn.socket_path(), Some(Path::new("/tmp/test.sock")));
         assert_eq!(dual_conn.endpoint_url(), Some("http://127.0.0.1:4567"));
         assert_eq!(dual_conn.host_header(), "localhost");
+
+        // Explicit socket + explicit endpoint (e.g. from `eval "$(guest-sandbox env)"` on a
+        // dual-mode daemon) keeps UDS transport while preserving the loopback HTTP endpoint.
+        let both_explicit = resolve_explicit_connection_with_socket(
+            Some(Path::new("/tmp/test.sock")),
+            Some("http://127.0.0.1:4567"),
+            Some("tok-both"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            both_explicit.socket_path(),
+            Some(Path::new("/tmp/test.sock"))
+        );
+        assert_eq!(both_explicit.endpoint_url(), Some("http://127.0.0.1:4567"));
 
         #[cfg(unix)]
         {

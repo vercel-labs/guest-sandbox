@@ -40,7 +40,7 @@ let daemonBuildPromise: Promise<string> | undefined;
 export async function startDaemonWithFreePorts({
   tempRoot,
   env = {},
-  tcp = false,
+  tcp = process.platform === "win32",
   attempts = 5,
 }: {
   tempRoot: string;
@@ -244,7 +244,9 @@ async function waitForHealth(
   const started = Date.now();
   const headers = token ? { authorization: `Bearer ${token}` } : undefined;
   const fetchImpl =
-    socketPath !== undefined ? createUnixSocketFetch(socketPath) : fetch;
+    socketPath !== undefined && process.platform !== "win32"
+      ? createUnixSocketFetch(socketPath)
+      : fetch;
   while (Date.now() - started < 30_000) {
     try {
       const response = await fetchImpl(

@@ -66,8 +66,12 @@ test(
       runtimeConfigPath: daemon.runtimeConfigPath,
       env: {},
     });
-    assert.equal(sdkOptions.socketPath, daemon.socketPath);
-    assert.equal(typeof sdkOptions.fetch, "function");
+    if (process.platform !== "win32") {
+      assert.equal(sdkOptions.socketPath, daemon.socketPath);
+      assert.equal(typeof sdkOptions.fetch, "function");
+    } else {
+      assert.equal(sdkOptions.socketPath, undefined);
+    }
 
     const cleanupSandboxes: Sandbox[] = [];
     const cleanup = async () => {
